@@ -405,19 +405,22 @@ async function main() {
       const winAppDir = join(root, 'windows', 'app');
       const winAppCargo = join(winAppDir, 'src-tauri', 'Cargo.toml');
 
+      const { resolveWinBuildEnv } = await import('./local-toolchain.mjs');
+      const winNativeEnv = await resolveWinBuildEnv(process.env, root);
+
       const winNativeChecks = (async () => {
         if (existsSync(winHelperManifest)) {
-          await step('WinHelper-Cargo测试', 'cargo', ['test'], { cwd: join(root, 'windows', 'win-helper') });
+          await step('WinHelper-Cargo测试', 'cargo', ['test'], { cwd: join(root, 'windows', 'win-helper'), env: winNativeEnv });
         }
         if (existsSync(join(winAppDir, 'package.json'))) {
           if (!existsSync(join(winAppDir, 'node_modules'))) {
             throw new Error('Windows桌面端缺少 node_modules，请先在 windows/app 执行 npm ci');
           }
           const npmBuild = npmStepCommand(['run', 'build']);
-          await step('Windows桌面端-前端构建', npmBuild.binary, npmBuild.args, { cwd: winAppDir });
+          await step('Windows桌面端-前端构建', npmBuild.binary, npmBuild.args, { cwd: winAppDir, env: winNativeEnv });
         }
         if (existsSync(winAppCargo)) {
-          await step('Windows桌面端-Cargo测试', 'cargo', ['test'], { cwd: join(winAppDir, 'src-tauri') });
+          await step('Windows桌面端-Cargo测试', 'cargo', ['test'], { cwd: join(winAppDir, 'src-tauri'), env: winNativeEnv });
         }
       })();
       parallelChecks.push(winNativeChecks);

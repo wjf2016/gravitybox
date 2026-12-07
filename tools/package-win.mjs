@@ -16,6 +16,7 @@ import {
   fileSha256,
 } from './release-integrity.mjs';
 import { VALIDATION_SCOPE_ALL, buildInfoPayload, describeValidationScope, resolvePackagingScope } from './release-scope.mjs';
+import { readLocalToolchainConfig, resolveWinBuildEnv } from './local-toolchain.mjs';
 import { scanDirectoryForPrivacy } from './check-privacy.mjs';
 
 const run = promisify(execFile);
@@ -180,6 +181,12 @@ function resolveWindowsSystemRoot(env = process.env) {
 export async function resolveMakensisPath(env = process.env, existsFn = existsSync) {
   const explicit = env.MAKENSIS_PATH?.trim();
   if (explicit && existsFn(explicit)) return explicit;
+
+  if (env === process.env) {
+    const localCfg = readLocalToolchainConfig(root);
+    const localMakensis = typeof localCfg.makensisPath === 'string' ? localCfg.makensisPath.trim() : '';
+    if (localMakensis && existsFn(localMakensis)) return localMakensis;
+  }
 
   const standardPaths = [
     'C:\\Program Files (x86)\\NSIS\\makensis.exe',
@@ -364,11 +371,13 @@ async function main() {
       verification,
     });
   } else {
+    const winBuildEnv = await resolveWinBuildEnv(process.env, root);
     let builtAny = false;
     if (!skipBuild || !existsSync(winHelperBin)) {
       process.stdout.write('[package-win] 构建 gravitybox-win-helper.exe (release)...\n');
       await run('cargo', ['build', '--release'], {
         cwd: dirname(winHelperManifest),
+        env: winBuildEnv,
         maxBuffer: 16e6,
         windowsHide: true,
       });
@@ -383,11 +392,13 @@ async function main() {
       const feBuild = npmExecSpec(['run', 'build']);
       await run(feBuild.binary, feBuild.args, {
         cwd: winAppDir,
+        env: winBuildEnv,
         maxBuffer: 16e6,
         windowsHide: true,
       });
       await run('cargo', ['build', '--release', '--manifest-path', winAppCargo], {
         cwd: winAppDir,
+        env: winBuildEnv,
         maxBuffer: 16e6,
         windowsHide: true,
       });

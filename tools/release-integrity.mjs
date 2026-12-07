@@ -17,6 +17,8 @@ export const WINDOWS_ONLY_PATHS = new Set([
   'tools/package-win.mjs',
   'tools/gravitybox-win.nsi',
   'tools/dev-win.mjs',
+  'tools/build-win.ps1',
+  'tools/local-toolchain.mjs',
   'tools/smoke-test-win-package.mjs',
   'tools/install-win.ps1',
   'tools/scoop/gravitybox.json.tmpl',

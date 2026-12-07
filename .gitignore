@@ -44,6 +44,9 @@
 /AGENTS.md
 /.agents/
 
+# Local per-machine build toolchain overrides (Node 22 / vcvars64.bat / makensis.exe)
+/.gravitybox.local.json
+
 # Windows helper & desktop app build outputs
 /windows/win-helper/target/
 /windows/app/node_modules/
