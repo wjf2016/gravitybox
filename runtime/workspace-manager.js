@@ -1293,7 +1293,7 @@ export class AntigravityWorkspaceManager {
     col1.appendChild(projFooter);
 
     // 栏间拖拽条 1
-    const resizer1 = this.createColumnResizer('--gb-ws-col1-width', 160, 320);
+    const resizer1 = this.createColumnResizer('--gb-ws-col1-width', 220, 320);
 
     // 第 2 栏：会话栏
     const col2 = document.createElement('div');

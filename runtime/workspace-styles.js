@@ -21,7 +21,7 @@ export const WORKSPACE_LAYOUT_CSS = `
   --gb-ws-running: #2563eb;
   --gb-ws-running-glow: rgba(37, 99, 235, 0.25);
   --gb-ws-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
-  --gb-ws-col1-width: 210px;
+  --gb-ws-col1-width: 220px;
   --gb-ws-col2-width: 320px;
 }
 
@@ -112,6 +112,7 @@ html:not([data-gb-three-column="1"]) [data-gb-workspace-root="true"] {
 
 .gb-ws-col-projects {
   width: var(--gb-ws-col1-width);
+  min-width: 220px;
   border-right: 1px solid var(--gb-ws-border);
   padding-top: 38px;
 }

@@ -325,6 +325,31 @@ try {
   assert.ok(compactCheck.cardHeight > 0 && compactCheck.cardHeight <= 40);
   assert.equal(compactCheck.cardTitle, 'Alpha Chat 1');
 
+  // 验证项目栏默认宽度为 220px、底部导航按钮单行不换行，且拖拽缩小受最小宽度 220px 限制
+  const col1WidthCheck = await cdp.evaluateIsolated(
+    `(() => {
+      const col1 = document.querySelector('.gb-ws-col-projects');
+      const resizer1 = col1?.nextElementSibling;
+      const btns = [...document.querySelectorAll('.gb-ws-nav-strip .gb-ws-icon-btn')];
+      const defaultWidth = Math.round(col1.getBoundingClientRect().width);
+      const allSingleLine = btns.length === 4 && btns.every((b) => {
+        const range = document.createRange();
+        range.selectNodeContents(b);
+        return range.getClientRects().length === 1;
+      });
+      const rRect = resizer1.getBoundingClientRect();
+      resizer1.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: rRect.left + 1 }));
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: rRect.left - 80 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      const minClampedWidth = Math.round(col1.getBoundingClientRect().width);
+      return { defaultWidth, allSingleLine, minClampedWidth };
+    })()`,
+    contextId
+  );
+  assert.equal(col1WidthCheck.defaultWidth, 220);
+  assert.equal(col1WidthCheck.allSingleLine, true);
+  assert.equal(col1WidthCheck.minClampedWidth, 220);
+
   // 验证点击底部「新建项目」时原生触发锚点精确对齐到底部按钮而非 (0, 0)
   const addAnchorCheck = await cdp.evaluateIsolated(
     `(() => {
