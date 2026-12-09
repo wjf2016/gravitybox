@@ -21,6 +21,9 @@ export const LS_RPC_METHODS = {
   GET_GENERATOR_METADATA: 'GetCascadeTrajectoryGeneratorMetadata',
   GET_EXECUTOR_METADATAS: 'GetCascadeTrajectoryExecutorMetadatas',
   GET_TRAJECTORY_STEPS: 'GetCascadeTrajectorySteps',
+  CREATE_PROJECT: 'CreateProject',
+  UPDATE_PROJECT: 'UpdateProject',
+  DELETE_PROJECT: 'DeleteProject',
 } as const;
 
 export const CONVERSATION_RPC_METHODS = {
@@ -28,6 +31,7 @@ export const CONVERSATION_RPC_METHODS = {
   GET_CONVERSATION: 'GetConversation',
   CREATE_CONVERSATION: 'CreateConversation',
   UPDATE_CONVERSATION: 'UpdateConversation',
+  DELETE_CONVERSATION: 'DeleteConversation',
 } as const;
 
 export type LsRpcMethod = (typeof LS_RPC_METHODS)[keyof typeof LS_RPC_METHODS];

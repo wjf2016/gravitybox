@@ -10,6 +10,7 @@ import {
 import { redactProxyUrl, resolveEffectiveProxy } from '../../proxy.js';
 import { checkLatestGitHubRelease } from '../../release-update-checker.js';
 import type { AvailableEnvironmentUsageOption } from '../../usage-types.js';
+import { detectWincExeFromPath } from '../../winc-launcher.js';
 import { buildDashboardAggregate, resolveUnsavedLiveSubscriptionTier } from '../dashboard-aggregate.js';
 import { sanitizeErrorMessage } from '../utils.js';
 import type { IpcHandlerContext, IpcReplyFn } from '../context.js';
@@ -325,6 +326,12 @@ export async function handleSystemReadCommand(
 
   if (command === 'workspace_prefs_get') {
     reply({ ok: true, prefs: ctx.controller.getWorkspacePrefs() });
+    return true;
+  }
+
+  if (command === 'winc_detect_path') {
+    const detected = detectWincExeFromPath();
+    reply({ ok: true, found: detected.found, path: detected.path });
     return true;
   }
 

@@ -5,6 +5,7 @@ import {
   BarChart3,
   BookOpen,
   DollarSign,
+  FolderOpen,
   Globe,
   HardDrive,
   Languages,
@@ -15,6 +16,7 @@ import {
   RotateCw,
   Server,
   SunMoon,
+  Terminal,
   Type,
 } from 'lucide-react';
 import { ToggleSwitch } from '../components/ToggleSwitch';
@@ -27,7 +29,7 @@ import {
   sshStatePillClass,
   sshStateSortOrder,
 } from '../lib/ssh';
-import { backendRequest, getAutostart, listSystemFonts, setAutostart } from '../lib/tauri';
+import { backendRequest, detectWincExePath, getAutostart, listSystemFonts, pickWincExecutable, setAutostart } from '../lib/tauri';
 import type {
   DictionarySyncReply,
   DictionarySyncStatus,
@@ -57,6 +59,11 @@ const CODE_FONT_PRESETS = [
   { value: '"Fira Code", Consolas, monospace', labelZh: 'Fira Code', labelEn: 'Fira Code' },
   { value: 'Consolas, "Courier New", monospace', labelZh: 'Consolas', labelEn: 'Consolas' },
   { value: '"SF Mono", Menlo, Monaco, monospace', labelZh: 'SF Mono / Menlo', labelEn: 'SF Mono / Menlo' },
+];
+
+const TERMINAL_FONT_PRESETS = [
+  { value: '', labelZh: '原生等宽 (monospace)', labelEn: 'Native Monospace (monospace)' },
+  ...CODE_FONT_PRESETS.slice(1),
 ];
 
 interface FontOptionItem {
@@ -426,7 +433,141 @@ export function SettingsPage() {
   const proseFontVal = config.workspaceProseFontFamily ?? status.workspacePrefs?.proseFontFamily ?? '';
   const codeFontVal = config.workspaceCodeFontFamily ?? status.workspacePrefs?.codeFontFamily ?? '';
   const fontSizeVal = config.workspaceFontSizePx ?? status.workspacePrefs?.fontSizePx ?? 14;
+  const workspacePrefsRef = status.workspacePrefs;
+  const terminalFontVal =
+    config.workspaceTerminalFontFamily !== undefined
+      ? config.workspaceTerminalFontFamily
+      : (workspacePrefsRef && workspacePrefsRef.terminalFontFamily !== undefined ? workspacePrefsRef.terminalFontFamily : '');
+  const terminalFontSizeVal =
+    config.workspaceTerminalFontSizePx !== undefined
+      ? config.workspaceTerminalFontSizePx
+      : (workspacePrefsRef && workspacePrefsRef.terminalFontSizePx !== undefined ? workspacePrefsRef.terminalFontSizePx : 13);
+  const savedWincExePath =
+    config.workspaceWincExePath !== undefined
+      ? config.workspaceWincExePath
+      : (workspacePrefsRef && workspacePrefsRef.wincExePath !== undefined ? workspacePrefsRef.wincExePath : '');
+  const rawWincEnabled =
+    config.workspaceWincOpenEnabled !== undefined
+      ? config.workspaceWincOpenEnabled
+      : Boolean(workspacePrefsRef && workspacePrefsRef.wincOpenEnabled === true);
+  const wincOpenOn = Boolean(rawWincEnabled && savedWincExePath.trim().length > 0);
+  const [wincConfigExpanded, setWincConfigExpanded] = useState(false);
+  const [wincPathDraft, setWincPathDraft] = useState(savedWincExePath);
+  const [wincDetecting, setWincDetecting] = useState(false);
+  const [wincFeedback, setWincFeedback] = useState<{ kind: 'error' | 'info'; message: string } | null>(null);
+  const lastSyncedWincPathRef = useRef(savedWincExePath);
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (savedWincExePath !== lastSyncedWincPathRef.current) {
+      lastSyncedWincPathRef.current = savedWincExePath;
+      setWincPathDraft(savedWincExePath);
+    }
+  }, [savedWincExePath]);
+
+  const cleanWincInputPath = (raw: string): string => {
+    let trimmed = raw.trim();
+    if (
+      trimmed.length >= 2 &&
+      ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+        (trimmed.startsWith("'") && trimmed.endsWith("'")))
+    ) {
+      trimmed = trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+  };
+
+  const handleDetectWincPath = async (autoEnableOnFound: boolean) => {
+    setWincDetecting(true);
+    try {
+      const detected = await detectWincExePath();
+      if (detected.found && detected.path) {
+        setWincPathDraft(detected.path);
+        const shouldEnable = autoEnableOnFound || wincOpenOn || wincConfigExpanded;
+        await updateWorkspacePrefs({
+          wincExePath: detected.path,
+          ...(shouldEnable ? { wincOpenEnabled: true } : {}),
+        });
+        setWincFeedback({
+          kind: 'info',
+          message:
+            locale === 'en'
+              ? `Detected from PATH: ${detected.path}`
+              : `已从 PATH 自动探测到路径：${detected.path}`,
+        });
+        return true;
+      }
+      setWincFeedback({
+        kind: 'error',
+        message:
+          locale === 'en'
+            ? 'winc.exe was not found in PATH. Please browse or enter the full path manually.'
+            : '未在 PATH 环境变量中探测到 winc.exe，请点击「浏览」或手动输入完整路径。',
+      });
+      return false;
+    } catch (err) {
+      setWincFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    } finally {
+      setWincDetecting(false);
+    }
+  };
+
+  const handleToggleWincOpen = async (next: boolean) => {
+    if (!next) {
+      setWincFeedback(null);
+      setWincConfigExpanded(false);
+      await updateWorkspacePrefs({ wincOpenEnabled: false });
+      return;
+    }
+    setWincConfigExpanded(true);
+    const clean = cleanWincInputPath(wincPathDraft || savedWincExePath);
+    if (clean) {
+      setWincPathDraft(clean);
+      setWincFeedback(null);
+      await updateWorkspacePrefs({ wincOpenEnabled: true, wincExePath: clean });
+      return;
+    }
+    await handleDetectWincPath(true);
+  };
+
+  const handleBrowseWincPath = async () => {
+    try {
+      const picked = await pickWincExecutable(locale === 'en' ? 'Select winc.exe' : '选择 winc.exe');
+      if (!picked) return;
+      const clean = cleanWincInputPath(picked);
+      if (!clean) return;
+      setWincPathDraft(clean);
+      setWincFeedback(null);
+      await updateWorkspacePrefs({ wincOpenEnabled: true, wincExePath: clean });
+    } catch (err) {
+      setWincFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleSaveWincPath = async () => {
+    const clean = cleanWincInputPath(wincPathDraft);
+    if (!clean) {
+      setWincFeedback({
+        kind: 'error',
+        message:
+          locale === 'en'
+            ? 'winc.exe path is required when this feature is enabled.'
+            : '开启后必须指定 winc.exe 路径，不能为空。',
+      });
+      return;
+    }
+    setWincPathDraft(clean);
+    setWincFeedback(null);
+    await updateWorkspacePrefs({ wincOpenEnabled: true, wincExePath: clean });
+    showToast(locale === 'en' ? 'Winc path saved and enabled' : '已保存 winc.exe 路径并启用');
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -1117,6 +1258,153 @@ export function SettingsPage() {
                 {fontSizeVal}px
               </span>
             </div>
+          </div>
+
+          <div className="gb-divider" />
+
+          {/* Built-in Terminal Typography Settings */}
+          <div className="gb-settings-section-stack">
+            <div className="gb-settings-section-header">
+              <div className="gb-icon-badge gb-icon-well gb-icon-well--slate">
+                <Terminal size={14} />
+              </div>
+              <div className="gb-settings-section-meta">
+                <div className="gb-settings-section-title">
+                  {locale === 'en' ? 'Built-in Terminal Typography' : '内置终端字体与字号'}
+                </div>
+                <div className="gb-settings-section-desc">
+                  {locale === 'en'
+                    ? 'Customize Antigravity built-in terminal (PowerShell / shell) font family and size (10px–24px) in real time'
+                    : '调整 Antigravity 自带终端（PowerShell 等）的字体及字号（10px–24px），修改后实时同步列数与行高'}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                onClick={() => {
+                  void updateWorkspacePrefs({
+                    terminalFontFamily: '',
+                    terminalFontSizePx: 13,
+                  });
+                }}
+              >
+                {locale === 'en' ? 'Reset' : '恢复默认'}
+              </button>
+            </div>
+
+            <div className="gb-settings-indented-field">
+              <SearchableFontPicker
+                label={locale === 'en' ? 'Terminal Font' : '终端字体'}
+                locale={locale}
+                value={terminalFontVal}
+                presets={TERMINAL_FONT_PRESETS}
+                systemFonts={systemFonts}
+                onChange={(nextVal) => void updateWorkspacePrefs({ terminalFontFamily: nextVal })}
+              />
+            </div>
+
+            <div className="gb-settings-slider-row">
+              <span className="gb-settings-slider-label">
+                {locale === 'en' ? 'Terminal Size' : '终端字号'}
+              </span>
+              <input
+                type="range"
+                min={10}
+                max={24}
+                step={1}
+                className="gb-settings-slider-input"
+                aria-label={locale === 'en' ? 'Terminal Size' : '终端字号'}
+                value={terminalFontSizeVal}
+                onChange={(e) => void updateWorkspacePrefs({ terminalFontSizePx: Number(e.target.value) })}
+              />
+              <span className="gb-pill gb-settings-slider-pill">
+                {terminalFontSizeVal}px
+              </span>
+            </div>
+          </div>
+
+          <div className="gb-divider" />
+
+          {/* Open Project with Winc */}
+          <div className="gb-settings-section-stack">
+            <div className="gb-settings-section-header">
+              <div className="gb-icon-badge gb-icon-well gb-icon-well--teal">
+                <FolderOpen size={14} />
+              </div>
+              <div className="gb-settings-section-meta">
+                <div className="gb-settings-section-title">
+                  {locale === 'en' ? 'Open Project with Winc' : '使用 Winc 打开项目'}
+                </div>
+                <div className="gb-settings-section-desc">
+                  {locale === 'en'
+                    ? 'Show an "Open in Winc" button next to "Open IDE" in Antigravity; requires a winc.exe path (supports PATH detection)'
+                    : '在「打开 IDE」右侧显示「使用Winc打开」按钮一键打开当前会话项目目录；默认关闭，开启后必须指定 winc.exe 路径'}
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={wincOpenOn}
+                onChange={(next) => void handleToggleWincOpen(next)}
+                ariaLabel={locale === 'en' ? 'Open Project with Winc' : '使用 Winc 打开项目'}
+              />
+            </div>
+
+            {(wincOpenOn || wincConfigExpanded) && (
+              <>
+                <div className="gb-settings-path-row">
+                  <input
+                    type="text"
+                    className="gb-input gb-settings-path-input"
+                    aria-label={locale === 'en' ? 'winc.exe path' : 'winc.exe 路径'}
+                    placeholder={locale === 'en' ? 'Path to winc.exe' : '请输入或探测 winc.exe 路径'}
+                    value={wincPathDraft}
+                    onChange={(e) => {
+                      setWincPathDraft(e.target.value);
+                      if (wincFeedback) setWincFeedback(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleSaveWincPath();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="gb-btn gb-btn-sm"
+                    disabled={wincDetecting}
+                    onClick={() => void handleDetectWincPath(false)}
+                  >
+                    {wincDetecting
+                      ? (locale === 'en' ? 'Detecting...' : '探测中...')
+                      : (locale === 'en' ? 'Detect PATH' : '从 PATH 探测')}
+                  </button>
+                  <button
+                    type="button"
+                    className="gb-btn gb-btn-sm"
+                    onClick={() => void handleBrowseWincPath()}
+                  >
+                    {locale === 'en' ? 'Browse...' : '浏览...'}
+                  </button>
+                  <button
+                    type="button"
+                    className="gb-btn gb-btn-primary gb-btn-sm"
+                    disabled={
+                      cleanWincInputPath(wincPathDraft) === savedWincExePath && wincOpenOn
+                    }
+                    onClick={() => void handleSaveWincPath()}
+                  >
+                    {locale === 'en' ? 'Save' : '保存'}
+                  </button>
+                </div>
+
+                {wincFeedback && (
+                  <div
+                    className={`gb-settings-hint ${
+                      wincFeedback.kind === 'error' ? 'gb-settings-hint--error' : 'gb-settings-hint--info'
+                    }`}
+                  >
+                    {wincFeedback.message}
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
           <div className="gb-divider" />

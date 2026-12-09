@@ -275,6 +275,32 @@ export async function pickSaveCsvPath(title: string, defaultPath: string): Promi
   return result ?? null;
 }
 
+export async function pickWincExecutable(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await dialogOpen({
+    title,
+    multiple: false,
+    directory: false,
+    filters: [{ name: 'Executable', extensions: ['exe'] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? (selected[0] ?? null) : selected;
+}
+
+export async function detectWincExePath(): Promise<{ found: boolean; path: string }> {
+  if (!isTauriRuntime()) {
+    return { found: false, path: '' };
+  }
+  const res = await backendRequest<{ found?: boolean; path?: string }>({
+    command: 'winc_detect_path',
+  });
+  const path = typeof res?.path === 'string' ? res.path.trim() : '';
+  return {
+    found: Boolean(res?.found && path),
+    path,
+  };
+}
+
 export async function listenEvent<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<T>(event, (e) => handler(e.payload));

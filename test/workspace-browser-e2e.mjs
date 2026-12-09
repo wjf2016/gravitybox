@@ -350,12 +350,15 @@ try {
   assert.equal(col1WidthCheck.allSingleLine, true);
   assert.equal(col1WidthCheck.minClampedWidth, 220);
 
-  // 验证点击底部「新建项目」时原生触发锚点精确对齐到底部按钮而非 (0, 0)
+  // 验证点击底部「新建项目」弹出 GravityBox 自建弹窗，且弹窗内「使用原生新建方式」锚点精确对齐到底部按钮而非 (0, 0)
   const addAnchorCheck = await cdp.evaluateIsolated(
     `(() => {
       const btn = document.querySelector('[data-gb-add-project-btn="true"]');
       const btnRect = btn.getBoundingClientRect();
       btn.click();
+      const nativeBtn = document.querySelector('[data-gb-native-add-project-btn="true"]');
+      if (!nativeBtn) throw new Error('create project modal native fallback button missing');
+      nativeBtn.click();
       return { expectedTop: Math.round(btnRect.top), expectedLeft: Math.round(btnRect.left) };
     })()`,
     contextId

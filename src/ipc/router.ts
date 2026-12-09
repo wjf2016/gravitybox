@@ -32,6 +32,7 @@ export const CONCURRENT_ASYNC_READ_COMMANDS = new Set<string>([
   'workspace_prefs_get',
   'workspace_projects_list',
   'workspace_conversations_page',
+  'winc_detect_path',
 ]);
 
 export function isConcurrentReadCommand(command: string, parsed: any): boolean {

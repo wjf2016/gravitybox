@@ -1,27 +1,44 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { Script } from 'node:vm';
+import { Script, runInNewContext } from 'node:vm';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 import {
   DEFAULT_WORKSPACE_PREFS,
+  assertValidWincPrefsPatch,
   clampConversationFontSizePx,
+  clampTerminalFontSizePx,
   extractWorkspacePrefsPatch,
   normalizeWorkspacePrefs,
   sanitizeCssFontFamily,
+  sanitizeWincExePath,
 } from '../dist/workspace-prefs.js';
+import {
+  detectWincExeFromPath,
+  launchWincProject,
+} from '../dist/winc-launcher.js';
+import {
+  TERMINAL_TYPOGRAPHY_GLOBAL_KEY,
+  applyTerminalTypographyToTarget,
+  buildTerminalTypographyScript,
+  isDefaultTerminalTypography,
+  resolveXtermFontFamily,
+} from '../dist/terminal-typography.js';
 import {
   UNASSIGNED_PROJECT_ID,
   WorkspaceService,
   listLocalProjects,
   pickAutoSelectedConversation,
+  rewriteRawSummaryProject,
   sortWorkspaceConversations,
   sortWorkspaceProjects,
 } from '../dist/workspace-service.js';
+import { ProtobufReader, ProtobufWriter } from '../dist/protobuf.js';
 import { CdpWorkspaceBridge } from '../dist/workspace-bridge.js';
 import { applicationTarget, resolveBundleLayout } from '../dist/application-target.js';
 import { resolveCockpitAccountsPaths } from '../dist/account-backup.js';
@@ -40,6 +57,11 @@ test('workspace-prefs: CSS 字体安全清洗与字号 clamp', () => {
   assert.equal(clampConversationFontSizePx(16.6), 17);
   assert.equal(clampConversationFontSizePx('abc', 14), 14);
 
+  assert.equal(clampTerminalFontSizePx(6), 10);
+  assert.equal(clampTerminalFontSizePx(40), 24);
+  assert.equal(clampTerminalFontSizePx(15.4), 15);
+  assert.equal(clampTerminalFontSizePx('bad', 13), 13);
+
   const normalized = normalizeWorkspacePrefs({
     threeColumnEnabled: false,
     showArchivedConversations: true,
@@ -47,6 +69,8 @@ test('workspace-prefs: CSS 字体安全清洗与字号 clamp', () => {
     proseFontFamily: '"Noto Sans SC", sans-serif',
     codeFontFamily: 'evil;injection',
     fontSizePx: 18,
+    terminalFontFamily: '"JetBrains Mono", monospace',
+    terminalFontSizePx: 16,
   });
   assert.deepEqual(normalized, {
     threeColumnEnabled: false,
@@ -55,6 +79,10 @@ test('workspace-prefs: CSS 字体安全清洗与字号 clamp', () => {
     proseFontFamily: '"Noto Sans SC", sans-serif',
     codeFontFamily: '',
     fontSizePx: 18,
+    terminalFontFamily: '"JetBrains Mono", monospace',
+    terminalFontSizePx: 16,
+    wincOpenEnabled: false,
+    wincExePath: '',
   });
 
   const fallbackSort = normalizeWorkspacePrefs({ projectSortOrder: 'invalid_order' });
@@ -62,11 +90,19 @@ test('workspace-prefs: CSS 字体安全清洗与字号 clamp', () => {
 
   const patch = extractWorkspacePrefsPatch({
     fontSizePx: 22,
+    terminalFontFamily: '"Cascadia Code", monospace',
+    terminalFontSizePx: 15,
     threeColumnEnabled: true,
     projectSortOrder: 'recent_asc',
     ignored: 123,
   });
-  assert.deepEqual(patch, { fontSizePx: 22, threeColumnEnabled: true, projectSortOrder: 'recent_asc' });
+  assert.deepEqual(patch, {
+    fontSizePx: 22,
+    terminalFontFamily: '"Cascadia Code", monospace',
+    terminalFontSizePx: 15,
+    threeColumnEnabled: true,
+    projectSortOrder: 'recent_asc',
+  });
 });
 
 test('workspace-service: listLocalProjects 读取本地项目并在底部固定「无项目」', async () => {
@@ -182,10 +218,10 @@ test('workspace-service: 分页会话过滤、排序与切换项目自动选中�
   assert.equal(page1.nextPageToken, 'next-tok-2');
   // 应自动排除子智能体会话 conv-child
   assert.equal(page1.conversations.some((c) => c.id === 'conv-child'), false);
-  // 进行中置前（按更新时间降序），然后置顶，再普通
+  // 置顶会话始终排在最前面，其次进行中（按更新时间降序），再普通
   assert.deepEqual(
     page1.conversations.map((c) => c.id),
-    ['conv-run-newer', 'conv-run-older', 'conv-pinned', 'conv-idle-new']
+    ['conv-pinned', 'conv-run-newer', 'conv-run-older', 'conv-idle-new']
   );
   // 切换项目自动选中最近更新的进行中会话
   assert.equal(page1.autoSelectedConversationId, 'conv-run-newer');
@@ -738,4 +774,1402 @@ test('account-backup: 从 antigravity-cockpit 目录/索引自动探测并批量
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('terminal-typography: 字体规范化、Main World 脚本语法与 React Fiber/xterm resize 联动', async () => {
+  assert.equal(isDefaultTerminalTypography({ terminalFontFamily: '', terminalFontSizePx: 13 }), true);
+  assert.equal(isDefaultTerminalTypography({ terminalFontFamily: 'Consolas', terminalFontSizePx: 13 }), false);
+  assert.equal(resolveXtermFontFamily(''), 'monospace');
+  assert.equal(resolveXtermFontFamily('Consolas; color: red'), 'monospace');
+  assert.equal(resolveXtermFontFamily('JetBrains Mono'), '"JetBrains Mono", monospace');
+  assert.equal(resolveXtermFontFamily('"Fira Code", monospace'), '"Fira Code", monospace');
+
+  const script1 = buildTerminalTypographyScript({
+    terminalFontFamily: 'JetBrains Mono',
+    terminalFontSizePx: 16,
+  });
+  assert.doesNotThrow(() => new Script(script1, { filename: 'terminal-typography.js' }));
+  assert.equal(script1.includes('?.'), false);
+  assert.equal(script1.includes('??'), false);
+
+  const resizeCalls = [];
+  const processResizeCalls = [];
+  let refreshCount = 0;
+  let clearCount = 0;
+
+  const cell = { width: 8, height: 18 };
+  const fakeTerm = {
+    options: { fontFamily: 'monospace', fontSize: 13, scrollback: 1000, overviewRuler: { width: 14 } },
+    cols: 80,
+    rows: 20,
+    _core: {
+      _renderService: {
+        dimensions: { css: { cell } },
+        clear() {
+          clearCount += 1;
+        },
+      },
+      _charSizeService: {
+        measure() {
+          if (fakeTerm.options.fontSize === 16) {
+            cell.width = 10;
+            cell.height = 20;
+          } else {
+            cell.width = 7;
+            cell.height = 14;
+          }
+        },
+      },
+    },
+    resize(c, r) {
+      this.cols = c;
+      this.rows = r;
+      resizeCalls.push([c, r]);
+    },
+    refresh() {
+      refreshCount += 1;
+    },
+  };
+
+  const fakeProcess = {
+    resize(c, r) {
+      processResizeCalls.push([c, r]);
+    },
+  };
+
+  const parentEl = {
+    clientWidth: 614,
+    clientHeight: 200,
+    __reactFiber$mock: {
+      memoizedProps: {},
+      memoizedState: {
+        memoizedState: { current: fakeTerm },
+        next: null,
+      },
+      return: {
+        memoizedProps: { process: fakeProcess },
+        memoizedState: null,
+        return: null,
+      },
+    },
+  };
+
+  const xtermEl = {
+    isConnected: true,
+    parentElement: parentEl,
+  };
+
+  const sandbox = {
+    document: {
+      documentElement: null,
+      body: null,
+      querySelectorAll(sel) {
+        return sel === '.xterm' ? [xtermEl] : [];
+      },
+    },
+    getComputedStyle() {
+      return {
+        width: '614px',
+        height: '200px',
+        paddingTop: '0px',
+        paddingBottom: '0px',
+        paddingLeft: '0px',
+        paddingRight: '0px',
+      };
+    },
+    WeakSet,
+    WeakMap,
+    Set,
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+
+  // 修改字号使 cell 从 8x18 变大前先同步一次 measure 逻辑
+  fakeTerm._core._charSizeService.measure = () => {};
+  cell.width = 10;
+  cell.height = 20;
+  const ok1 = runInNewContext(script1, sandbox);
+  assert.equal(ok1, true);
+  assert.equal(fakeTerm.options.fontFamily, '"JetBrains Mono", monospace');
+  assert.equal(fakeTerm.options.fontSize, 16);
+  // (614 - 14) / 10 = 60 cols, 200 / 20 = 10 rows
+  assert.deepEqual(resizeCalls, [[60, 10]]);
+  assert.deepEqual(processResizeCalls, [[60, 10]]);
+  assert.equal(clearCount, 1);
+  assert.ok(sandbox[TERMINAL_TYPOGRAPHY_GLOBAL_KEY]);
+
+  // 尺寸不变仅改字体时应触发 refresh 重绘
+  const script2 = buildTerminalTypographyScript({
+    terminalFontFamily: 'Consolas',
+    terminalFontSizePx: 16,
+  });
+  const ok2 = runInNewContext(script2, sandbox);
+  assert.equal(ok2, true);
+  assert.equal(fakeTerm.options.fontFamily, 'Consolas, monospace');
+  assert.equal(refreshCount, 1);
+
+  const evalCalls = [];
+  const applied = await applyTerminalTypographyToTarget(
+    {
+      async evaluate(expr, contextId) {
+        evalCalls.push({ expr, contextId });
+        return true;
+      },
+    },
+    { terminalFontFamily: 'Consolas', terminalFontSizePx: 15 }
+  );
+  assert.equal(applied, true);
+  assert.equal(evalCalls.length, 1);
+  assert.equal(evalCalls[0].contextId, undefined);
+
+  const missingEval = await applyTerminalTypographyToTarget({}, { terminalFontFamily: '', terminalFontSizePx: 13 });
+  assert.equal(missingEval, false);
+});
+
+test('winc-launcher & workspace-prefs: 默认关闭、空路径校验、PATH 探测（含 bin 子目录）与命令启动', async () => {
+  assert.equal(DEFAULT_WORKSPACE_PREFS.wincOpenEnabled, false);
+  assert.equal(DEFAULT_WORKSPACE_PREFS.wincExePath, '');
+
+  assert.equal(sanitizeWincExePath('  "D:\\Tools\\winc\\winc.exe"  '), 'D:\\Tools\\winc\\winc.exe');
+  assert.equal(sanitizeWincExePath(" 'D:\\Tools\\winc\\winc.exe' "), 'D:\\Tools\\winc\\winc.exe');
+  assert.equal(sanitizeWincExePath('bad\0path.exe'), '');
+
+  // 未指定路径时强制降级关闭
+  const forcedOff = normalizeWorkspacePrefs({ wincOpenEnabled: true, wincExePath: '   ' });
+  assert.equal(forcedOff.wincOpenEnabled, false);
+  assert.equal(forcedOff.wincExePath, '');
+
+  assert.throws(
+    () => assertValidWincPrefsPatch({ wincOpenEnabled: true }, DEFAULT_WORKSPACE_PREFS),
+    /必须指定 winc\.exe 路径/
+  );
+  assert.doesNotThrow(() =>
+    assertValidWincPrefsPatch({ wincOpenEnabled: true, wincExePath: 'D:\\Tools\\winc\\winc.exe' }, DEFAULT_WORKSPACE_PREFS)
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'gb-winc-test-'));
+  try {
+    // 场景 1：PATH 中为 ...\winc\bin（含 winc 与 winc.cmd），而 winc.exe 在上层 ...\winc 目录
+    const wincDir = join(root, 'winc');
+    const wincBinDir = join(wincDir, 'bin');
+    const projDir = join(root, 'demo-project');
+    mkdirSync(wincBinDir, { recursive: true });
+    mkdirSync(projDir, { recursive: true });
+    const exePath = join(wincDir, 'winc.exe');
+    writeFileSync(exePath, 'MZ');
+    writeFileSync(join(wincBinDir, 'winc'), '#!/usr/bin/env sh');
+    writeFileSync(join(wincBinDir, 'winc.cmd'), '@"%~dp0..\\winc.exe" --launcher %*');
+
+    const detectedViaBin = detectWincExeFromPath({
+      env: { Path: `"${wincBinDir}";C:\\Windows\\System32` },
+      isWindowsPlatform: true,
+    });
+    assert.equal(detectedViaBin.found, true);
+    assert.equal(detectedViaBin.path, exePath);
+
+    // 场景 2：PATH 直接指向 winc 根目录
+    const detectedDirect = detectWincExeFromPath({
+      env: { PATH: wincDir },
+      isWindowsPlatform: true,
+    });
+    assert.equal(detectedDirect.found, true);
+    assert.equal(detectedDirect.path, exePath);
+
+    // 场景 3：未找到
+    const notFound = detectWincExeFromPath({
+      env: { PATH: join(root, 'missing-dir') },
+      isWindowsPlatform: true,
+    });
+    assert.equal(notFound.found, false);
+    assert.equal(notFound.path, '');
+
+    // 校验启动参数与 detached + unref 调用
+    const spawnCalls = [];
+    let unrefCalled = false;
+    const launchRes = await launchWincProject(`"${exePath}"`, projDir, {
+      spawnImpl(cmd, args, opts) {
+        spawnCalls.push({ cmd, args, opts });
+        return {
+          once(event, listener) {
+            if (event === 'spawn') {
+              queueMicrotask(() => listener());
+            }
+            return this;
+          },
+          unref() {
+            unrefCalled = true;
+          },
+        };
+      },
+    });
+    assert.equal(launchRes.exePath, exePath);
+    assert.equal(launchRes.projectPath, projDir);
+    assert.equal(unrefCalled, true);
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls[0].cmd, exePath);
+    assert.deepEqual(spawnCalls[0].args, [projDir]);
+    assert.equal(spawnCalls[0].opts.detached, true);
+    assert.equal(spawnCalls[0].opts.stdio, 'ignore');
+
+    await assert.rejects(() => launchWincProject(join(root, 'no-such.exe'), projDir), /不存在/);
+    await assert.rejects(() => launchWincProject(exePath, join(root, 'no-such-proj')), /项目目录不存在/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('WorkspaceService & CdpWorkspaceBridge: OPEN_WITH_WINC 按会话/项目解析路径并调用 Winc', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-winc-bridge-'));
+  try {
+    const geminiDir = join(root, 'gemini');
+    const projectsDir = join(geminiDir, 'config', 'projects');
+    const agyDir = join(geminiDir, 'antigravity');
+    const targetProjectDir = join(root, 'projects', 'kp_web_wxa');
+    mkdirSync(projectsDir, { recursive: true });
+    mkdirSync(agyDir, { recursive: true });
+    mkdirSync(targetProjectDir, { recursive: true });
+
+    writeFileSync(
+      join(projectsDir, 'proj-wxa.json'),
+      JSON.stringify({
+        id: 'proj-wxa',
+        name: 'kp_web_wxa',
+        projectResources: {
+          resources: [{ gitFolder: { folderUri: `file:///${targetProjectDir.replace(/\\/g, '/')}` } }],
+        },
+      })
+    );
+
+    const dbPath = join(agyDir, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        status TEXT,
+        not_fully_idle INTEGER,
+        last_modified_time TEXT
+      );
+      INSERT INTO conversation_summaries (conversation_id, title, preview, project_id, parent_conversation_id, status, not_fully_idle, last_modified_time)
+      VALUES ('conv-wxa-1', 'Test Conv', '', 'proj-wxa', '', 'CASCADE_RUN_STATUS_IDLE', 0, '2026-12-08T10:00:00Z');
+    `);
+    db.close();
+
+    const service = new WorkspaceService({
+      geminiDir,
+      summariesDbPath: dbPath,
+      isWindowsPlatform: true,
+      lsInspectImpl: async () => [],
+    });
+
+    const byConv = await service.resolveProjectFolderForSession({ conversationId: 'conv-wxa-1' });
+    assert.ok(byConv);
+    assert.equal(byConv.projectId, 'proj-wxa');
+    assert.equal(byConv.folderPath.toLowerCase(), targetProjectDir.toLowerCase());
+
+    const byUnassigned = await service.resolveProjectFolderForSession({ projectId: UNASSIGNED_PROJECT_ID });
+    assert.equal(byUnassigned, null);
+
+    let prefs = { ...DEFAULT_WORKSPACE_PREFS };
+    const responses = [];
+    const launches = [];
+    const fakeCdp = {
+      async send() {
+        return {};
+      },
+      async evaluateIsolated(expr) {
+        const prefix = 'globalThis.__GRAVITYBOX_WORKSPACE_V1__?.onBridgeResponse?.(';
+        if (expr.startsWith(prefix) && expr.endsWith(')')) {
+          responses.push(JSON.parse(expr.slice(prefix.length, -1)));
+        }
+      },
+    };
+    const bridge = new CdpWorkspaceBridge({
+      workspaceService: service,
+      getPrefs: () => ({ ...prefs }),
+      savePrefs: async (patch) => {
+        assertValidWincPrefsPatch(patch, prefs);
+        prefs = normalizeWorkspacePrefs({ ...prefs, ...patch });
+        return { ...prefs };
+      },
+      getLocale: () => 'zh-Hans',
+      launchWincImpl: async (exePath, projectPath) => {
+        launches.push({ exePath, projectPath });
+        return { exePath, projectPath };
+      },
+    });
+
+    await bridge.attachToTarget('t-winc', fakeCdp, () => 99);
+
+    // 未启用时拒绝
+    bridge.handleRawBindingPayload(
+      't-winc',
+      JSON.stringify({ reqId: 'w-1', action: 'OPEN_WITH_WINC', payload: { conversationId: 'conv-wxa-1' } })
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(responses[0].reqId, 'w-1');
+    assert.equal(responses[0].ok, false);
+
+    // 尝试不带路径开启时拒绝
+    bridge.handleRawBindingPayload(
+      't-winc',
+      JSON.stringify({ reqId: 'w-2', action: 'SAVE_PREFS', payload: { wincOpenEnabled: true } })
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(responses[1].reqId, 'w-2');
+    assert.equal(responses[1].ok, false);
+
+    // 正常启用并调用 OPEN_WITH_WINC
+    prefs = normalizeWorkspacePrefs({
+      ...prefs,
+      wincOpenEnabled: true,
+      wincExePath: 'D:\\Program Files\\winc\\winc.exe',
+    });
+    bridge.handleRawBindingPayload(
+      't-winc',
+      JSON.stringify({ reqId: 'w-3', action: 'OPEN_WITH_WINC', payload: { conversationId: 'conv-wxa-1' } })
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(responses[2].reqId, 'w-3');
+    assert.equal(responses[2].ok, true);
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].exePath, 'D:\\Program Files\\winc\\winc.exe');
+    assert.equal(launches[0].projectPath.toLowerCase(), targetProjectDir.toLowerCase());
+    bridge.dispose();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime workspace-manager: 在「打开 IDE」右侧按开关与路径动态注入使用Winc按钮', async () => {
+  const bundleSource = await readFile(new URL('../dist/workspace-runtime.js', import.meta.url), 'utf8');
+
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.dataset = {};
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.disabled = false;
+      this.type = '';
+      this.rect = null;
+      this.cssVars = new Map();
+      this.style = {
+        setProperty: (k, v) => {
+          this.cssVars.set(k, String(v));
+        },
+      };
+    }
+    getBoundingClientRect() {
+      return this.rect || { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    get firstElementChild() {
+      return this.children[0] || null;
+    }
+    get nextElementSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx >= 0 ? (this.parentElement.children[idx + 1] || null) : null;
+    }
+    get nextSibling() {
+      return this.nextElementSibling;
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    }
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    }
+    append(...nodes) {
+      for (const n of nodes) this.appendChild(n);
+    }
+    appendChild(node) {
+      if (!node) return node;
+      node.parentElement = this;
+      this.children.push(node);
+      return node;
+    }
+    insertBefore(newNode, refNode) {
+      if (!newNode) return newNode;
+      newNode.parentElement = this;
+      if (!refNode) {
+        this.children.push(newNode);
+        return newNode;
+      }
+      const idx = this.children.indexOf(refNode);
+      if (idx === -1) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+      return newNode;
+    }
+    insertAdjacentElement(pos, el) {
+      if (pos === 'afterend' && this.parentElement) {
+        this.parentElement.insertBefore(el, this.nextElementSibling);
+      }
+      return el;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx !== -1) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      this.append(...nodes);
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    click() {
+      const list = this.listeners.get('click') || [];
+      for (const fn of list) fn({ stopPropagation() {}, preventDefault() {}, target: this });
+    }
+    matches(selector) {
+      const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const part of parts) {
+        const attrMatch = part.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attrMatch && this.getAttribute(attrMatch[1]) === attrMatch[2]) return true;
+        const bareAttrMatch = part.match(/^\[([^=\]]+)\]$/);
+        if (bareAttrMatch && this.attributes.has(bareAttrMatch[1])) return true;
+        if (part.includes(' ')) {
+          const tokens = part.split(/\s+/);
+          const last = tokens[tokens.length - 1];
+          if (last && this.matches(last)) {
+            let cur = this.parentElement;
+            let matchedAnc = true;
+            for (let i = tokens.length - 2; i >= 0; i--) {
+              while (cur && !cur.matches(tokens[i])) cur = cur.parentElement;
+              if (!cur) { matchedAnc = false; break; }
+              cur = cur.parentElement;
+            }
+            if (matchedAnc) return true;
+          }
+          continue;
+        }
+        if (part.startsWith('.') && this.className.split(/\s+/).includes(part.slice(1))) return true;
+        if (part.toLowerCase() === this.tagName.toLowerCase()) return true;
+      }
+      return false;
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+  }
+
+  const doc = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    head: new MockElement('head'),
+    body: new MockElement('body'),
+    createElement(tag) {
+      return new MockElement(tag);
+    },
+    getElementById(id) {
+      return this.documentElement.querySelectorAll('style').find((el) => el.id === id) || null;
+    },
+    querySelectorAll(sel) {
+      return this.documentElement.querySelectorAll(sel);
+    },
+    querySelector(sel) {
+      return this.documentElement.querySelector(sel);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement.append(doc.head, doc.body);
+
+  const paneView = new MockElement('div');
+  paneView.setAttribute('data-testid', 'conversation-view');
+  paneView.setAttribute('data-cascade-id', 'conv-dom-123');
+  const toolbarCluster = new MockElement('div');
+  const openIdeBtn = new MockElement('button');
+  openIdeBtn.setAttribute('data-testid', 'open-editor-single');
+  openIdeBtn.textContent = '打开 IDE';
+  const sidePanelBtn = new MockElement('button');
+  sidePanelBtn.setAttribute('data-testid', 'side-panel-toggle');
+  toolbarCluster.append(openIdeBtn, sidePanelBtn);
+  paneView.append(toolbarCluster);
+  doc.body.append(paneView);
+
+  const bridgeCalls = [];
+  const sandbox = {
+    document: doc,
+    location: {
+      href: 'https://127.0.0.1:50421/c/conv-dom-123?project=proj-dom-1',
+      origin: 'https://127.0.0.1:50421',
+      pathname: '/c/conv-dom-123',
+      search: '?project=proj-dom-1',
+    },
+    URL,
+    Set,
+    Map,
+    Array,
+    Object,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+    window: null,
+    __GRAVITYBOX_WORKSPACE_BOOT__: {
+      runtimeId: 'test-winc-dom',
+      locale: 'zh-Hans',
+      prefs: {
+        ...DEFAULT_WORKSPACE_PREFS,
+        threeColumnEnabled: false,
+        wincOpenEnabled: false,
+        wincExePath: '',
+      },
+    },
+    __gravityboxWorkspaceBridge(raw) {
+      const parsed = JSON.parse(raw);
+      bridgeCalls.push(parsed);
+      if (parsed.action === 'WORKSPACE_INIT') {
+        sandbox.__GRAVITYBOX_WORKSPACE_V1__.onBridgeResponse({
+          reqId: parsed.reqId,
+          ok: true,
+          data: { prefs: sandbox.__GRAVITYBOX_WORKSPACE_BOOT__.prefs, locale: 'zh-Hans', projects: [] },
+        });
+      } else if (parsed.action === 'OPEN_WITH_WINC') {
+        sandbox.__GRAVITYBOX_WORKSPACE_V1__.onBridgeResponse({
+          reqId: parsed.reqId,
+          ok: true,
+          data: { projectPath: 'D:\\kp-projects\\kp_web_wxa' },
+        });
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  runInNewContext(bundleSource, sandbox, { filename: 'workspace-runtime-winc-dom.js' });
+  const mgr = sandbox.__GRAVITYBOX_WORKSPACE_V1__;
+  assert.ok(mgr);
+
+  // 默认关闭时不显示按钮
+  assert.equal(toolbarCluster.children.length, 2);
+  assert.equal(doc.querySelectorAll('[data-gb-winc-open-btn="true"]').length, 0);
+
+  // 开启且指定路径后，紧跟在「打开 IDE」右侧插入按钮
+  mgr.setPrefs({
+    ...DEFAULT_WORKSPACE_PREFS,
+    threeColumnEnabled: false,
+    wincOpenEnabled: true,
+    wincExePath: 'D:\\Tools\\winc\\winc.exe',
+  });
+  assert.equal(toolbarCluster.children.length, 3);
+  assert.equal(toolbarCluster.children[0], openIdeBtn);
+  const wincBtn = toolbarCluster.children[1];
+  assert.equal(wincBtn.getAttribute('data-gb-winc-open-btn'), 'true');
+  assert.equal(wincBtn.getAttribute('data-gravitybox-protect'), 'true');
+  assert.equal(wincBtn.textContent, '使用Winc打开');
+  assert.equal(wincBtn.title, '在Winc编辑器中打开');
+  assert.equal(wincBtn.getAttribute('aria-label'), '在Winc编辑器中打开');
+  assert.equal(toolbarCluster.children[2], sidePanelBtn);
+
+  // 点击按钮应通过 bridge 传递 conversationId 和 projectId
+  wincBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const openCall = bridgeCalls.find((c) => c.action === 'OPEN_WITH_WINC');
+  assert.ok(openCall);
+  assert.equal(openCall.payload.conversationId, 'conv-dom-123');
+  assert.equal(openCall.payload.projectId, 'proj-dom-1');
+
+  // 关闭后应移除按钮
+  mgr.setPrefs({
+    ...DEFAULT_WORKSPACE_PREFS,
+    wincOpenEnabled: false,
+    wincExePath: 'D:\\Tools\\winc\\winc.exe',
+  });
+  assert.equal(toolbarCluster.children.length, 2);
+  assert.equal(doc.querySelectorAll('[data-gb-winc-open-btn="true"]').length, 0);
+  mgr.dispose();
+});
+
+test('workspace-service: 项目失效检测、同名区分、自建绕过同名限制、重定位、对话无损迁移与3种删除策略', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-ws-proj-mgmt-'));
+  try {
+    const projDir = join(root, 'config', 'projects');
+    const dbDir = join(root, 'antigravity');
+    const dirA = join(root, 'repos', 'team-a', 'shared-app');
+    const dirB = join(root, 'repos', 'team-b', 'shared-app');
+    const dirRelocated = join(root, 'repos', 'team-a', 'shared-app-moved');
+    const dirMissing = join(root, 'repos', 'gone', 'missing-app');
+    mkdirSync(projDir, { recursive: true });
+    mkdirSync(dbDir, { recursive: true });
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    mkdirSync(dirRelocated, { recursive: true });
+
+    const dbPath = join(dbDir, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        project_id TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        not_fully_idle INTEGER DEFAULT 0,
+        parent_conversation_id TEXT DEFAULT '',
+        last_modified_time TEXT,
+        raw_summary BLOB
+      );
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, title, archived UNINDEXED);
+    `);
+
+    const uriA = pathToFileURL(dirA).toString();
+    const rawWsA = Buffer.concat([
+      ProtobufWriter.encodeString(1, uriA),
+      ProtobufWriter.encodeString(2, uriA),
+      ProtobufWriter.encodeString(4, 'main'),
+    ]);
+    const rawMetaA = Buffer.concat([
+      ProtobufWriter.encodeLengthDelimited(1, rawWsA),
+      ProtobufWriter.encodeString(7, uriA),
+      ProtobufWriter.encodeString(18, 'proj-a'),
+    ]);
+    const rawSummaryA = Buffer.concat([
+      ProtobufWriter.encodeString(1, 'Chat In A'),
+      ProtobufWriter.encodeVarintField(2, 12),
+      ProtobufWriter.encodeLengthDelimited(9, rawWsA),
+      ProtobufWriter.encodeLengthDelimited(17, rawMetaA),
+    ]);
+
+    const ins = db.prepare(`
+      INSERT INTO conversation_summaries
+      (conversation_id, title, preview, project_id, workspace_uris, status, not_fully_idle, parent_conversation_id, last_modified_time, raw_summary)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    ins.run('conv-a-1', 'Chat In A', 'p1', 'proj-a', JSON.stringify([uriA]), 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-08T01:00:00Z', rawSummaryA);
+    ins.run('conv-a-child', 'Child In A', 'c1', 'proj-a', JSON.stringify([uriA]), 'CASCADE_RUN_STATUS_IDLE', 0, 'conv-a-1', '2026-12-08T01:01:00Z', null);
+    ins.run('conv-run-m', 'Running In Missing', 'r1', 'proj-missing', JSON.stringify([pathToFileURL(dirMissing).toString()]), 'CASCADE_RUN_STATUS_RUNNING', 1, '', '2026-12-08T02:00:00Z', null);
+    db.close();
+
+    writeFileSync(
+      join(projDir, 'proj-a.json'),
+      JSON.stringify({
+        id: 'proj-a',
+        name: 'shared-app',
+        projectResources: { resources: [{ folderUri: uriA }] },
+      })
+    );
+    writeFileSync(
+      join(projDir, 'proj-missing.json'),
+      JSON.stringify({
+        id: 'proj-missing',
+        name: 'missing-app',
+        projectResources: { resources: [{ folderUri: pathToFileURL(dirMissing).toString() }] },
+      })
+    );
+
+    const expectedLsExe = resolveBundleLayout(applicationTarget().appPath).languageServerPath;
+    const rpcCalls = [];
+    const service = new WorkspaceService({
+      geminiDir: root,
+      summariesDbPath: dbPath,
+      isWindowsPlatform: true,
+      lsInspectImpl: async () => [
+        {
+          pid: 34567,
+          exePath: expectedLsExe,
+          cmdLine: `"${expectedLsExe}"`,
+          ports: [54420],
+          csrfToken: 'test-csrf',
+        },
+      ],
+      rpcFetchImpl: async (_proto, _port, path, _csrf, body) => {
+        const req = JSON.parse(body || '{}');
+        rpcCalls.push({ path, req });
+        if (path.endsWith('/GetAllCascadeTrajectories')) {
+          return { trajectorySummaries: {} };
+        }
+        if (path.endsWith('/CreateProject')) {
+          throw new Error('HTTP 409: {"code":"already_exists","message":"project with name already exists"}');
+        }
+        if (path.endsWith('/UpdateProject')) {
+          return {};
+        }
+        if (path.endsWith('/DeleteProject')) {
+          return {};
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      },
+    });
+
+    // 1. 路径存在性与无效路径检测
+    const initial = await service.listProjects();
+    const projA = initial.find((p) => p.id === 'proj-a');
+    const projMissing = initial.find((p) => p.id === 'proj-missing');
+    assert.equal(projA.folderExists, true);
+    assert.equal(projA.disambiguateLabel, '');
+    assert.equal(projMissing.folderExists, false);
+
+    // 2. 自建项目：同路径拦截，同名不同路径自动绕过 409 并生成可区分标签
+    await assert.rejects(() => service.createProject({ folderPath: dirA }), /已存在/);
+    const createdB = await service.createProject({ folderPath: dirB });
+    assert.equal(createdB.project.name, 'shared-app');
+    assert.equal(createdB.project.folderExists, true);
+    const afterCreateA = createdB.projects.find((p) => p.id === 'proj-a');
+    assert.equal(afterCreateA.disambiguateLabel, 'team-a');
+    assert.equal(createdB.project.disambiguateLabel, 'team-b');
+
+    // 3. 批量迁移对话到新建的同名项目 B（同时更新 raw_summary 与子会话）
+    const migRes = await service.moveConversations({
+      conversationIds: ['conv-a-1'],
+      targetProjectId: createdB.project.id,
+    });
+    assert.equal(migRes.movedCount, 2);
+    assert.equal(migRes.needsReloadHint, true);
+
+    const dbVerify = new DatabaseSync(dbPath, { readOnly: true });
+    const rowAfterMig = dbVerify.prepare('SELECT project_id, workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id = ?').get('conv-a-1');
+    const childAfterMig = dbVerify.prepare('SELECT project_id FROM conversation_summaries WHERE conversation_id = ?').get('conv-a-child');
+    dbVerify.close();
+    const uriB = pathToFileURL(dirB).toString();
+    assert.equal(rowAfterMig.project_id, createdB.project.id);
+    assert.equal(childAfterMig.project_id, createdB.project.id);
+    assert.equal(rowAfterMig.workspace_uris, JSON.stringify([uriB]));
+
+    // 验证 raw_summary 无损改写：标题 f1=Chat In A 和 f2=12 保留，f17.f18 变为 B 的 id，f17.f7 变为 uriB
+    const rawBuf = Buffer.from(rowAfterMig.raw_summary);
+    assert.equal(ProtobufReader.findString(rawBuf, 1), 'Chat In A');
+    assert.equal(ProtobufReader.findVarint(rawBuf, 2), 12);
+    const metaBuf = ProtobufReader.findField(rawBuf, 17);
+    assert.equal(ProtobufReader.findString(metaBuf, 18), createdB.project.id);
+    assert.equal(ProtobufReader.findString(metaBuf, 7), uriB);
+
+    // 4. 重定位项目 A 的路径并重命名
+    const updRes = await service.updateProject({
+      projectId: 'proj-a',
+      name: 'shared-app-renamed',
+      folderPath: dirRelocated,
+    });
+    assert.equal(updRes.project.name, 'shared-app-renamed');
+    assert.equal(updRes.project.primaryFolder.toLowerCase(), dirRelocated.toLowerCase());
+
+    // 5. 删除项目：mode=delete_conversations 遇到运行中对话应拦截
+    await assert.rejects(
+      () => service.deleteProject({ projectId: 'proj-missing', mode: 'delete_conversations' }),
+      /正在运行/
+    );
+
+    // mode=move_to_unassigned 删除 proj-missing，对话进入无项目，且绝不调用 DeleteProject RPC
+    const rpcCountBeforeDel = rpcCalls.filter((c) => c.path.endsWith('/DeleteProject')).length;
+    const delUnassigned = await service.deleteProject({
+      projectId: 'proj-missing',
+      mode: 'move_to_unassigned',
+    });
+    assert.equal(delUnassigned.affectedConversations, 1);
+    assert.equal(existsSync(join(projDir, 'proj-missing.json')), false);
+    assert.equal(rpcCalls.filter((c) => c.path.endsWith('/DeleteProject')).length, rpcCountBeforeDel);
+
+    const unassignedPage = await service.listConversationsPage({ projectId: UNASSIGNED_PROJECT_ID });
+    assert.equal(unassignedPage.conversations.some((c) => c.id === 'conv-run-m'), true);
+
+    // mode=move_to_project 删除 createdB 并把对话迁到 proj-a
+    const delMove = await service.deleteProject({
+      projectId: createdB.project.id,
+      mode: 'move_to_project',
+      targetProjectId: 'proj-a',
+    });
+    assert.equal(delMove.affectedConversations, 2);
+    assert.equal(delMove.needsReloadHint, true);
+    assert.equal(existsSync(join(projDir, `${createdB.project.id}.json`)), false);
+    const aPage = await service.listConversationsPage({ projectId: 'proj-a' });
+    assert.deepEqual(aPage.conversations.map((c) => c.id), ['conv-a-1']);
+
+    // 将 conv-a-1 标记空闲后测试 mode=delete_conversations 触发 DeleteProject RPC 并清理数据库
+    const delPurge = await service.deleteProject({
+      projectId: 'proj-a',
+      mode: 'delete_conversations',
+    });
+    assert.equal(delPurge.affectedConversations, 2);
+    assert.equal(existsSync(join(projDir, 'proj-a.json')), false);
+    assert.equal(rpcCalls.some((c) => c.path.endsWith('/DeleteProject') && c.req.id === 'proj-a'), true);
+
+    // 边界检查：rewriteRawSummaryProject 对空值或损坏数据安全返回
+    assert.equal(rewriteRawSummaryProject(null, 'p', ''), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime workspace-manager: 失效警示、重名区分、悬浮菜单、自建弹窗与删除三选一 DOM 交互', async () => {
+  const bundleSource = await readFile(new URL('../dist/workspace-runtime.js', import.meta.url), 'utf8');
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.dataset = {};
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.type = '';
+      this.rect = null;
+      this.cssVars = new Map();
+      this.style = {
+        setProperty: (k, v) => {
+          this.cssVars.set(k, String(v));
+        },
+      };
+    }
+    getBoundingClientRect() {
+      return this.rect || { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    get firstElementChild() { return this.children[0] || null; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    append(...nodes) { for (const n of nodes) this.appendChild(n); }
+    appendChild(node) { if (!node) return node; node.parentElement = this; this.children.push(node); return node; }
+    insertBefore(newNode, refNode) {
+      if (!newNode) return newNode;
+      newNode.parentElement = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx === -1) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+      return newNode;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx !== -1) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    replaceChildren(...nodes) { for (const c of this.children) c.parentElement = null; this.children = []; this.append(...nodes); }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    click() {
+      for (const fn of (this.listeners.get('click') || [])) fn({ stopPropagation() {}, preventDefault() {}, target: this });
+    }
+    matches(selector) {
+      const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const part of parts) {
+        const attrMatch = part.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attrMatch && this.getAttribute(attrMatch[1]) === attrMatch[2]) return true;
+        const bareAttrMatch = part.match(/^\[([^=\]]+)\]$/);
+        if (bareAttrMatch && this.attributes.has(bareAttrMatch[1])) return true;
+        if (part.includes(' ')) {
+          const tokens = part.split(/\s+/);
+          const last = tokens[tokens.length - 1];
+          if (last && this.matches(last)) {
+            let cur = this.parentElement;
+            let matchedAnc = true;
+            for (let i = tokens.length - 2; i >= 0; i--) {
+              while (cur && !cur.matches(tokens[i])) cur = cur.parentElement;
+              if (!cur) { matchedAnc = false; break; }
+              cur = cur.parentElement;
+            }
+            if (matchedAnc) return true;
+          }
+          continue;
+        }
+        if (part.startsWith('.') && this.className.split(/\s+/).includes(part.slice(1))) return true;
+        if (part.toLowerCase() === this.tagName.toLowerCase()) return true;
+      }
+      return false;
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+
+  const doc = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    head: new MockElement('head'),
+    body: new MockElement('body'),
+    createElement(tag) { return new MockElement(tag); },
+    getElementById(id) { return this.documentElement.querySelectorAll('style').find((el) => el.id === id) || null; },
+    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
+    querySelector(sel) { return this.documentElement.querySelector(sel); },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement.append(doc.head, doc.body);
+  const split = new MockElement('div');
+  split.setAttribute('data-testid', 'sidebar-split');
+  doc.body.append(split);
+
+  const initialProjects = [
+    {
+      id: 'p1',
+      projectIds: ['p1'],
+      name: 'dup-proj',
+      folderPaths: ['D:\\old\\dup-proj'],
+      primaryFolder: 'D:\\old\\dup-proj',
+      folderExists: false,
+      disambiguateLabel: 'old',
+      conversationCount: 2,
+      mtimeMs: 100,
+      lastConversationTimeMs: 200,
+      isVirtualUnassigned: false,
+    },
+    {
+      id: 'p2',
+      projectIds: ['p2'],
+      name: 'dup-proj',
+      folderPaths: ['E:\\new\\dup-proj'],
+      primaryFolder: 'E:\\new\\dup-proj',
+      folderExists: true,
+      disambiguateLabel: 'new',
+      conversationCount: 0,
+      mtimeMs: 90,
+      lastConversationTimeMs: 0,
+      isVirtualUnassigned: false,
+    },
+    {
+      id: UNASSIGNED_PROJECT_ID,
+      projectIds: [UNASSIGNED_PROJECT_ID],
+      name: UNASSIGNED_PROJECT_ID,
+      folderPaths: [],
+      primaryFolder: '',
+      folderExists: true,
+      disambiguateLabel: '',
+      conversationCount: 0,
+      mtimeMs: 0,
+      lastConversationTimeMs: 0,
+      isVirtualUnassigned: true,
+    },
+  ];
+
+  const bridgeCalls = [];
+  const sandbox = {
+    document: doc,
+    location: { href: 'https://127.0.0.1:50421/', origin: 'https://127.0.0.1:50421', pathname: '/', search: '' },
+    URL,
+    Set,
+    Map,
+    Array,
+    Object,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+    window: null,
+    __GRAVITYBOX_WORKSPACE_BOOT__: {
+      runtimeId: 'test-proj-ui',
+      locale: 'zh-Hans',
+      prefs: { ...DEFAULT_WORKSPACE_PREFS, threeColumnEnabled: true },
+    },
+    __gravityboxWorkspaceBridge(raw) {
+      const parsed = JSON.parse(raw);
+      bridgeCalls.push(parsed);
+      const reply = (data) =>
+        sandbox.__GRAVITYBOX_WORKSPACE_V1__.onBridgeResponse({ reqId: parsed.reqId, ok: true, data });
+      if (parsed.action === 'WORKSPACE_INIT') {
+        reply({ prefs: sandbox.__GRAVITYBOX_WORKSPACE_BOOT__.prefs, locale: 'zh-Hans', projects: initialProjects });
+      } else if (parsed.action === 'LIST_CONVERSATIONS') {
+        reply({ projectId: parsed.payload.projectId, conversations: [], nextPageToken: '', autoSelectedConversationId: null });
+      } else if (parsed.action === 'PICK_FOLDER') {
+        reply({ folderPath: 'F:\\work\\fresh-proj' });
+      } else if (parsed.action === 'CREATE_PROJECT') {
+        const created = {
+          id: 'p3',
+          projectIds: ['p3'],
+          name: parsed.payload.name || 'fresh-proj',
+          folderPaths: [parsed.payload.folderPath],
+          primaryFolder: parsed.payload.folderPath,
+          folderExists: true,
+          disambiguateLabel: '',
+          conversationCount: 0,
+          mtimeMs: 300,
+          lastConversationTimeMs: 0,
+          isVirtualUnassigned: false,
+        };
+        reply({ project: created, projects: [created, ...initialProjects] });
+      } else if (parsed.action === 'DELETE_PROJECT') {
+        reply({
+          deletedProjectId: parsed.payload.projectId,
+          affectedConversations: 2,
+          needsReloadHint: parsed.payload.mode === 'move_to_project',
+          projects: initialProjects.filter((p) => p.id !== parsed.payload.projectId),
+        });
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  runInNewContext(bundleSource, sandbox, { filename: 'workspace-runtime-proj-mgmt.js' });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // 验证失效项目警示徽章与重名区分后缀
+  const warnBadges = doc.querySelectorAll('.gb-ws-project-warn');
+  assert.equal(warnBadges.length, 1);
+  const disambigEls = doc.querySelectorAll('.gb-ws-project-disambig').map((e) => e.textContent);
+  assert.deepEqual(disambigEls, ['old', 'new']);
+
+  // 验证新建项目弹窗：浏览目录并提交创建
+  const addBtn = doc.querySelector('[data-gb-add-project-btn="true"]');
+  addBtn.click();
+  const createModal = doc.querySelector('[data-gb-modal="create-project"]');
+  assert.ok(createModal);
+  const browseBtn = createModal.querySelector('.gb-ws-path-row .gb-ws-secondary-btn');
+  browseBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const folderInput = createModal.querySelector('[data-gb-create-folder-input="true"]');
+  assert.equal(folderInput.value, 'F:\\work\\fresh-proj');
+  createModal.querySelector('[data-gb-modal-submit="true"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(bridgeCalls.some((c) => c.action === 'CREATE_PROJECT' && c.payload.folderPath === 'F:\\work\\fresh-proj'));
+
+  // 验证点击项目 ⋯ 按钮弹出菜单定位紧贴按钮坐标（绝不飞到 8px 左上角），且删除弹窗默认隐藏目标下拉框
+  const moreBtns = doc.querySelectorAll('[data-gb-project-more="true"]');
+  const targetMore = moreBtns[1] || moreBtns[0];
+  targetMore.rect = { left: 190, right: 212, top: 420, bottom: 442, width: 22, height: 22 };
+  targetMore.click();
+  assert.equal(doc.documentElement.cssVars.get('--gb-ws-menu-left'), '216px');
+  assert.equal(doc.documentElement.cssVars.get('--gb-ws-menu-top'), '420px');
+  assert.equal(targetMore.isConnected, true);
+
+  const delAction = doc.querySelector('[data-gb-menu-action="delete"]');
+  assert.ok(delAction);
+  delAction.click();
+  const delModal = doc.querySelector('[data-gb-modal="delete-project"]');
+  assert.ok(delModal);
+  const infoText = delModal.querySelector('.gb-ws-info-box').textContent;
+  assert.ok(infoText.includes('待删除项目：'));
+  const targetWrap = delModal.querySelector('[data-gb-delete-target-wrap="true"]');
+  assert.ok(targetWrap.className.includes('is-hidden'));
+
+  // 切换到“迁移到其他项目”后才显示目标项目下拉框，切回后再次隐藏
+  const moveRadio = delModal.querySelectorAll('input').find((el) => el.value === 'move_to_project');
+  assert.ok(moveRadio);
+  moveRadio.checked = true;
+  for (const fn of (moveRadio.listeners.get('change') || [])) fn({ target: moveRadio });
+  assert.equal(targetWrap.className.includes('is-hidden'), false);
+  const unassignedRadio = delModal.querySelectorAll('input').find((el) => el.value === 'move_to_unassigned');
+  unassignedRadio.checked = true;
+  for (const fn of (unassignedRadio.listeners.get('change') || [])) fn({ target: unassignedRadio });
+  assert.ok(targetWrap.className.includes('is-hidden'));
+
+  delModal.querySelector('[data-gb-modal-submit="true"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(bridgeCalls.some((c) => c.action === 'DELETE_PROJECT' && c.payload.mode === 'move_to_unassigned'));
+
+  sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
+});
+
+test('runtime workspace-manager: 存在置顶会话时新建会话绝不跑到置顶会话上面', async () => {
+  const bundleSource = await readFile(new URL('../dist/workspace-runtime.js', import.meta.url), 'utf8');
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.dataset = {};
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.value = '';
+      this.disabled = false;
+      this.type = '';
+      this.style = { setProperty() {} };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    get firstElementChild() { return this.children[0] || null; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    append(...nodes) { for (const n of nodes) this.appendChild(n); }
+    appendChild(node) { if (!node) return node; node.parentElement = this; this.children.push(node); return node; }
+    insertBefore(newNode, refNode) {
+      if (!newNode) return newNode;
+      newNode.parentElement = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx === -1) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+      return newNode;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx !== -1) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    replaceChildren(...nodes) { for (const c of this.children) c.parentElement = null; this.children = []; this.append(...nodes); }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    click() {
+      for (const fn of (this.listeners.get('click') || [])) fn({ stopPropagation() {}, preventDefault() {}, target: this });
+    }
+    matches(selector) {
+      const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const part of parts) {
+        const attrMatch = part.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attrMatch && this.getAttribute(attrMatch[1]) === attrMatch[2]) return true;
+        const bareAttrMatch = part.match(/^\[([^=\]]+)\]$/);
+        if (bareAttrMatch && this.attributes.has(bareAttrMatch[1])) return true;
+        if (part.startsWith('.') && this.className.split(/\s+/).includes(part.slice(1))) return true;
+        if (part.toLowerCase() === this.tagName.toLowerCase()) return true;
+      }
+      return false;
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+
+  const doc = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    head: new MockElement('head'),
+    body: new MockElement('body'),
+    createElement(tag) { return new MockElement(tag); },
+    getElementById(id) { return this.documentElement.querySelectorAll('style').find((el) => el.id === id) || null; },
+    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
+    querySelector(sel) { return this.documentElement.querySelector(sel); },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement.append(doc.head, doc.body);
+  const split = new MockElement('div');
+  split.setAttribute('data-testid', 'sidebar-split');
+  doc.body.append(split);
+
+  const initialConvs = [
+    {
+      id: 'c-pinned',
+      projectId: 'p1',
+      title: '置顶会话',
+      summary: '',
+      runState: 'RUN_STATE_IDLE',
+      isRunning: false,
+      pinned: true,
+      starred: false,
+      archived: false,
+      createTime: '2026-12-08T01:00:00Z',
+      updateTime: '2026-12-08T01:00:00Z',
+      updateTimeMs: Date.parse('2026-12-08T01:00:00Z'),
+    },
+    {
+      id: 'c-old',
+      projectId: 'p1',
+      title: '普通历史',
+      summary: '',
+      runState: 'RUN_STATE_IDLE',
+      isRunning: false,
+      pinned: false,
+      starred: false,
+      archived: false,
+      createTime: '2026-12-08T02:00:00Z',
+      updateTime: '2026-12-08T02:00:00Z',
+      updateTimeMs: Date.parse('2026-12-08T02:00:00Z'),
+    },
+  ];
+
+  const sandbox = {
+    document: doc,
+    location: { href: 'https://127.0.0.1:50421/', origin: 'https://127.0.0.1:50421', pathname: '/', search: '' },
+    URL,
+    Set,
+    Map,
+    Array,
+    Object,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+    window: null,
+    __GRAVITYBOX_WORKSPACE_BOOT__: {
+      runtimeId: 'test-pin-order',
+      locale: 'zh-Hans',
+      prefs: { ...DEFAULT_WORKSPACE_PREFS, threeColumnEnabled: true },
+    },
+    __gravityboxWorkspaceBridge(raw) {
+      const parsed = JSON.parse(raw);
+      const reply = (data) =>
+        sandbox.__GRAVITYBOX_WORKSPACE_V1__.onBridgeResponse({ reqId: parsed.reqId, ok: true, data });
+      if (parsed.action === 'WORKSPACE_INIT') {
+        reply({
+          prefs: sandbox.__GRAVITYBOX_WORKSPACE_BOOT__.prefs,
+          locale: 'zh-Hans',
+          projects: [
+            {
+              id: 'p1',
+              projectIds: ['p1'],
+              name: 'Proj 1',
+              folderPaths: ['D:\\p1'],
+              primaryFolder: 'D:\\p1',
+              folderExists: true,
+              disambiguateLabel: '',
+              conversationCount: 2,
+              mtimeMs: 100,
+              lastConversationTimeMs: 200,
+              isVirtualUnassigned: false,
+            },
+          ],
+        });
+      } else if (parsed.action === 'LIST_CONVERSATIONS') {
+        reply({ projectId: 'p1', conversations: initialConvs, nextPageToken: '', autoSelectedConversationId: 'c-pinned' });
+      } else if (parsed.action === 'CREATE_CONVERSATION') {
+        reply({
+          conversation: {
+            id: 'c-new-running',
+            projectId: 'p1',
+            title: '新建进行中会话',
+            summary: '',
+            runState: 'RUN_STATE_RUNNING',
+            isRunning: true,
+            pinned: false,
+            starred: false,
+            archived: false,
+            createTime: '2026-12-09T03:00:00Z',
+            updateTime: '2026-12-09T03:00:00Z',
+            updateTimeMs: Date.parse('2026-12-09T03:00:00Z'),
+          },
+        });
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  runInNewContext(bundleSource, sandbox, { filename: 'workspace-runtime-pin-order.js' });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const newBtn = doc.querySelector('.gb-ws-primary-btn');
+  newBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const renderedTitles = doc.querySelectorAll('.gb-ws-conv-title').map((e) => e.textContent);
+  assert.deepEqual(renderedTitles, ['置顶会话', '新建进行中会话', '普通历史']);
+  sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
 });

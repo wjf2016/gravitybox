@@ -64,6 +64,14 @@ pub struct UiConfig {
     pub workspace_code_font_family: String,
     #[serde(default = "default_workspace_font_size")]
     pub workspace_font_size_px: u32,
+    #[serde(default)]
+    pub workspace_terminal_font_family: String,
+    #[serde(default = "default_workspace_terminal_font_size")]
+    pub workspace_terminal_font_size_px: u32,
+    #[serde(default)]
+    pub workspace_winc_open_enabled: bool,
+    #[serde(default)]
+    pub workspace_winc_exe_path: String,
 }
 
 fn default_schema() -> u32 {
@@ -74,6 +82,9 @@ fn default_true() -> bool {
 }
 fn default_workspace_font_size() -> u32 {
     14
+}
+fn default_workspace_terminal_font_size() -> u32 {
+    13
 }
 fn default_workspace_project_sort_order() -> String {
     "recent_desc".to_string()
@@ -124,6 +135,10 @@ impl Default for UiConfig {
             workspace_prose_font_family: String::new(),
             workspace_code_font_family: String::new(),
             workspace_font_size_px: 14,
+            workspace_terminal_font_family: String::new(),
+            workspace_terminal_font_size_px: 13,
+            workspace_winc_open_enabled: false,
+            workspace_winc_exe_path: String::new(),
         }
     }
 }
@@ -164,7 +179,31 @@ fn normalize_ui_config(mut cfg: UiConfig) -> UiConfig {
     } else {
         cfg.workspace_font_size_px = cfg.workspace_font_size_px.clamp(12, 24);
     }
+    cfg.workspace_terminal_font_family = cfg.workspace_terminal_font_family.trim().chars().take(160).collect();
+    if cfg.workspace_terminal_font_size_px == 0 {
+        cfg.workspace_terminal_font_size_px = 13;
+    } else {
+        cfg.workspace_terminal_font_size_px = cfg.workspace_terminal_font_size_px.clamp(10, 24);
+    }
+    cfg.workspace_winc_exe_path = sanitize_winc_exe_path(&cfg.workspace_winc_exe_path);
+    if cfg.workspace_winc_exe_path.is_empty() {
+        cfg.workspace_winc_open_enabled = false;
+    }
     cfg
+}
+
+fn sanitize_winc_exe_path(raw: &str) -> String {
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return String::new();
+    }
+    trimmed.chars().take(512).collect()
 }
 
 pub fn load_config(state_dir: &Path) -> UiConfig {
@@ -485,6 +524,60 @@ mod tests {
 
         let invalid = save_config_patch(&dir, serde_json::json!({ "workspaceProjectSortOrder": "bogus" })).unwrap();
         assert_eq!(invalid.workspace_project_sort_order, "recent_desc");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_terminal_typography_normalizes_and_clamps_bounds() {
+        let dir = temp_state_dir("ws-terminal-typo");
+        let low = save_config_patch(
+            &dir,
+            serde_json::json!({
+                "workspaceTerminalFontFamily": "  \"JetBrains Mono\", monospace  ",
+                "workspaceTerminalFontSizePx": 6
+            }),
+        )
+        .unwrap();
+        assert_eq!(low.workspace_terminal_font_family, "\"JetBrains Mono\", monospace");
+        assert_eq!(low.workspace_terminal_font_size_px, 10);
+
+        let high = save_config_patch(&dir, serde_json::json!({ "workspaceTerminalFontSizePx": 48 })).unwrap();
+        assert_eq!(high.workspace_terminal_font_size_px, 24);
+
+        let zero = save_config_patch(&dir, serde_json::json!({ "workspaceTerminalFontSizePx": 0 })).unwrap();
+        assert_eq!(zero.workspace_terminal_font_size_px, 13);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_winc_requires_non_empty_exe_path_when_enabled() {
+        let dir = temp_state_dir("ws-winc-cfg");
+        let def = load_config(&dir);
+        assert!(!def.workspace_winc_open_enabled);
+        assert!(def.workspace_winc_exe_path.is_empty());
+
+        let rejected = save_config_patch(
+            &dir,
+            serde_json::json!({
+                "workspaceWincOpenEnabled": true,
+                "workspaceWincExePath": "   "
+            }),
+        )
+        .unwrap();
+        assert!(!rejected.workspace_winc_open_enabled);
+        assert!(rejected.workspace_winc_exe_path.is_empty());
+
+        let enabled = save_config_patch(
+            &dir,
+            serde_json::json!({
+                "workspaceWincOpenEnabled": true,
+                "workspaceWincExePath": "  \"D:\\Tools\\winc\\winc.exe\"  "
+            }),
+        )
+        .unwrap();
+        assert!(enabled.workspace_winc_open_enabled);
+        assert_eq!(enabled.workspace_winc_exe_path, "D:\\Tools\\winc\\winc.exe");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

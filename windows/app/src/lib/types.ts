@@ -122,6 +122,10 @@ export interface WorkspaceLayoutPreferences {
   proseFontFamily: string;
   codeFontFamily: string;
   fontSizePx: number;
+  terminalFontFamily?: string;
+  terminalFontSizePx?: number;
+  wincOpenEnabled?: boolean;
+  wincExePath?: string;
 }
 
 export interface UiConfig {
@@ -152,6 +156,10 @@ export interface UiConfig {
   workspaceProseFontFamily?: string;
   workspaceCodeFontFamily?: string;
   workspaceFontSizePx?: number;
+  workspaceTerminalFontFamily?: string;
+  workspaceTerminalFontSizePx?: number;
+  workspaceWincOpenEnabled?: boolean;
+  workspaceWincExePath?: string;
 }
 
 export interface AntigravityInfo {

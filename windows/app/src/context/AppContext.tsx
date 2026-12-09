@@ -130,6 +130,10 @@ const DEFAULT_CONFIG: UiConfig = {
   workspaceProseFontFamily: '',
   workspaceCodeFontFamily: '',
   workspaceFontSizePx: 14,
+  workspaceTerminalFontFamily: '',
+  workspaceTerminalFontSizePx: 13,
+  workspaceWincOpenEnabled: false,
+  workspaceWincExePath: '',
 };
 
 const PAGE_INDEX_MAP: PageKey[] = ['overview', 'accounts', 'usage', 'settings', 'about'];
@@ -485,13 +489,25 @@ export function AppProvider({
         if (incoming.workspacePrefs) {
           const wp = incoming.workspacePrefs;
           const cur = configRef.current;
+          const nextTerminalFont = wp.terminalFontFamily !== undefined ? wp.terminalFontFamily : '';
+          const nextTerminalSize = wp.terminalFontSizePx !== undefined ? wp.terminalFontSizePx : 13;
+          const nextWincPath = wp.wincExePath !== undefined ? wp.wincExePath : '';
+          const nextWincEnabled = Boolean(wp.wincOpenEnabled === true && nextWincPath);
+          const curTerminalFont = cur.workspaceTerminalFontFamily !== undefined ? cur.workspaceTerminalFontFamily : '';
+          const curTerminalSize = cur.workspaceTerminalFontSizePx !== undefined ? cur.workspaceTerminalFontSizePx : 13;
+          const curWincPath = cur.workspaceWincExePath !== undefined ? cur.workspaceWincExePath : '';
+          const curWincEnabled = Boolean(cur.workspaceWincOpenEnabled === true && curWincPath);
           if (
             cur.workspaceThreeColumnEnabled !== wp.threeColumnEnabled ||
             cur.workspaceShowArchived !== wp.showArchivedConversations ||
             (cur.workspaceProjectSortOrder ?? 'recent_desc') !== (wp.projectSortOrder ?? 'recent_desc') ||
             (cur.workspaceProseFontFamily ?? '') !== wp.proseFontFamily ||
             (cur.workspaceCodeFontFamily ?? '') !== wp.codeFontFamily ||
-            (cur.workspaceFontSizePx ?? 14) !== wp.fontSizePx
+            (cur.workspaceFontSizePx ?? 14) !== wp.fontSizePx ||
+            curTerminalFont !== nextTerminalFont ||
+            curTerminalSize !== nextTerminalSize ||
+            curWincEnabled !== nextWincEnabled ||
+            curWincPath !== nextWincPath
           ) {
             setConfig((prev) => ({
               ...prev,
@@ -501,6 +517,10 @@ export function AppProvider({
               workspaceProseFontFamily: wp.proseFontFamily,
               workspaceCodeFontFamily: wp.codeFontFamily,
               workspaceFontSizePx: wp.fontSizePx,
+              workspaceTerminalFontFamily: nextTerminalFont,
+              workspaceTerminalFontSizePx: nextTerminalSize,
+              workspaceWincOpenEnabled: nextWincEnabled,
+              workspaceWincExePath: nextWincPath,
             }));
           }
         }
@@ -918,7 +938,31 @@ export function AppProvider({
         proseFontFamily: patch.proseFontFamily ?? cur.workspaceProseFontFamily ?? '',
         codeFontFamily: patch.codeFontFamily ?? cur.workspaceCodeFontFamily ?? '',
         fontSizePx: patch.fontSizePx ?? cur.workspaceFontSizePx ?? 14,
+        terminalFontFamily:
+          patch.terminalFontFamily !== undefined
+            ? patch.terminalFontFamily
+            : (cur.workspaceTerminalFontFamily !== undefined ? cur.workspaceTerminalFontFamily : ''),
+        terminalFontSizePx:
+          patch.terminalFontSizePx !== undefined
+            ? patch.terminalFontSizePx
+            : (cur.workspaceTerminalFontSizePx !== undefined ? cur.workspaceTerminalFontSizePx : 13),
+        wincExePath:
+          patch.wincExePath !== undefined
+            ? patch.wincExePath.trim()
+            : (cur.workspaceWincExePath !== undefined ? cur.workspaceWincExePath : ''),
+        wincOpenEnabled:
+          patch.wincOpenEnabled !== undefined
+            ? patch.wincOpenEnabled
+            : Boolean(cur.workspaceWincOpenEnabled === true),
       };
+      if (merged.wincOpenEnabled && !merged.wincExePath) {
+        const msg = '开启「使用 Winc 打开」功能前必须指定 winc.exe 路径';
+        showToast(msg, true);
+        return;
+      }
+      if (!merged.wincExePath) {
+        merged.wincOpenEnabled = false;
+      }
       setStatus((prev) => ({ ...prev, workspacePrefs: merged }));
       await updateConfig({
         workspaceThreeColumnEnabled: merged.threeColumnEnabled,
@@ -927,6 +971,10 @@ export function AppProvider({
         workspaceProseFontFamily: merged.proseFontFamily,
         workspaceCodeFontFamily: merged.codeFontFamily,
         workspaceFontSizePx: merged.fontSizePx,
+        workspaceTerminalFontFamily: merged.terminalFontFamily,
+        workspaceTerminalFontSizePx: merged.terminalFontSizePx,
+        workspaceWincOpenEnabled: merged.wincOpenEnabled,
+        workspaceWincExePath: merged.wincExePath,
       });
       try {
         const res = await backendRequest<{ prefs?: WorkspaceLayoutPreferences }>({

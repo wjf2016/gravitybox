@@ -50,6 +50,56 @@ const WORKSPACE_I18N = {
     defaultProse: '跟随系统默认',
     defaultCode: '原生等宽 (Google Sans Code)',
     justNow: '刚刚',
+    openWithWinc: '使用Winc打开',
+    openWithWincTitle: '在Winc编辑器中打开',
+    openWithWincOpening: '正在打开...',
+    openWithWincNoProject: '当前会话未关联本地项目目录',
+    openWithWincFailed: '使用 Winc 打开失败',
+    missingFolderBadge: '路径不存在',
+    missingFolderHint: '本地目录不存在，点击右侧菜单可重定位或删除',
+    projectMoreAction: '项目操作',
+    relocateProject: '重定位路径…',
+    migrateConversations: '迁移对话到…',
+    renameProject: '重命名…',
+    openProjectFolder: '打开本地目录',
+    deleteProject: '删除项目…',
+    nativeNewProject: '使用原生新建方式',
+    createProjectTitle: '新建项目',
+    relocateProjectTitle: '重定位项目路径',
+    renameProjectTitle: '重命名项目',
+    folderPathLabel: '本地目录路径',
+    folderPathPlaceholder: '输入或选择本地项目文件夹完整路径',
+    browseFolder: '浏览…',
+    browsing: '选择中…',
+    projectNameLabel: '项目名称',
+    projectNamePlaceholder: '留空则默认使用目录名（允许不同路径同名）',
+    cancel: '取消',
+    save: '保存',
+    createAction: '创建项目',
+    submitting: '处理中…',
+    deleteProjectTitle: '删除项目记录',
+    deleteProjectDesc: '仅删除 GravityBox/Antigravity 中的项目配置记录，绝不会删除本地磁盘上的代码目录。',
+    deleteModeUnassigned: '保留对话并移入「无项目」',
+    deleteModeUnassignedSub: '历史对话不会丢失，将在底部「无项目」中可见。',
+    deleteModeMove: '将历史对话迁移到其他项目',
+    deleteModeMoveSub: '把该项目下的全部历史对话归入指定项目并同步更新目录绑定。',
+    deleteModePurge: '同时永久删除该项目下的全部对话',
+    deleteModePurgeSub: '将连带销毁该项目的全部历史对话与轨迹（运行中会话会被拦截）。',
+    targetProjectLabel: '迁移目标项目',
+    deleteTargetHeading: '待删除项目：',
+    deleteConvCountSuffix: '条对话',
+    noOtherProjects: '暂无其他可选项目',
+    migrateTitle: '迁移对话到其他项目',
+    migrateSourceLabel: '源项目：',
+    migrateSelectAll: '全选 / 取消全选',
+    migrateSelectedCount: '已选 {n} 条',
+    migrateEmpty: '当前项目暂无可迁移的对话',
+    migrateBtn: '开始迁移',
+    moveOneAction: '迁移到其他项目',
+    reloadHintText: '已更新对话归属与目录绑定；若继续旧对话时工具目录未切换，请重启 Antigravity 同步内存上下文。',
+    dismissHint: '知道了',
+    runningWarnSuffix: '（进行中）',
+    archivedSuffix: '（已归档）',
   },
   en: {
     projectsTitle: 'Projects',
@@ -96,11 +146,79 @@ const WORKSPACE_I18N = {
     defaultProse: 'System Default',
     defaultCode: 'Native Monospace',
     justNow: 'Just now',
+    openWithWinc: 'Open in Winc',
+    openWithWincTitle: 'Open in Winc Editor',
+    openWithWincOpening: 'Opening...',
+    openWithWincNoProject: 'No local project directory for this conversation',
+    openWithWincFailed: 'Failed to open in Winc',
+    missingFolderBadge: 'Missing folder',
+    missingFolderHint: 'Local folder does not exist. Relocate or delete from menu.',
+    projectMoreAction: 'Project actions',
+    relocateProject: 'Relocate folder…',
+    migrateConversations: 'Move conversations to…',
+    renameProject: 'Rename…',
+    openProjectFolder: 'Open local folder',
+    deleteProject: 'Delete project…',
+    nativeNewProject: 'Use native New Project',
+    createProjectTitle: 'New Project',
+    relocateProjectTitle: 'Relocate Project Folder',
+    renameProjectTitle: 'Rename Project',
+    folderPathLabel: 'Local folder path',
+    folderPathPlaceholder: 'Enter or browse full path to project folder',
+    browseFolder: 'Browse…',
+    browsing: 'Browsing…',
+    projectNameLabel: 'Project name',
+    projectNamePlaceholder: 'Defaults to folder name (same name allowed for different paths)',
+    cancel: 'Cancel',
+    save: 'Save',
+    createAction: 'Create Project',
+    submitting: 'Working…',
+    deleteProjectTitle: 'Delete Project Record',
+    deleteProjectDesc: 'Only removes the project record; local files on disk will never be deleted.',
+    deleteModeUnassigned: 'Keep conversations in "No Project"',
+    deleteModeUnassignedSub: 'History stays accessible under No Project at the bottom.',
+    deleteModeMove: 'Move conversations to another project',
+    deleteModeMoveSub: 'Reassign all conversations and workspace URI to the chosen project.',
+    deleteModePurge: 'Delete project and all its conversations',
+    deleteModePurgeSub: 'Permanently removes history and trajectories (blocked if any chat is running).',
+    targetProjectLabel: 'Move conversations to',
+    deleteTargetHeading: 'Project to delete: ',
+    deleteConvCountSuffix: 'chats',
+    noOtherProjects: 'No other projects available',
+    migrateTitle: 'Move Conversations',
+    migrateSourceLabel: 'Source: ',
+    migrateSelectAll: 'Toggle all',
+    migrateSelectedCount: '{n} selected',
+    migrateEmpty: 'No conversations available to move',
+    migrateBtn: 'Move selected',
+    moveOneAction: 'Move to another project',
+    reloadHintText: 'Conversation ownership updated. Restart Antigravity if an existing chat still uses the old folder.',
+    dismissHint: 'Got it',
+    runningWarnSuffix: ' (Running)',
+    archivedSuffix: ' (Archived)',
   },
 };
 
 const UNSAFE_CSS_RE = /[;{}\r\n<>/*]|expression\s*\(|url\s*\(|javascript:|@import/i;
 const PROJECTS_AUTO_REFRESH_INTERVAL_MS = 15000;
+const OPEN_EDITOR_BTN_SELECTOR = '[data-testid="open-editor-empty"], [data-testid="open-editor-single"], [data-testid="open-editor-multi"]';
+const WINC_OPEN_BTN_ATTR = 'data-gb-winc-open-btn';
+const WINC_TOAST_ATTR = 'data-gb-winc-toast';
+const OVERLAY_ATTR = 'data-gb-ws-overlay';
+
+function sanitizeWincExePath(raw) {
+  if (typeof raw !== 'string') return '';
+  let trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed || trimmed.length > 512 || /[\0\r\n]/.test(trimmed)) return '';
+  return trimmed;
+}
 
 function sanitizeFontValue(raw) {
   if (typeof raw !== 'string') return '';
@@ -115,6 +233,12 @@ function clampFontSize(raw) {
   return Math.max(12, Math.min(24, Math.round(n)));
 }
 
+function clampTerminalFontSize(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 13;
+  return Math.max(10, Math.min(24, Math.round(n)));
+}
+
 function normalizeSortOrder(raw) {
   if (raw === 'recent_desc' || raw === 'recent_asc' || raw === 'name_asc' || raw === 'name_desc') {
     return raw;
@@ -124,6 +248,8 @@ function normalizeSortOrder(raw) {
 
 function normalizePrefs(raw) {
   const obj = raw && typeof raw === 'object' ? raw : {};
+  const wincExePath = sanitizeWincExePath(obj.wincExePath);
+  const wincOpenEnabled = Boolean(obj.wincOpenEnabled === true && wincExePath);
   return {
     threeColumnEnabled: typeof obj.threeColumnEnabled === 'boolean' ? obj.threeColumnEnabled : true,
     showArchivedConversations: obj.showArchivedConversations === true,
@@ -131,6 +257,10 @@ function normalizePrefs(raw) {
     proseFontFamily: sanitizeFontValue(obj.proseFontFamily),
     codeFontFamily: sanitizeFontValue(obj.codeFontFamily),
     fontSizePx: clampFontSize(obj.fontSizePx),
+    terminalFontFamily: sanitizeFontValue(obj.terminalFontFamily),
+    terminalFontSizePx: clampTerminalFontSize(obj.terminalFontSizePx),
+    wincOpenEnabled,
+    wincExePath,
   };
 }
 
@@ -166,6 +296,21 @@ function sortRealProjects(projects, sortOrder) {
     return aName.localeCompare(bName, undefined, { sensitivity: 'base', numeric: true });
   });
   return list;
+}
+
+function sortWorkspaceConversationsLocal(conversations) {
+  return [...conversations].sort((a, b) => {
+    const aPin = Boolean(a && a.pinned);
+    const bPin = Boolean(b && b.pinned);
+    if (aPin !== bPin) return aPin ? -1 : 1;
+    const aRun = Boolean(a && a.isRunning);
+    const bRun = Boolean(b && b.isRunning);
+    if (aRun !== bRun) return aRun ? -1 : 1;
+    const aTs = Number(a && a.updateTimeMs) || Date.parse((a && (a.updateTime || a.createTime)) || '') || 0;
+    const bTs = Number(b && b.updateTimeMs) || Date.parse((b && (b.updateTime || b.createTime)) || '') || 0;
+    if (bTs !== aTs) return bTs - aTs;
+    return String((a && a.id) || '').localeCompare(String((b && b.id) || ''));
+  });
 }
 
 function normalizeLocale(raw) {
@@ -238,6 +383,14 @@ export class AntigravityWorkspaceManager {
     this.resetConvScrollPending = false;
     this.lastDomStreamingActive = false;
     this.domChangeDebounceTimer = null;
+    this.wincSyncTimer = null;
+    this.wincToastTimer = null;
+    this.activeMenuEl = null;
+    this.activeMenuProjectId = '';
+    this.activeModalEl = null;
+    this.activeReloadToastEl = null;
+    this.onOverlayMouseDownBound = null;
+    this.onOverlayKeyDownBound = null;
     this.lastObservedHref = typeof location !== 'undefined' ? location.href : '';
     this.onPopStateBound = null;
     this.onWindowFocusBound = null;
@@ -290,6 +443,14 @@ export class AntigravityWorkspaceManager {
       clearTimeout(this.domChangeDebounceTimer);
       this.domChangeDebounceTimer = null;
     }
+    if (this.wincSyncTimer) {
+      clearTimeout(this.wincSyncTimer);
+      this.wincSyncTimer = null;
+    }
+    if (this.wincToastTimer) {
+      clearTimeout(this.wincToastTimer);
+      this.wincToastTimer = null;
+    }
     if (this.onPopStateBound) {
       window.removeEventListener('popstate', this.onPopStateBound);
       this.onPopStateBound = null;
@@ -311,6 +472,9 @@ export class AntigravityWorkspaceManager {
       this.onComposerClickBound = null;
     }
     this.clearNativeAnchor();
+    this.closeProjectMenu();
+    this.closeActiveModal();
+    this.dismissReloadHint();
     try { this.observer?.disconnect(); } catch {}
     try { this.sentinelObserver?.disconnect(); } catch {}
     try { this.themeObserver?.disconnect(); } catch {}
@@ -319,6 +483,8 @@ export class AntigravityWorkspaceManager {
     this.themeObserver = null;
     try { this.rootEl?.remove(); } catch {}
     try { document.querySelectorAll('[data-gb-floating-controls="true"]').forEach((el) => el.remove()); } catch {}
+    try { document.querySelectorAll(`[${WINC_OPEN_BTN_ATTR}="true"]`).forEach((el) => el.remove()); } catch {}
+    try { document.querySelectorAll(`[${WINC_TOAST_ATTR}="true"]`).forEach((el) => el.remove()); } catch {}
     this.rootEl = null;
     try { document.documentElement.removeAttribute('data-gb-three-column'); } catch {}
     try { document.getElementById(WORKSPACE_FONT_STYLE_ID)?.remove(); } catch {}
@@ -336,6 +502,7 @@ export class AntigravityWorkspaceManager {
     this.locale = normalized;
     this.renderProjectsList();
     this.renderConversationsColumn();
+    this.syncWincOpenButtons();
   }
 
   setPrefs(nextPrefs) {
@@ -344,6 +511,7 @@ export class AntigravityWorkspaceManager {
     this.applyFontStyles();
     this.renderProjectsList();
     this.renderConversationsColumn();
+    this.syncWincOpenButtons();
   }
 
   applyThemeAttribute() {
@@ -435,17 +603,18 @@ export class AntigravityWorkspaceManager {
     } catch {}
   }
 
-  callBridge(action, payload = {}) {
+  callBridge(action, payload = {}, timeoutMs = 10000) {
     const bridgeFn = globalThis.__gravityboxWorkspaceBridge;
     if (typeof bridgeFn !== 'function') {
       return Promise.reject(new Error('Workspace bridge not ready'));
     }
     const reqId = `ws-${Date.now()}-${++this.reqSeq}`;
+    const waitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 10000;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(reqId);
         reject(new Error(`Bridge request timeout: ${action}`));
-      }, 10000);
+      }, waitMs);
       this.pendingRequests.set(reqId, { resolve, reject, timer });
       try {
         bridgeFn(JSON.stringify({ reqId, action, payload }));
@@ -574,6 +743,9 @@ export class AntigravityWorkspaceManager {
         a.id !== b.id ||
         a.name !== b.name ||
         a.primaryFolder !== b.primaryFolder ||
+        Boolean(a.folderExists) !== Boolean(b.folderExists) ||
+        String(a.disambiguateLabel || '') !== String(b.disambiguateLabel || '') ||
+        (Number(a.conversationCount) || 0) !== (Number(b.conversationCount) || 0) ||
         (Array.isArray(a.projectIds) ? a.projectIds.length : 0) !== (Array.isArray(b.projectIds) ? b.projectIds.length : 0) ||
         (Number(a.lastConversationTimeMs) || 0) !== (Number(b.lastConversationTimeMs) || 0) ||
         (Number(a.mtimeMs) || 0) !== (Number(b.mtimeMs) || 0) ||
@@ -716,7 +888,7 @@ export class AntigravityWorkspaceManager {
         if (this.hasLoadedMorePages) {
           const incomingIds = new Set(incoming.map((c) => c.id));
           const tail = this.conversations.filter((c) => !incomingIds.has(c.id));
-          nextList = incoming.concat(tail);
+          nextList = sortWorkspaceConversationsLocal(incoming.concat(tail));
           nextToken = this.nextPageToken;
         }
         const maxConvTs = this.getMaxConversationTimeMs(nextList);
@@ -873,6 +1045,7 @@ export class AntigravityWorkspaceManager {
           }
         }
         if (appendedAny) {
+          this.conversations = sortWorkspaceConversationsLocal(this.conversations);
           this.hasLoadedMorePages = true;
         }
       } else {
@@ -944,7 +1117,10 @@ export class AntigravityWorkspaceManager {
       const res = await this.callBridge('CREATE_CONVERSATION', { projectId });
       const created = res?.conversation;
       if (created?.id) {
-        this.conversations = [created, ...this.conversations.filter((c) => c.id !== created.id)];
+        this.conversations = sortWorkspaceConversationsLocal([
+          created,
+          ...this.conversations.filter((c) => c.id !== created.id),
+        ]);
         const createdTs = Number(created.updateTimeMs) || Date.parse(created.updateTime || created.createTime || '') || Date.now();
         this.touchProjectActivity(projectId, createdTs);
         this.navigateToConversation(created.id, projectId);
@@ -1098,22 +1274,54 @@ export class AntigravityWorkspaceManager {
     }, Math.max(200, Number(delayMs) || 1000));
   }
 
+  isInternalWincNode(node) {
+    if (!node || node.nodeType !== 1 || typeof node.getAttribute !== 'function') return false;
+    return (
+      node.getAttribute(WINC_OPEN_BTN_ATTR) === 'true' ||
+      node.getAttribute(WINC_TOAST_ATTR) === 'true' ||
+      node.getAttribute(OVERLAY_ATTR) === 'true'
+    );
+  }
+
   isExternalWorkspaceMutation(mutations) {
     if (!Array.isArray(mutations) || mutations.length === 0) return false;
     for (let i = 0; i < mutations.length; i++) {
       const m = mutations[i];
+      if (m && m.type === 'childList') {
+        const added = m.addedNodes ? Array.from(m.addedNodes) : [];
+        const removed = m.removedNodes ? Array.from(m.removedNodes) : [];
+        if (
+          (added.length > 0 || removed.length > 0) &&
+          added.every((n) => this.isInternalWincNode(n)) &&
+          removed.every((n) => this.isInternalWincNode(n))
+        ) {
+          continue;
+        }
+      }
       const target = m && m.target;
       if (!target || typeof target.closest !== 'function') {
         const parent = target && target.parentElement;
         if (parent && typeof parent.closest === 'function') {
-          if (parent.closest('[data-gb-workspace-root="true"]') || parent.closest('[data-testid="agent-input-box"]')) {
+          if (
+            parent.closest('[data-gb-workspace-root="true"]') ||
+            parent.closest('[data-testid="agent-input-box"]') ||
+            parent.closest(`[${WINC_OPEN_BTN_ATTR}="true"]`) ||
+            parent.closest(`[${WINC_TOAST_ATTR}="true"]`) ||
+            parent.closest(`[${OVERLAY_ATTR}="true"]`)
+          ) {
             continue;
           }
           return true;
         }
         continue;
       }
-      if (target.closest('[data-gb-workspace-root="true"]') || target.closest('[data-testid="agent-input-box"]')) {
+      if (
+        target.closest('[data-gb-workspace-root="true"]') ||
+        target.closest('[data-testid="agent-input-box"]') ||
+        target.closest(`[${WINC_OPEN_BTN_ATTR}="true"]`) ||
+        target.closest(`[${WINC_TOAST_ATTR}="true"]`) ||
+        target.closest(`[${OVERLAY_ATTR}="true"]`)
+      ) {
         continue;
       }
       return true;
@@ -1132,6 +1340,9 @@ export class AntigravityWorkspaceManager {
       }
       if (!this.rootEl || !this.rootEl.isConnected) {
         this.scheduleSync();
+      }
+      if (this.prefs.wincOpenEnabled && this.prefs.wincExePath) {
+        this.scheduleWincButtonsSync();
       }
       const streamingNow = Boolean(document.querySelector('[data-testid="input-cancel-button"]'));
       if (streamingNow !== this.lastDomStreamingActive) {
@@ -1220,7 +1431,166 @@ export class AntigravityWorkspaceManager {
     this.applyThemeAttribute();
     this.applyThreeColumnFlag();
     this.ensureWorkspaceRootMounted();
+    this.syncWincOpenButtons();
     try { document.querySelectorAll('[data-gb-floating-controls="true"]').forEach((el) => el.remove()); } catch {}
+  }
+
+  scheduleWincButtonsSync() {
+    if (!this.active || this.wincSyncTimer) return;
+    this.wincSyncTimer = setTimeout(() => {
+      this.wincSyncTimer = null;
+      this.syncWincOpenButtons();
+    }, 40);
+  }
+
+  removeAllWincOpenButtons() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    try {
+      document.querySelectorAll(`[${WINC_OPEN_BTN_ATTR}="true"]`).forEach((el) => el.remove());
+    } catch {}
+  }
+
+  createWincOpenButton() {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'gb-ws-winc-open-btn';
+    btn.setAttribute(WINC_OPEN_BTN_ATTR, 'true');
+    btn.setAttribute('data-gravitybox-protect', 'true');
+    btn.textContent = this.t('openWithWinc');
+    btn.title = this.t('openWithWincTitle');
+    btn.setAttribute('aria-label', this.t('openWithWincTitle'));
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.handleOpenWithWinc(btn);
+    });
+    return btn;
+  }
+
+  syncWincOpenButtons() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const enabled = Boolean(this.active && this.prefs.wincOpenEnabled && this.prefs.wincExePath);
+    if (!enabled) {
+      this.removeAllWincOpenButtons();
+      return;
+    }
+
+    let openBtns = [];
+    try {
+      openBtns = Array.from(document.querySelectorAll(OPEN_EDITOR_BTN_SELECTOR));
+    } catch {
+      openBtns = [];
+    }
+
+    const keepSet = new Set();
+    const labelText = this.t('openWithWinc');
+    const titleText = this.t('openWithWincTitle');
+
+    for (const openBtn of openBtns) {
+      if (!openBtn || !openBtn.isConnected || !openBtn.parentElement) continue;
+      const next = openBtn.nextElementSibling;
+      if (next && typeof next.getAttribute === 'function' && next.getAttribute(WINC_OPEN_BTN_ATTR) === 'true') {
+        if (next.dataset && next.dataset.gbWincBusy !== '1') {
+          if (next.textContent !== labelText) next.textContent = labelText;
+          if (next.title !== titleText) next.title = titleText;
+          if (next.getAttribute('aria-label') !== titleText) next.setAttribute('aria-label', titleText);
+        }
+        keepSet.add(next);
+        continue;
+      }
+      const wincBtn = this.createWincOpenButton();
+      if (typeof openBtn.insertAdjacentElement === 'function') {
+        openBtn.insertAdjacentElement('afterend', wincBtn);
+      } else {
+        openBtn.parentElement.insertBefore(wincBtn, openBtn.nextSibling || null);
+      }
+      keepSet.add(wincBtn);
+    }
+
+    try {
+      const existing = document.querySelectorAll(`[${WINC_OPEN_BTN_ATTR}="true"]`);
+      for (const el of existing) {
+        if (!keepSet.has(el)) {
+          el.remove();
+        }
+      }
+    } catch {}
+  }
+
+  extractConversationIdFromDom(node) {
+    if (!node || typeof node.getAttribute !== 'function') return '';
+    const direct =
+      node.getAttribute('data-cascade-id') ||
+      node.getAttribute('data-conversation-id') ||
+      '';
+    if (direct && direct.trim()) return direct.trim();
+    if (typeof node.querySelector === 'function') {
+      const link = node.querySelector('a[href*="/c/"]');
+      if (link && typeof link.getAttribute === 'function') {
+        const href = link.getAttribute('href') || '';
+        const match = href.match(/\/c\/([0-9a-f-]{8,})/i);
+        if (match && match[1]) return match[1];
+      }
+    }
+    return '';
+  }
+
+  resolveWincContextForButton(btn) {
+    const route = this.readRouteContext();
+    let conversationId = '';
+    if (btn && typeof btn.closest === 'function') {
+      const scopedPane = btn.closest(
+        '[data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"], [data-media-drop-scope="subpane"], [data-testid="conversation-view"], [data-cascade-id], [data-conversation-id]'
+      );
+      if (scopedPane) {
+        conversationId = this.extractConversationIdFromDom(scopedPane);
+      }
+    }
+    if (!conversationId) {
+      conversationId = route.conversationId || this.selectedConversationId || '';
+    }
+    const projectId = route.projectId || this.selectedProjectId || '';
+    return { projectId, conversationId };
+  }
+
+  showWincToast(message) {
+    if (typeof document === 'undefined' || !document.body) return;
+    if (this.wincToastTimer) {
+      clearTimeout(this.wincToastTimer);
+      this.wincToastTimer = null;
+    }
+    try {
+      document.querySelectorAll(`[${WINC_TOAST_ATTR}="true"]`).forEach((el) => el.remove());
+    } catch {}
+    const toast = document.createElement('div');
+    toast.className = 'gb-ws-winc-toast';
+    toast.setAttribute(WINC_TOAST_ATTR, 'true');
+    toast.setAttribute('data-gravitybox-protect', 'true');
+    toast.setAttribute('role', 'status');
+    toast.textContent = message;
+    document.body.appendChild(toast);
+    this.wincToastTimer = setTimeout(() => {
+      this.wincToastTimer = null;
+      try { toast.remove(); } catch {}
+    }, 3600);
+  }
+
+  async handleOpenWithWinc(btn) {
+    if (!btn || (btn.dataset && btn.dataset.gbWincBusy === '1')) return;
+    if (btn.dataset) btn.dataset.gbWincBusy = '1';
+    btn.disabled = true;
+    btn.textContent = this.t('openWithWincOpening');
+    try {
+      const ctx = this.resolveWincContextForButton(btn);
+      await this.callBridge('OPEN_WITH_WINC', ctx);
+    } catch (err) {
+      const rawMsg = err && err.message ? String(err.message) : '';
+      const displayMsg = rawMsg || this.t('openWithWincFailed');
+      this.showWincToast(displayMsg);
+    } finally {
+      if (btn.dataset) delete btn.dataset.gbWincBusy;
+      btn.disabled = false;
+      btn.textContent = this.t('openWithWinc');
+    }
   }
 
   ensureWorkspaceRootMounted() {
@@ -1385,23 +1755,81 @@ export class AntigravityWorkspaceManager {
 
     let selectedBtn = null;
     for (const proj of realProjects) {
-      if (keyword && !proj.name.toLowerCase().includes(keyword) && !proj.primaryFolder.toLowerCase().includes(keyword)) {
+      const folderStr = proj.primaryFolder || '';
+      if (
+        keyword &&
+        !proj.name.toLowerCase().includes(keyword) &&
+        !folderStr.toLowerCase().includes(keyword)
+      ) {
         continue;
       }
+      const isSelected = this.selectedProjectId === proj.id;
+      const isMissingFolder = Boolean(folderStr) && proj.folderExists === false;
+      const isMenuOpen = this.activeMenuProjectId === proj.id;
+      const row = document.createElement('div');
+      row.className =
+        'gb-ws-project-row' +
+        (isSelected ? ' is-selected' : '') +
+        (isMissingFolder ? ' is-missing-folder' : '') +
+        (isMenuOpen ? ' is-menu-open' : '');
+      row.setAttribute('data-gb-project-id', proj.id);
+
       const btn = document.createElement('button');
       btn.type = 'button';
-      const isSelected = this.selectedProjectId === proj.id;
-      btn.className = `gb-ws-project-item${isSelected ? ' is-selected' : ''}`;
-      btn.title = proj.primaryFolder || proj.name;
+      btn.className = 'gb-ws-project-item gb-ws-project-btn' + (isSelected ? ' is-selected' : '');
+      btn.title = isMissingFolder
+        ? `${folderStr || proj.name} (${this.t('missingFolderHint')})`
+        : (folderStr || proj.name);
+
       const icon = document.createElement('span');
       icon.className = 'gb-ws-project-icon';
       icon.textContent = '📁';
+
+      const textWrap = document.createElement('span');
+      textWrap.className = 'gb-ws-project-text-wrap';
+
       const label = document.createElement('span');
       label.className = 'gb-ws-project-name';
       label.textContent = proj.name;
-      btn.append(icon, label);
+      textWrap.appendChild(label);
+
+      if (proj.disambiguateLabel) {
+        const disambig = document.createElement('span');
+        disambig.className = 'gb-ws-project-disambig';
+        disambig.textContent = proj.disambiguateLabel;
+        textWrap.appendChild(disambig);
+      }
+
+      btn.append(icon, textWrap);
+      if (isMissingFolder) {
+        const warn = document.createElement('span');
+        warn.className = 'gb-ws-project-warn';
+        warn.textContent = '⚠';
+        warn.title = this.t('missingFolderBadge');
+        btn.appendChild(warn);
+      }
       btn.addEventListener('click', () => void this.selectProject(proj.id));
-      listEl.appendChild(btn);
+
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'gb-ws-project-more-btn';
+      moreBtn.setAttribute('data-gb-project-more', 'true');
+      moreBtn.title = this.t('projectMoreAction');
+      moreBtn.setAttribute('aria-label', this.t('projectMoreAction'));
+      moreBtn.textContent = '⋯';
+      moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.openProjectMenu(proj, { anchorEl: moreBtn });
+      });
+
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openProjectMenu(proj, { clientX: e.clientX, clientY: e.clientY });
+      });
+
+      row.append(btn, moreBtn);
+      listEl.appendChild(row);
       if (isSelected) selectedBtn = btn;
     }
     if (opts.scrollSelectedIntoView && selectedBtn && typeof selectedBtn.scrollIntoView === 'function') {
@@ -1410,7 +1838,7 @@ export class AntigravityWorkspaceManager {
       listEl.scrollTop = prevScrollTop;
     }
 
-    // 底部：新建项目 + 固定「无项目」 + 全局导航收拢菜单
+    // 底部：新建项目（GravityBox 自建弹窗为主，内留原生方式入口）+ 固定「无项目」+ 全局导航收拢菜单
     const addBtn = document.createElement('button');
     addBtn.type = 'button';
     addBtn.className = 'gb-ws-project-item';
@@ -1423,8 +1851,7 @@ export class AntigravityWorkspaceManager {
     addBtn.append(addIcon, addLabel);
     addBtn.setAttribute('data-gb-add-project-btn', 'true');
     addBtn.addEventListener('click', () => {
-      this.proxyNativeClick('[data-testid="sidebar-add-project-button"]', '', addBtn);
-      setTimeout(() => void this.refreshProjects(), 2000);
+      this.openCreateProjectModal(addBtn);
     });
     footerEl.appendChild(addBtn);
 
@@ -1592,10 +2019,31 @@ export class AntigravityWorkspaceManager {
           e.stopPropagation();
           void this.toggleConversationAnnotation(conv, 'archived');
         });
-        actions.append(pinBtn, archAct);
+        const moveAct = document.createElement('button');
+        moveAct.type = 'button';
+        moveAct.className = 'gb-ws-mini-act';
+        moveAct.setAttribute('data-gb-conv-move-btn', 'true');
+        moveAct.textContent = '↗';
+        moveAct.title = this.t('moveOneAction');
+        moveAct.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const currentProj = this.projects.find((p) => p.id === this.selectedProjectId) || null;
+          if (currentProj) {
+            void this.openMigrateConversationsModal(currentProj, [conv.id]);
+          }
+        });
+        actions.append(pinBtn, archAct, moveAct);
         right.appendChild(actions);
 
         card.appendChild(right);
+        card.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const currentProj = this.projects.find((p) => p.id === this.selectedProjectId) || null;
+          if (currentProj) {
+            void this.openMigrateConversationsModal(currentProj, [conv.id]);
+          }
+        });
         card.addEventListener('click', () => this.navigateToConversation(conv.id, this.selectedProjectId));
         card.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -1646,6 +2094,863 @@ export class AntigravityWorkspaceManager {
       listEl.scrollTop = prevScrollTop;
     }
     this.resetConvScrollPending = false;
+  }
+
+  applyProjectsListUpdate(nextProjects) {
+    if (!Array.isArray(nextProjects)) return;
+    this.projects = nextProjects;
+    this.lastProjectsRefreshAt = Date.now();
+    this.renderProjectsList();
+  }
+
+  syncProjectMenuOpenClass() {
+    if (!this.rootEl || typeof this.rootEl.querySelectorAll !== 'function') return;
+    const rows = this.rootEl.querySelectorAll('[data-gb-project-id]');
+    for (const row of rows) {
+      const pid = row.getAttribute('data-gb-project-id') || '';
+      const baseClass = row.className.replace(/\bis-menu-open\b/g, '').replace(/\s+/g, ' ').trim();
+      row.className = pid && pid === this.activeMenuProjectId ? `${baseClass} is-menu-open` : baseClass;
+    }
+  }
+
+  closeProjectMenu() {
+    if (this.onOverlayMouseDownBound) {
+      document.removeEventListener('mousedown', this.onOverlayMouseDownBound, true);
+      this.onOverlayMouseDownBound = null;
+    }
+    const hadOpen = Boolean(this.activeMenuEl || this.activeMenuProjectId);
+    if (this.activeMenuEl) {
+      try { this.activeMenuEl.remove(); } catch {}
+      this.activeMenuEl = null;
+    }
+    this.activeMenuProjectId = '';
+    if (hadOpen) {
+      this.syncProjectMenuOpenClass();
+    }
+  }
+
+  openProjectMenu(proj, pos = {}) {
+    if (!proj || proj.isVirtualUnassigned || typeof document === 'undefined' || !document.body) return;
+    const prevId = this.activeMenuProjectId;
+    this.closeProjectMenu();
+    if (prevId === proj.id && pos.anchorEl) return;
+
+    // 先在 DOM 未变更前测量锚点或鼠标坐标，避免坐标归零跑到左上角
+    let rawLeft = Number(pos.clientX);
+    let rawTop = Number(pos.clientY);
+    if (pos.anchorEl && typeof pos.anchorEl.getBoundingClientRect === 'function') {
+      const r = pos.anchorEl.getBoundingClientRect();
+      if (r && (r.width > 0 || r.height > 0 || r.top > 0 || r.left > 0)) {
+        rawLeft = Math.round(r.right + 4);
+        rawTop = Math.round(r.top);
+      }
+    }
+    if (!Number.isFinite(rawLeft) || rawLeft <= 0) rawLeft = 120;
+    if (!Number.isFinite(rawTop) || rawTop <= 0) rawTop = 120;
+
+    this.activeMenuProjectId = proj.id;
+    this.syncProjectMenuOpenClass();
+
+    const menu = document.createElement('div');
+    menu.className = 'gb-ws-context-menu';
+    menu.setAttribute(OVERLAY_ATTR, 'true');
+    menu.setAttribute('data-gravitybox-protect', 'true');
+    menu.setAttribute('role', 'menu');
+
+    const maxW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1280;
+    const maxH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 760;
+    const estMenuW = 196;
+    const estMenuH = 210;
+    let leftPx = Math.round(rawLeft);
+    let topPx = Math.round(rawTop);
+    if (leftPx + estMenuW > maxW - 8) {
+      leftPx = Math.max(8, leftPx - estMenuW);
+    }
+    if (topPx + estMenuH > maxH - 8) {
+      topPx = Math.max(8, topPx - estMenuH);
+    }
+    leftPx = Math.max(8, leftPx);
+    topPx = Math.max(8, topPx);
+    document.documentElement.style.setProperty('--gb-ws-menu-left', `${leftPx}px`);
+    document.documentElement.style.setProperty('--gb-ws-menu-top', `${topPx}px`);
+
+    const addMenuItem = (label, onClick, opts = {}) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'gb-ws-menu-item' + (opts.danger ? ' is-danger' : '');
+      if (opts.testId) item.setAttribute('data-gb-menu-action', opts.testId);
+      item.disabled = Boolean(opts.disabled);
+      item.textContent = label;
+      item.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.closeProjectMenu();
+        onClick();
+      });
+      menu.appendChild(item);
+    };
+
+    addMenuItem(this.t('relocateProject'), () => this.openRelocateProjectModal(proj), { testId: 'relocate' });
+    addMenuItem(this.t('migrateConversations'), () => void this.openMigrateConversationsModal(proj), { testId: 'migrate' });
+    addMenuItem(this.t('renameProject'), () => this.openRenameProjectModal(proj), { testId: 'rename' });
+    addMenuItem(
+      this.t('openProjectFolder'),
+      () => {
+        void this.callBridge('OPEN_PROJECT_FOLDER', { folderPath: proj.primaryFolder || '' }).catch((err) => {
+          this.showWincToast((err && err.message) || this.t('missingFolderBadge'));
+        });
+      },
+      {
+        testId: 'open-folder',
+        disabled: !proj.primaryFolder || proj.folderExists === false,
+      }
+    );
+
+    const divider = document.createElement('div');
+    divider.className = 'gb-ws-menu-divider';
+    menu.appendChild(divider);
+
+    addMenuItem(this.t('deleteProject'), () => this.openDeleteProjectModal(proj), {
+      testId: 'delete',
+      danger: true,
+    });
+
+    document.body.appendChild(menu);
+    this.activeMenuEl = menu;
+    if (typeof menu.getBoundingClientRect === 'function') {
+      const mr = menu.getBoundingClientRect();
+      if (mr && mr.width > 0 && mr.height > 0) {
+        let adjLeft = leftPx;
+        let adjTop = topPx;
+        if (adjLeft + mr.width > maxW - 8) {
+          adjLeft = Math.max(8, Math.round(rawLeft - mr.width));
+        }
+        if (adjTop + mr.height > maxH - 8) {
+          adjTop = Math.max(8, Math.round(rawTop - mr.height));
+        }
+        if (adjLeft !== leftPx) {
+          document.documentElement.style.setProperty('--gb-ws-menu-left', `${adjLeft}px`);
+        }
+        if (adjTop !== topPx) {
+          document.documentElement.style.setProperty('--gb-ws-menu-top', `${adjTop}px`);
+        }
+      }
+    }
+
+    this.onOverlayMouseDownBound = (e) => {
+      const target = e.target;
+      if (target && typeof target.closest === 'function' && target.closest('.gb-ws-context-menu')) {
+        return;
+      }
+      this.closeProjectMenu();
+    };
+    document.addEventListener('mousedown', this.onOverlayMouseDownBound, true);
+  }
+
+  closeActiveModal() {
+    if (this.onModalEscapeBound) {
+      document.removeEventListener('keydown', this.onModalEscapeBound, true);
+      this.onModalEscapeBound = null;
+    }
+    if (this.activeModalEl) {
+      try { this.activeModalEl.remove(); } catch {}
+      this.activeModalEl = null;
+    }
+  }
+
+  openModalShell(titleText, testKey) {
+    this.closeProjectMenu();
+    this.closeActiveModal();
+    if (typeof document === 'undefined' || !document.body) return null;
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'gb-ws-modal-backdrop';
+    backdrop.setAttribute(OVERLAY_ATTR, 'true');
+    backdrop.setAttribute('data-gravitybox-protect', 'true');
+    if (testKey) backdrop.setAttribute('data-gb-modal', testKey);
+
+    const modal = document.createElement('div');
+    modal.className = 'gb-ws-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+
+    const header = document.createElement('div');
+    header.className = 'gb-ws-modal-header';
+    const title = document.createElement('h3');
+    title.className = 'gb-ws-modal-title';
+    title.textContent = titleText;
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gb-ws-modal-close';
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', () => this.closeActiveModal());
+    header.append(title, closeBtn);
+
+    const body = document.createElement('div');
+    body.className = 'gb-ws-modal-body';
+
+    const footer = document.createElement('div');
+    footer.className = 'gb-ws-modal-footer';
+
+    modal.append(header, body, footer);
+    backdrop.appendChild(modal);
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) this.closeActiveModal();
+    });
+    this.onModalEscapeBound = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        this.closeActiveModal();
+      }
+    };
+    document.addEventListener('keydown', this.onModalEscapeBound, true);
+
+    document.body.appendChild(backdrop);
+    this.activeModalEl = backdrop;
+    return { backdrop, modal, body, footer };
+  }
+
+  dismissReloadHint() {
+    if (this.activeReloadToastEl) {
+      try { this.activeReloadToastEl.remove(); } catch {}
+      this.activeReloadToastEl = null;
+    }
+  }
+
+  showReloadHintBanner() {
+    if (typeof document === 'undefined' || !document.body) return;
+    this.dismissReloadHint();
+    const banner = document.createElement('div');
+    banner.className = 'gb-ws-reload-toast';
+    banner.setAttribute(OVERLAY_ATTR, 'true');
+    banner.setAttribute('data-gravitybox-protect', 'true');
+    banner.setAttribute('data-gb-reload-hint', 'true');
+
+    const text = document.createElement('span');
+    text.textContent = this.t('reloadHintText');
+
+    const acts = document.createElement('div');
+    acts.className = 'gb-ws-reload-toast-actions';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gb-ws-secondary-btn';
+    closeBtn.textContent = this.t('dismissHint');
+    closeBtn.addEventListener('click', () => this.dismissReloadHint());
+    acts.appendChild(closeBtn);
+
+    banner.append(text, acts);
+    document.body.appendChild(banner);
+    this.activeReloadToastEl = banner;
+  }
+
+  extractBaseNameFromPath(rawPath) {
+    const cleaned = String(rawPath || '').trim().replace(/^["']|["']$/g, '').replace(/[\\/]+$/, '');
+    if (!cleaned) return '';
+    const parts = cleaned.split(/[\\/]/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : '';
+  }
+
+  openCreateProjectModal(anchorBtn) {
+    const shell = this.openModalShell(this.t('createProjectTitle'), 'create-project');
+    if (!shell) return;
+
+    const pathField = document.createElement('div');
+    pathField.className = 'gb-ws-field';
+    const pathLabel = document.createElement('label');
+    pathLabel.className = 'gb-ws-field-label';
+    pathLabel.textContent = this.t('folderPathLabel');
+    const pathRow = document.createElement('div');
+    pathRow.className = 'gb-ws-path-row';
+    const pathInput = document.createElement('input');
+    pathInput.type = 'text';
+    pathInput.className = 'gb-ws-input';
+    pathInput.setAttribute('data-gb-create-folder-input', 'true');
+    pathInput.placeholder = this.t('folderPathPlaceholder');
+
+    const nameField = document.createElement('div');
+    nameField.className = 'gb-ws-field';
+    const nameLabel = document.createElement('label');
+    nameLabel.className = 'gb-ws-field-label';
+    nameLabel.textContent = this.t('projectNameLabel');
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'gb-ws-input';
+    nameInput.setAttribute('data-gb-create-name-input', 'true');
+    nameInput.placeholder = this.t('projectNamePlaceholder');
+
+    let nameManuallyEdited = false;
+    nameInput.addEventListener('input', () => {
+      nameManuallyEdited = Boolean(nameInput.value.trim());
+    });
+    pathInput.addEventListener('input', () => {
+      if (!nameManuallyEdited) {
+        nameInput.value = this.extractBaseNameFromPath(pathInput.value);
+      }
+    });
+
+    const browseBtn = document.createElement('button');
+    browseBtn.type = 'button';
+    browseBtn.className = 'gb-ws-secondary-btn';
+    browseBtn.textContent = this.t('browseFolder');
+    browseBtn.addEventListener('click', async () => {
+      browseBtn.disabled = true;
+      browseBtn.textContent = this.t('browsing');
+      try {
+        const res = await this.callBridge('PICK_FOLDER', {}, 125000);
+        const picked = res && typeof res.folderPath === 'string' ? res.folderPath.trim() : '';
+        if (picked) {
+          pathInput.value = picked;
+          if (!nameManuallyEdited) {
+            nameInput.value = this.extractBaseNameFromPath(picked);
+          }
+        }
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+      } finally {
+        browseBtn.disabled = false;
+        browseBtn.textContent = this.t('browseFolder');
+      }
+    });
+
+    pathRow.append(pathInput, browseBtn);
+    pathField.append(pathLabel, pathRow);
+    nameField.append(nameLabel, nameInput);
+
+    const errBox = document.createElement('div');
+    errBox.className = 'gb-ws-error-box';
+
+    shell.body.append(pathField, nameField);
+
+    const nativeBtn = document.createElement('button');
+    nativeBtn.type = 'button';
+    nativeBtn.className = 'gb-ws-link-btn';
+    nativeBtn.setAttribute('data-gb-native-add-project-btn', 'true');
+    nativeBtn.textContent = this.t('nativeNewProject');
+    nativeBtn.addEventListener('click', () => {
+      this.closeActiveModal();
+      this.proxyNativeClick('[data-testid="sidebar-add-project-button"]', '', anchorBtn);
+      setTimeout(() => void this.refreshProjects(), 2000);
+    });
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'gb-ws-modal-footer-right';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gb-ws-secondary-btn';
+    cancelBtn.textContent = this.t('cancel');
+    cancelBtn.addEventListener('click', () => this.closeActiveModal());
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'gb-ws-confirm-btn';
+    submitBtn.setAttribute('data-gb-modal-submit', 'true');
+    submitBtn.textContent = this.t('createAction');
+    submitBtn.addEventListener('click', async () => {
+      submitBtn.disabled = true;
+      submitBtn.textContent = this.t('submitting');
+      try {
+        if (errBox.parentElement) errBox.remove();
+        const res = await this.callBridge('CREATE_PROJECT', {
+          folderPath: pathInput.value.trim(),
+          name: nameInput.value.trim(),
+        });
+        if (res && Array.isArray(res.projects)) {
+          this.applyProjectsListUpdate(res.projects);
+        }
+        this.closeActiveModal();
+        if (res && res.project && res.project.id) {
+          this.selectedProjectId = '';
+          await this.selectProject(res.project.id);
+        }
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+        submitBtn.disabled = false;
+        submitBtn.textContent = this.t('createAction');
+      }
+    });
+
+    footerRight.append(cancelBtn, submitBtn);
+    shell.footer.append(nativeBtn, footerRight);
+  }
+
+  openRelocateProjectModal(proj) {
+    const shell = this.openModalShell(this.t('relocateProjectTitle'), 'relocate-project');
+    if (!shell) return;
+
+    const desc = document.createElement('p');
+    desc.className = 'gb-ws-modal-desc';
+    desc.textContent = `${proj.name} (${proj.primaryFolder || proj.id})`;
+
+    const pathField = document.createElement('div');
+    pathField.className = 'gb-ws-field';
+    const pathLabel = document.createElement('label');
+    pathLabel.className = 'gb-ws-field-label';
+    pathLabel.textContent = this.t('folderPathLabel');
+    const pathRow = document.createElement('div');
+    pathRow.className = 'gb-ws-path-row';
+    const pathInput = document.createElement('input');
+    pathInput.type = 'text';
+    pathInput.className = 'gb-ws-input';
+    pathInput.setAttribute('data-gb-relocate-folder-input', 'true');
+    pathInput.value = proj.primaryFolder || '';
+    pathInput.placeholder = this.t('folderPathPlaceholder');
+
+    const errBox = document.createElement('div');
+    errBox.className = 'gb-ws-error-box';
+
+    const browseBtn = document.createElement('button');
+    browseBtn.type = 'button';
+    browseBtn.className = 'gb-ws-secondary-btn';
+    browseBtn.textContent = this.t('browseFolder');
+    browseBtn.addEventListener('click', async () => {
+      browseBtn.disabled = true;
+      browseBtn.textContent = this.t('browsing');
+      try {
+        const res = await this.callBridge('PICK_FOLDER', {}, 125000);
+        const picked = res && typeof res.folderPath === 'string' ? res.folderPath.trim() : '';
+        if (picked) pathInput.value = picked;
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+      } finally {
+        browseBtn.disabled = false;
+        browseBtn.textContent = this.t('browseFolder');
+      }
+    });
+
+    pathRow.append(pathInput, browseBtn);
+    pathField.append(pathLabel, pathRow);
+    shell.body.append(desc, pathField);
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'gb-ws-modal-footer-right';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gb-ws-secondary-btn';
+    cancelBtn.textContent = this.t('cancel');
+    cancelBtn.addEventListener('click', () => this.closeActiveModal());
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'gb-ws-confirm-btn';
+    submitBtn.setAttribute('data-gb-modal-submit', 'true');
+    submitBtn.textContent = this.t('save');
+    submitBtn.addEventListener('click', async () => {
+      submitBtn.disabled = true;
+      submitBtn.textContent = this.t('submitting');
+      try {
+        if (errBox.parentElement) errBox.remove();
+        const res = await this.callBridge('UPDATE_PROJECT', {
+          projectId: proj.id,
+          projectIds: proj.projectIds,
+          folderPath: pathInput.value.trim(),
+        });
+        if (res && Array.isArray(res.projects)) {
+          this.applyProjectsListUpdate(res.projects);
+        }
+        this.closeActiveModal();
+        if (res && res.needsReloadHint) {
+          this.showReloadHintBanner();
+        }
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+        submitBtn.disabled = false;
+        submitBtn.textContent = this.t('save');
+      }
+    });
+
+    footerRight.append(cancelBtn, submitBtn);
+    shell.footer.appendChild(footerRight);
+  }
+
+  openRenameProjectModal(proj) {
+    const shell = this.openModalShell(this.t('renameProjectTitle'), 'rename-project');
+    if (!shell) return;
+
+    const nameField = document.createElement('div');
+    nameField.className = 'gb-ws-field';
+    const nameLabel = document.createElement('label');
+    nameLabel.className = 'gb-ws-field-label';
+    nameLabel.textContent = this.t('projectNameLabel');
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'gb-ws-input';
+    nameInput.setAttribute('data-gb-rename-input', 'true');
+    nameInput.value = proj.name || '';
+    nameField.append(nameLabel, nameInput);
+
+    const errBox = document.createElement('div');
+    errBox.className = 'gb-ws-error-box';
+    shell.body.appendChild(nameField);
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'gb-ws-modal-footer-right';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gb-ws-secondary-btn';
+    cancelBtn.textContent = this.t('cancel');
+    cancelBtn.addEventListener('click', () => this.closeActiveModal());
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'gb-ws-confirm-btn';
+    submitBtn.setAttribute('data-gb-modal-submit', 'true');
+    submitBtn.textContent = this.t('save');
+    submitBtn.addEventListener('click', async () => {
+      submitBtn.disabled = true;
+      submitBtn.textContent = this.t('submitting');
+      try {
+        if (errBox.parentElement) errBox.remove();
+        const res = await this.callBridge('UPDATE_PROJECT', {
+          projectId: proj.id,
+          projectIds: proj.projectIds,
+          name: nameInput.value.trim(),
+        });
+        if (res && Array.isArray(res.projects)) {
+          this.applyProjectsListUpdate(res.projects);
+        }
+        this.closeActiveModal();
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+        submitBtn.disabled = false;
+        submitBtn.textContent = this.t('save');
+      }
+    });
+
+    footerRight.append(cancelBtn, submitBtn);
+    shell.footer.appendChild(footerRight);
+  }
+
+  buildTargetProjectSelect(excludeProjectId, includeUnassigned = true) {
+    const select = document.createElement('select');
+    select.className = 'gb-ws-modal-select';
+    select.setAttribute('data-gb-target-project-select', 'true');
+    const candidates = sortRealProjects(
+      this.projects.filter((p) => !p.isVirtualUnassigned && p.id !== excludeProjectId),
+      this.prefs.projectSortOrder
+    );
+    for (const p of candidates) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.disambiguateLabel ? `${p.name} (${p.disambiguateLabel})` : p.name;
+      select.appendChild(opt);
+    }
+    if (includeUnassigned && excludeProjectId !== 'outside-of-project') {
+      const npOpt = document.createElement('option');
+      npOpt.value = 'outside-of-project';
+      npOpt.textContent = this.t('unassignedProject');
+      select.appendChild(npOpt);
+    }
+    if (select.children.length === 0) {
+      const emptyOpt = document.createElement('option');
+      emptyOpt.value = '';
+      emptyOpt.textContent = this.t('noOtherProjects');
+      select.appendChild(emptyOpt);
+      select.disabled = true;
+    }
+    return select;
+  }
+
+  openDeleteProjectModal(proj) {
+    const shell = this.openModalShell(this.t('deleteProjectTitle'), 'delete-project');
+    if (!shell) return;
+
+    const infoBox = document.createElement('div');
+    infoBox.className = 'gb-ws-info-box';
+    const countPart = `${proj.conversationCount || 0} ${this.t('deleteConvCountSuffix')}`;
+    infoBox.textContent = `${this.t('deleteTargetHeading')}${proj.name}${proj.primaryFolder ? ` · ${proj.primaryFolder}` : ''}（${countPart}）`;
+
+    const desc = document.createElement('p');
+    desc.className = 'gb-ws-modal-desc';
+    desc.textContent = this.t('deleteProjectDesc');
+
+    let selectedMode = 'move_to_unassigned';
+    const radioGroup = document.createElement('div');
+    radioGroup.className = 'gb-ws-radio-group';
+
+    const targetSelect = this.buildTargetProjectSelect(proj.id, false);
+    const targetWrap = document.createElement('div');
+    targetWrap.className = 'gb-ws-sub-field is-hidden';
+    targetWrap.setAttribute('data-gb-delete-target-wrap', 'true');
+    const targetLabel = document.createElement('label');
+    targetLabel.className = 'gb-ws-field-label';
+    targetLabel.textContent = this.t('targetProjectLabel');
+    targetWrap.append(targetLabel, targetSelect);
+    targetWrap.addEventListener('click', (e) => e.stopPropagation());
+
+    const modes = [
+      {
+        value: 'move_to_unassigned',
+        title: this.t('deleteModeUnassigned'),
+        sub: this.t('deleteModeUnassignedSub'),
+      },
+      {
+        value: 'move_to_project',
+        title: this.t('deleteModeMove'),
+        sub: this.t('deleteModeMoveSub'),
+      },
+      {
+        value: 'delete_conversations',
+        title: this.t('deleteModePurge'),
+        sub: this.t('deleteModePurgeSub'),
+      },
+    ];
+
+    const cardEls = [];
+    const syncCards = () => {
+      for (const item of cardEls) {
+        const active = item.value === selectedMode;
+        item.card.className = 'gb-ws-radio-card' + (active ? ' is-active' : '');
+        item.input.checked = active;
+      }
+      const isMoveMode = selectedMode === 'move_to_project';
+      targetWrap.className = isMoveMode ? 'gb-ws-sub-field' : 'gb-ws-sub-field is-hidden';
+      targetSelect.disabled = !isMoveMode || !targetSelect.value;
+    };
+
+    for (const m of modes) {
+      const card = document.createElement('label');
+      card.className = 'gb-ws-radio-card';
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'gb-delete-mode';
+      radio.value = m.value;
+      radio.checked = m.value === selectedMode;
+      radio.addEventListener('change', () => {
+        if (radio.checked) {
+          selectedMode = m.value;
+          syncCards();
+        }
+      });
+      const textWrap = document.createElement('div');
+      textWrap.className = 'gb-ws-radio-text';
+      const titleEl = document.createElement('span');
+      titleEl.className = 'gb-ws-radio-title';
+      titleEl.textContent = m.title;
+      const subEl = document.createElement('span');
+      subEl.className = 'gb-ws-radio-sub';
+      subEl.textContent = m.sub;
+      textWrap.append(titleEl, subEl);
+      if (m.value === 'move_to_project') {
+        textWrap.appendChild(targetWrap);
+      }
+      card.append(radio, textWrap);
+      radioGroup.appendChild(card);
+      cardEls.push({ value: m.value, card, input: radio });
+    }
+    syncCards();
+
+    const errBox = document.createElement('div');
+    errBox.className = 'gb-ws-error-box';
+
+    shell.body.append(infoBox, desc, radioGroup);
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'gb-ws-modal-footer-right';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gb-ws-secondary-btn';
+    cancelBtn.textContent = this.t('cancel');
+    cancelBtn.addEventListener('click', () => this.closeActiveModal());
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'gb-ws-confirm-btn is-danger';
+    submitBtn.setAttribute('data-gb-modal-submit', 'true');
+    submitBtn.textContent = this.t('deleteProject');
+    submitBtn.addEventListener('click', async () => {
+      submitBtn.disabled = true;
+      submitBtn.textContent = this.t('submitting');
+      try {
+        if (errBox.parentElement) errBox.remove();
+        const res = await this.callBridge('DELETE_PROJECT', {
+          projectId: proj.id,
+          projectIds: proj.projectIds,
+          mode: selectedMode,
+          targetProjectId: selectedMode === 'move_to_project' ? targetSelect.value : '',
+        });
+        if (res && Array.isArray(res.projects)) {
+          this.applyProjectsListUpdate(res.projects);
+        }
+        const deletedCurrent =
+          this.selectedProjectId === proj.id ||
+          (Array.isArray(proj.projectIds) && proj.projectIds.includes(this.selectedProjectId));
+        this.closeActiveModal();
+        if (res && res.needsReloadHint) {
+          this.showReloadHintBanner();
+        }
+        if (deletedCurrent) {
+          const fallbackProj =
+            this.projects.find((p) => !p.isVirtualUnassigned) ||
+            this.projects[0] ||
+            { id: 'outside-of-project' };
+          this.selectedProjectId = '';
+          await this.selectProject(fallbackProj.id);
+        } else {
+          await this.loadProjectConversations(this.selectedProjectId, { autoSelect: false });
+        }
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+        submitBtn.disabled = false;
+        submitBtn.textContent = this.t('deleteProject');
+      }
+    });
+
+    footerRight.append(cancelBtn, submitBtn);
+    shell.footer.appendChild(footerRight);
+  }
+
+  async openMigrateConversationsModal(sourceProj, presetConversationIds = null) {
+    if (!sourceProj) return;
+    const shell = this.openModalShell(this.t('migrateTitle'), 'migrate-conversations');
+    if (!shell) return;
+
+    const sourceLabel = document.createElement('p');
+    sourceLabel.className = 'gb-ws-modal-desc';
+    const sourceDisplay = sourceProj.isVirtualUnassigned ? this.t('unassignedProject') : sourceProj.name;
+    sourceLabel.textContent = `${this.t('migrateSourceLabel')}${sourceDisplay}`;
+
+    const targetField = document.createElement('div');
+    targetField.className = 'gb-ws-field';
+    const targetLabel = document.createElement('label');
+    targetLabel.className = 'gb-ws-field-label';
+    targetLabel.textContent = this.t('targetProjectLabel');
+    const targetSelect = this.buildTargetProjectSelect(sourceProj.id, true);
+    targetField.append(targetLabel, targetSelect);
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'gb-ws-mig-toolbar';
+    const toggleAllBtn = document.createElement('button');
+    toggleAllBtn.type = 'button';
+    toggleAllBtn.className = 'gb-ws-link-btn';
+    toggleAllBtn.textContent = this.t('migrateSelectAll');
+    const countLabel = document.createElement('span');
+    toolbar.append(toggleAllBtn, countLabel);
+
+    const listBox = document.createElement('div');
+    listBox.className = 'gb-ws-mig-list';
+    listBox.textContent = this.t('loading');
+
+    const errBox = document.createElement('div');
+    errBox.className = 'gb-ws-error-box';
+
+    shell.body.append(sourceLabel, targetField, toolbar, listBox);
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'gb-ws-modal-footer-right';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gb-ws-secondary-btn';
+    cancelBtn.textContent = this.t('cancel');
+    cancelBtn.addEventListener('click', () => this.closeActiveModal());
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'gb-ws-confirm-btn';
+    submitBtn.setAttribute('data-gb-modal-submit', 'true');
+    submitBtn.textContent = this.t('migrateBtn');
+    submitBtn.disabled = true;
+
+    footerRight.append(cancelBtn, submitBtn);
+    shell.footer.appendChild(footerRight);
+
+    const selectedSet = new Set(Array.isArray(presetConversationIds) ? presetConversationIds : []);
+    let items = [];
+
+    const syncSelectedCount = () => {
+      countLabel.textContent = this.t('migrateSelectedCount').replace('{n}', String(selectedSet.size));
+      submitBtn.disabled = selectedSet.size === 0 || !targetSelect.value;
+    };
+
+    try {
+      const res = await this.callBridge('LIST_MIGRATABLE_CONVERSATIONS', {
+        projectId: sourceProj.id,
+        projectIds: sourceProj.projectIds,
+      });
+      items = res && Array.isArray(res.conversations) ? res.conversations : [];
+      if (!Array.isArray(presetConversationIds)) {
+        for (const item of items) {
+          if (!item.archived) selectedSet.add(item.id);
+        }
+      }
+      listBox.replaceChildren();
+      if (items.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'gb-ws-empty';
+        empty.textContent = this.t('migrateEmpty');
+        listBox.appendChild(empty);
+      } else {
+        const checkboxes = [];
+        for (const conv of items) {
+          const row = document.createElement('label');
+          row.className = 'gb-ws-mig-row';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.value = conv.id;
+          cb.checked = selectedSet.has(conv.id);
+          cb.addEventListener('change', () => {
+            if (cb.checked) selectedSet.add(conv.id);
+            else selectedSet.delete(conv.id);
+            syncSelectedCount();
+          });
+          const titleEl = document.createElement('span');
+          titleEl.className = 'gb-ws-mig-title';
+          const suffix =
+            (conv.isRunning ? this.t('runningWarnSuffix') : '') +
+            (conv.archived ? this.t('archivedSuffix') : '');
+          titleEl.textContent = `${conv.title || conv.id}${suffix}`;
+          const metaEl = document.createElement('span');
+          metaEl.className = 'gb-ws-mig-meta';
+          metaEl.textContent = formatRelativeTime(conv.updateTime, (k) => this.t(k));
+          row.append(cb, titleEl, metaEl);
+          listBox.appendChild(row);
+          checkboxes.push({ id: conv.id, cb });
+        }
+        toggleAllBtn.addEventListener('click', () => {
+          const allSelected = selectedSet.size === items.length;
+          selectedSet.clear();
+          for (const entry of checkboxes) {
+            entry.cb.checked = !allSelected;
+            if (!allSelected) selectedSet.add(entry.id);
+          }
+          syncSelectedCount();
+        });
+      }
+      syncSelectedCount();
+    } catch (err) {
+      listBox.textContent = (err && err.message) || String(err);
+    }
+
+    targetSelect.addEventListener('change', () => syncSelectedCount());
+
+    submitBtn.addEventListener('click', async () => {
+      submitBtn.disabled = true;
+      submitBtn.textContent = this.t('submitting');
+      try {
+        if (errBox.parentElement) errBox.remove();
+        const res = await this.callBridge('MOVE_CONVERSATIONS', {
+          conversationIds: Array.from(selectedSet),
+          targetProjectId: targetSelect.value,
+        });
+        if (res && Array.isArray(res.projects)) {
+          this.applyProjectsListUpdate(res.projects);
+        }
+        this.closeActiveModal();
+        if (res && res.needsReloadHint) {
+          this.showReloadHintBanner();
+        }
+        await this.loadProjectConversations(this.selectedProjectId, { autoSelect: false });
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+        submitBtn.disabled = false;
+        submitBtn.textContent = this.t('migrateBtn');
+      }
+    });
   }
 }
 

@@ -1,8 +1,81 @@
+import { execFile, spawn } from 'node:child_process';
+import { statSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { promisify } from 'node:util';
 import type { CDP } from './cdp.js';
 import { isValidExecutionContextId } from './cdp.js';
+import { isWindows } from './platform/index.js';
 import type { WorkspaceLayoutPreferences } from './workspace-prefs.js';
-import { extractWorkspacePrefsPatch } from './workspace-prefs.js';
-import type { WorkspaceService } from './workspace-service.js';
+import { assertValidWincPrefsPatch, extractWorkspacePrefsPatch } from './workspace-prefs.js';
+import { launchWincProject } from './winc-launcher.js';
+import type { DeleteProjectMode, WorkspaceService } from './workspace-service.js';
+
+const execFileAsync = promisify(execFile);
+
+async function defaultPickFolder(): Promise<string> {
+  if (isWindows()) {
+    const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '$owner = New-Object System.Windows.Forms.Form;',
+      '$owner.TopMost = $true;',
+      '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen;',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
+      '$dlg.Description = "选择项目目录";',
+      '$dlg.UseDescriptionForTitle = $true;',
+      '$dlg.ShowNewFolderButton = $true;',
+      'if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {',
+      '  [Console]::Out.Write($dlg.SelectedPath);',
+      '}',
+      '$owner.Dispose();',
+    ].join(' ');
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-STA', '-Command', psScript],
+      { encoding: 'utf8', timeout: 120000, windowsHide: true }
+    );
+    return typeof stdout === 'string' ? stdout.trim() : '';
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const { stdout } = await execFileAsync(
+        'osascript',
+        ['-e', 'POSIX path of (choose folder with prompt "Select Project Folder")'],
+        { encoding: 'utf8', timeout: 120000 }
+      );
+      return typeof stdout === 'string' ? stdout.trim().replace(/\/+$/, '') : '';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('-128') || msg.toLowerCase().includes('cancel')) return '';
+      throw err;
+    }
+  }
+  throw new Error('当前平台暂不支持系统目录选择框，请直接输入完整路径');
+}
+
+async function defaultOpenFolder(folderPath: string): Promise<void> {
+  const trimmed = typeof folderPath === 'string' ? folderPath.trim() : '';
+  if (!trimmed) {
+    throw new Error('项目目录为空');
+  }
+  const resolved = resolve(trimmed);
+  let isDir = false;
+  try {
+    isDir = statSync(resolved).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) {
+    throw new Error(`项目目录不存在: ${resolved}`);
+  }
+  const cmd = isWindows() ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const child = spawn(cmd, [resolved], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: !isWindows(),
+  });
+  child.unref();
+}
 
 export const WORKSPACE_BRIDGE_BINDING_NAME = '__gravityboxWorkspaceBridge';
 
@@ -17,6 +90,9 @@ export interface WorkspaceBridgeDeps {
   getPrefs: () => WorkspaceLayoutPreferences;
   savePrefs: (patch: Partial<WorkspaceLayoutPreferences>) => Promise<WorkspaceLayoutPreferences>;
   getLocale: () => string;
+  launchWincImpl?: (wincExePath: string, projectPath: string) => Promise<{ exePath: string; projectPath: string }>;
+  pickFolderImpl?: () => Promise<string>;
+  openFolderImpl?: (folderPath: string) => Promise<void>;
 }
 
 interface WorkspaceBridgeRequest {
@@ -184,9 +260,132 @@ export class CdpWorkspaceBridge {
 
       if (action === 'SAVE_PREFS') {
         const patch = extractWorkspacePrefsPatch(payload);
+        assertValidWincPrefsPatch(patch, this.deps.getPrefs());
         const nextPrefs = await this.deps.savePrefs(patch);
         await this.pushBridgeResponse(targetId, reqId, true, { prefs: nextPrefs });
         await this.broadcastPrefs(nextPrefs);
+        return;
+      }
+
+      if (action === 'OPEN_WITH_WINC') {
+        const prefs = this.deps.getPrefs();
+        if (!prefs.wincOpenEnabled || !prefs.wincExePath) {
+          await this.pushBridgeResponse(
+            targetId,
+            reqId,
+            false,
+            undefined,
+            '使用 Winc 打开功能未启用或未指定 winc.exe 路径'
+          );
+          return;
+        }
+        const resolved = await this.deps.workspaceService.resolveProjectFolderForSession({
+          projectId: typeof payload.projectId === 'string' ? payload.projectId : '',
+          conversationId: typeof payload.conversationId === 'string' ? payload.conversationId : '',
+        });
+        if (!resolved || !resolved.folderPath) {
+          await this.pushBridgeResponse(
+            targetId,
+            reqId,
+            false,
+            undefined,
+            '当前会话未关联本地项目目录'
+          );
+          return;
+        }
+        const launchFn = this.deps.launchWincImpl || launchWincProject;
+        const launched = await launchFn(prefs.wincExePath, resolved.folderPath);
+        await this.pushBridgeResponse(targetId, reqId, true, {
+          projectId: resolved.projectId,
+          projectPath: launched.projectPath,
+          exePath: launched.exePath,
+        });
+        return;
+      }
+
+      if (action === 'PICK_FOLDER') {
+        const pickFn = this.deps.pickFolderImpl || defaultPickFolder;
+        const folderPath = await pickFn();
+        await this.pushBridgeResponse(targetId, reqId, true, {
+          folderPath: typeof folderPath === 'string' ? folderPath : '',
+        });
+        return;
+      }
+
+      if (action === 'OPEN_PROJECT_FOLDER') {
+        const folderPath = typeof payload.folderPath === 'string' ? payload.folderPath : '';
+        const openFn = this.deps.openFolderImpl || defaultOpenFolder;
+        await openFn(folderPath);
+        await this.pushBridgeResponse(targetId, reqId, true, { folderPath });
+        return;
+      }
+
+      if (action === 'CREATE_PROJECT') {
+        const sortOrder = this.deps.getPrefs().projectSortOrder;
+        const result = await this.deps.workspaceService.createProject({
+          folderPath: typeof payload.folderPath === 'string' ? payload.folderPath : '',
+          name: typeof payload.name === 'string' ? payload.name : undefined,
+          sortOrder,
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, result);
+        return;
+      }
+
+      if (action === 'UPDATE_PROJECT') {
+        const sortOrder = this.deps.getPrefs().projectSortOrder;
+        const projectIds = Array.isArray(payload.projectIds)
+          ? payload.projectIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : undefined;
+        const result = await this.deps.workspaceService.updateProject({
+          projectId: typeof payload.projectId === 'string' ? payload.projectId : '',
+          projectIds,
+          name: typeof payload.name === 'string' ? payload.name : undefined,
+          folderPath: typeof payload.folderPath === 'string' ? payload.folderPath : undefined,
+          sortOrder,
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, result);
+        return;
+      }
+
+      if (action === 'DELETE_PROJECT') {
+        const sortOrder = this.deps.getPrefs().projectSortOrder;
+        const projectIds = Array.isArray(payload.projectIds)
+          ? payload.projectIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : undefined;
+        const result = await this.deps.workspaceService.deleteProject({
+          projectId: typeof payload.projectId === 'string' ? payload.projectId : '',
+          projectIds,
+          mode: payload.mode as DeleteProjectMode,
+          targetProjectId: typeof payload.targetProjectId === 'string' ? payload.targetProjectId : undefined,
+          sortOrder,
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, result);
+        return;
+      }
+
+      if (action === 'LIST_MIGRATABLE_CONVERSATIONS') {
+        const projectIds = Array.isArray(payload.projectIds)
+          ? payload.projectIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : undefined;
+        const conversations = await this.deps.workspaceService.listMigratableConversations({
+          projectId: typeof payload.projectId === 'string' ? payload.projectId : '',
+          projectIds,
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, { conversations });
+        return;
+      }
+
+      if (action === 'MOVE_CONVERSATIONS') {
+        const sortOrder = this.deps.getPrefs().projectSortOrder;
+        const conversationIds = Array.isArray(payload.conversationIds)
+          ? payload.conversationIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const result = await this.deps.workspaceService.moveConversations({
+          conversationIds,
+          targetProjectId: typeof payload.targetProjectId === 'string' ? payload.targetProjectId : '',
+          sortOrder,
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, result);
         return;
       }
 

@@ -202,6 +202,18 @@ async function run() {
       ...(typeof parsedCfg.workspaceFontSizePx === 'number'
         ? { fontSizePx: parsedCfg.workspaceFontSizePx }
         : {}),
+      ...(typeof parsedCfg.workspaceTerminalFontFamily === 'string'
+        ? { terminalFontFamily: parsedCfg.workspaceTerminalFontFamily }
+        : {}),
+      ...(typeof parsedCfg.workspaceTerminalFontSizePx === 'number'
+        ? { terminalFontSizePx: parsedCfg.workspaceTerminalFontSizePx }
+        : {}),
+      ...(typeof parsedCfg.workspaceWincOpenEnabled === 'boolean'
+        ? { wincOpenEnabled: parsedCfg.workspaceWincOpenEnabled }
+        : {}),
+      ...(typeof parsedCfg.workspaceWincExePath === 'string'
+        ? { wincExePath: parsedCfg.workspaceWincExePath }
+        : {}),
     };
   }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(bt('main.channel_config_unreadable')); }
@@ -629,6 +641,10 @@ async function run() {
                   workspaceProseFontFamily: patch.workspacePrefs.proseFontFamily,
                   workspaceCodeFontFamily: patch.workspacePrefs.codeFontFamily,
                   workspaceFontSizePx: patch.workspacePrefs.fontSizePx,
+                  workspaceTerminalFontFamily: patch.workspacePrefs.terminalFontFamily,
+                  workspaceTerminalFontSizePx: patch.workspacePrefs.terminalFontSizePx,
+                  workspaceWincOpenEnabled: patch.workspacePrefs.wincOpenEnabled,
+                  workspaceWincExePath: patch.workspacePrefs.wincExePath,
                 }
               : {}),
             ...(persistTranslationPreference && typeof patch.translationEnabled === 'boolean'

@@ -27,9 +27,11 @@ import { WorkspaceCoordinator } from './controller/workspace-coordinator.js';
 import { CdpSessionManager } from './controller/cdp-session-manager.js';
 import {
   DEFAULT_WORKSPACE_PREFS,
+  assertValidWincPrefsPatch,
   normalizeWorkspacePrefs,
   type WorkspaceLayoutPreferences,
 } from './workspace-prefs.js';
+import { applyTerminalTypographyToTarget, isDefaultTerminalTypography } from './terminal-typography.js';
 import { WorkspaceService } from './workspace-service.js';
 
 export type {
@@ -383,16 +385,35 @@ export class Controller {
   }
 
   public async setWorkspacePrefs(patch: Partial<WorkspaceLayoutPreferences>): Promise<WorkspaceLayoutPreferences> {
+    assertValidWincPrefsPatch(patch, this.workspacePrefs);
     const next = this.options.onSaveWorkspacePrefs
       ? await this.options.onSaveWorkspacePrefs(patch)
       : normalizeWorkspacePrefs(patch, this.workspacePrefs);
     this.workspacePrefs = normalizeWorkspacePrefs(next, this.workspacePrefs);
-    await this.workspace.broadcastPrefs(this.workspacePrefs);
+    await Promise.allSettled([
+      this.workspace.broadcastPrefs(this.workspacePrefs),
+      this.broadcastTerminalTypography(this.workspacePrefs),
+    ]);
     this.publish();
     return { ...this.workspacePrefs };
   }
 
+  private async broadcastTerminalTypography(prefs: WorkspaceLayoutPreferences): Promise<void> {
+    if (this.sessions.stopped || this.sessions.pages.size === 0) return;
+    const targets: PageSession[] = [];
+    for (const session of this.sessions.pages.values()) {
+      if (!session.detaching) {
+        targets.push(session);
+      }
+    }
+    if (targets.length === 0) return;
+    await Promise.allSettled(targets.map(session => applyTerminalTypographyToTarget(session.cdp, prefs)));
+  }
+
   private async mountWorkspaceIfReady(session: PageSession, contextId?: number, navGeneration = 0): Promise<void> {
+    if (!this.sessions.stopped && !session.detaching && !isDefaultTerminalTypography(this.workspacePrefs)) {
+      await applyTerminalTypographyToTarget(session.cdp, this.workspacePrefs);
+    }
     if (session.sourceKind === 'remote') return;
     if (!isValidExecutionContextId(contextId)) return;
     await this.workspace.ensureMounted(session, contextId, navGeneration, { swallowNonStaleError: true });

@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process';
-import { existsSync, type Dirent } from 'node:fs';
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { existsSync, statSync, type Dirent } from 'node:fs';
+import { lstat, mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { ProtobufReader, ProtobufWriter } from './protobuf.js';
 import type { WorkspaceProjectSortOrder } from './workspace-prefs.js';
 import {
   collectLanguageServerCandidates,
@@ -47,9 +49,27 @@ export interface WorkspaceProject {
   name: string;
   folderPaths: string[];
   primaryFolder: string;
+  folderExists: boolean;
+  disambiguateLabel: string;
+  conversationCount: number;
   mtimeMs: number;
   lastConversationTimeMs: number;
   isVirtualUnassigned: boolean;
+}
+
+export type DeleteProjectMode =
+  | 'move_to_unassigned'
+  | 'move_to_project'
+  | 'delete_conversations';
+
+export interface MigratableConversationItem {
+  id: string;
+  projectId: string;
+  title: string;
+  isRunning: boolean;
+  archived: boolean;
+  updateTime: string;
+  updateTimeMs: number;
 }
 
 export interface WorkspaceConversation {
@@ -139,6 +159,290 @@ function normalizeFolderPathKey(folderPath: string, isWinPlatform = isWindows())
     ? unified
     : unified.replace(/\/+$/, '');
   return isWinPlatform ? trimmedTrailing.toLowerCase() : trimmedTrailing;
+}
+
+function isDirectoryExisting(folderPath: string): boolean {
+  if (!folderPath) return false;
+  try {
+    return existsSync(folderPath) && statSync(folderPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function splitFolderSegments(folderPath: string): string[] {
+  const cleaned = String(folderPath || '').trim().replaceAll('\\', '/').replace(/\/+$/, '');
+  if (!cleaned) return [];
+  return cleaned.split('/').filter(Boolean);
+}
+
+/**
+ * 为名称相同的多个真实项目生成最短可区分的父级目录后缀；无重名时返回空字符串。
+ */
+export function applyProjectDisambiguation(projects: WorkspaceProject[]): WorkspaceProject[] {
+  const groups = new Map<string, WorkspaceProject[]>();
+  for (const proj of projects) {
+    if (proj.isVirtualUnassigned) {
+      proj.disambiguateLabel = '';
+      continue;
+    }
+    const key = proj.name.trim().toLowerCase();
+    const list = groups.get(key);
+    if (list) list.push(proj);
+    else groups.set(key, [proj]);
+  }
+
+  for (const list of groups.values()) {
+    if (list.length <= 1) {
+      for (const item of list) item.disambiguateLabel = '';
+      continue;
+    }
+    const parentSegmentsList = list.map((item) => {
+      const segs = splitFolderSegments(item.primaryFolder);
+      return segs.length > 1 ? segs.slice(0, -1) : segs;
+    });
+    const maxDepth = parentSegmentsList.reduce((m, segs) => Math.max(m, segs.length), 0);
+    let chosenDepth = Math.min(1, maxDepth);
+    for (let depth = 1; depth <= Math.min(3, maxDepth); depth++) {
+      const labels = parentSegmentsList.map((segs) => segs.slice(-depth).join('/'));
+      if (new Set(labels).size === labels.length) {
+        chosenDepth = depth;
+        break;
+      }
+      chosenDepth = depth;
+    }
+    const rawLabels = parentSegmentsList.map((segs) => (chosenDepth > 0 ? segs.slice(-chosenDepth).join('/') : ''));
+    const labelCounts = new Map<string, number>();
+    for (const lbl of rawLabels) {
+      labelCounts.set(lbl, (labelCounts.get(lbl) || 0) + 1);
+    }
+    for (let i = 0; i < list.length; i++) {
+      const proj = list[i]!;
+      const lbl = rawLabels[i] || '';
+      if (!lbl) {
+        proj.disambiguateLabel = proj.id.slice(0, 8);
+      } else if ((labelCounts.get(lbl) || 0) > 1) {
+        proj.disambiguateLabel = `${lbl} (${proj.id.slice(0, 6)})`;
+      } else {
+        proj.disambiguateLabel = lbl;
+      }
+    }
+  }
+  return projects;
+}
+
+function buildLocalFolderUri(folderPath: string): string {
+  return pathToFileURL(resolve(folderPath)).toString();
+}
+
+function buildProjectDoc(id: string, name: string, folderUri: string): Record<string, unknown> {
+  return {
+    id,
+    name,
+    projectResources: {
+      resources: [
+        {
+          folderUri,
+        },
+      ],
+    },
+    permissionGrants: {
+      v2Migrated: true,
+    },
+  };
+}
+
+function updateProjectDocResources(doc: any, folderUri: string): Record<string, unknown> {
+  const nextDoc: Record<string, unknown> = doc && typeof doc === 'object' ? { ...doc } : {};
+  const existingResources =
+    doc && doc.projectResources && Array.isArray(doc.projectResources.resources)
+      ? doc.projectResources.resources
+      : [];
+  const firstRes = existingResources[0] && typeof existingResources[0] === 'object' ? { ...existingResources[0] } : null;
+  let updatedFirst: Record<string, unknown>;
+  if (firstRes && firstRes.gitFolder && typeof firstRes.gitFolder === 'object') {
+    updatedFirst = { ...firstRes, gitFolder: { ...firstRes.gitFolder, folderUri } };
+  } else if (firstRes && firstRes.folder && typeof firstRes.folder === 'object') {
+    updatedFirst = { ...firstRes, folder: { ...firstRes.folder, folderUri } };
+  } else if (firstRes && firstRes.localFolder && typeof firstRes.localFolder === 'object') {
+    updatedFirst = { ...firstRes, localFolder: { ...firstRes.localFolder, folderUri } };
+  } else {
+    updatedFirst = { folderUri };
+  }
+  const restResources = existingResources.slice(1);
+  const existingProjectResources =
+    doc && doc.projectResources && typeof doc.projectResources === 'object' ? doc.projectResources : {};
+  nextDoc.projectResources = {
+    ...existingProjectResources,
+    resources: [updatedFirst, ...restResources],
+  };
+  if (!nextDoc.permissionGrants || typeof nextDoc.permissionGrants !== 'object') {
+    nextDoc.permissionGrants = { v2Migrated: true };
+  }
+  return nextDoc;
+}
+
+interface ParsedProtoField {
+  fieldNumber: number;
+  wireType: number;
+  payload: Buffer;
+  rawSlice: Buffer;
+}
+
+function parseProtoFields(buf: Buffer): ParsedProtoField[] | null {
+  const fields: ParsedProtoField[] = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    const start = offset;
+    const tagInfo = ProtobufReader.readVarint(buf, offset);
+    if (!tagInfo || !Number.isSafeInteger(tagInfo[0]) || tagInfo[0] < 8 || tagInfo[0] > 0xffffffff) {
+      return null;
+    }
+    const tag = tagInfo[0];
+    const wireType = tag & 0x07;
+    const fieldNumber = tag >>> 3;
+    offset = tagInfo[1];
+    if (wireType === 0) {
+      const val = ProtobufReader.readVarint(buf, offset);
+      if (!val) return null;
+      offset = val[1];
+      fields.push({
+        fieldNumber,
+        wireType,
+        payload: buf.subarray(tagInfo[1], offset),
+        rawSlice: buf.subarray(start, offset),
+      });
+    } else if (wireType === 1) {
+      if (offset + 8 > buf.length) return null;
+      offset += 8;
+      fields.push({
+        fieldNumber,
+        wireType,
+        payload: buf.subarray(tagInfo[1], offset),
+        rawSlice: buf.subarray(start, offset),
+      });
+    } else if (wireType === 5) {
+      if (offset + 4 > buf.length) return null;
+      offset += 4;
+      fields.push({
+        fieldNumber,
+        wireType,
+        payload: buf.subarray(tagInfo[1], offset),
+        rawSlice: buf.subarray(start, offset),
+      });
+    } else if (wireType === 2) {
+      const lenInfo = ProtobufReader.readVarint(buf, offset);
+      if (!lenInfo || !Number.isSafeInteger(lenInfo[0]) || lenInfo[0] < 0) return null;
+      const len = lenInfo[0];
+      const contentStart = lenInfo[1];
+      if (contentStart + len > buf.length) return null;
+      offset = contentStart + len;
+      fields.push({
+        fieldNumber,
+        wireType,
+        payload: buf.subarray(contentStart, offset),
+        rawSlice: buf.subarray(start, offset),
+      });
+    } else {
+      return null;
+    }
+  }
+  return fields;
+}
+
+function rewriteWorkspaceSubMessage(buf: Buffer, folderUri: string): Buffer {
+  const fields = parseProtoFields(buf);
+  if (!fields) return buf;
+  const out: Buffer[] = [];
+  let wroteF1 = false;
+  let wroteF2 = false;
+  for (const f of fields) {
+    if (f.fieldNumber === 1 && f.wireType === 2) {
+      out.push(ProtobufWriter.encodeString(1, folderUri));
+      wroteF1 = true;
+    } else if (f.fieldNumber === 2 && f.wireType === 2) {
+      out.push(ProtobufWriter.encodeString(2, folderUri));
+      wroteF2 = true;
+    } else if (f.fieldNumber === 3 || f.fieldNumber === 4) {
+      // 目标目录切换后丢弃旧 Git remote / branch，避免误展示旧仓库信息
+      continue;
+    } else {
+      out.push(f.rawSlice);
+    }
+  }
+  if (!wroteF1) out.push(ProtobufWriter.encodeString(1, folderUri));
+  if (!wroteF2) out.push(ProtobufWriter.encodeString(2, folderUri));
+  return Buffer.concat(out);
+}
+
+function rewriteMetadataSubMessage(buf: Buffer, targetProjectId: string, folderUri: string): Buffer {
+  const fields = parseProtoFields(buf);
+  if (!fields) return buf;
+  const out: Buffer[] = [];
+  let wroteF7 = false;
+  let wroteF18 = false;
+  for (const f of fields) {
+    if (f.fieldNumber === 1 && f.wireType === 2 && folderUri) {
+      out.push(ProtobufWriter.encodeLengthDelimited(1, rewriteWorkspaceSubMessage(f.payload, folderUri)));
+    } else if (f.fieldNumber === 7 && f.wireType === 2 && folderUri) {
+      out.push(ProtobufWriter.encodeString(7, folderUri));
+      wroteF7 = true;
+    } else if (f.fieldNumber === 18 && f.wireType === 2) {
+      out.push(ProtobufWriter.encodeString(18, targetProjectId));
+      wroteF18 = true;
+    } else {
+      out.push(f.rawSlice);
+    }
+  }
+  if (folderUri && !wroteF7) {
+    out.push(ProtobufWriter.encodeString(7, folderUri));
+  }
+  if (!wroteF18) {
+    out.push(ProtobufWriter.encodeString(18, targetProjectId));
+  }
+  return Buffer.concat(out);
+}
+
+/**
+ * 无损更新 conversation_summaries.raw_summary Protobuf 中的 project_id (f17.f18) 与工作区路径 (f9 / f17.f1 / f17.f7)。
+ */
+export function rewriteRawSummaryProject(
+  rawSummary: unknown,
+  targetProjectId: string,
+  targetFolderUri: string
+): Uint8Array | null {
+  if (!(rawSummary instanceof Uint8Array) || rawSummary.length === 0) return null;
+  const buf = Buffer.from(rawSummary);
+  const fields = parseProtoFields(buf);
+  if (!fields) return rawSummary;
+  const out: Buffer[] = [];
+  let keptFirstWorkspace = false;
+  let wroteMetadata = false;
+  for (const f of fields) {
+    if (f.fieldNumber === 9 && f.wireType === 2 && targetFolderUri) {
+      if (!keptFirstWorkspace) {
+        out.push(ProtobufWriter.encodeLengthDelimited(9, rewriteWorkspaceSubMessage(f.payload, targetFolderUri)));
+        keptFirstWorkspace = true;
+      }
+    } else if (f.fieldNumber === 17 && f.wireType === 2) {
+      out.push(
+        ProtobufWriter.encodeLengthDelimited(
+          17,
+          rewriteMetadataSubMessage(f.payload, targetProjectId, targetFolderUri)
+        )
+      );
+      wroteMetadata = true;
+    } else {
+      out.push(f.rawSlice);
+    }
+  }
+  if (!wroteMetadata) {
+    const metaPayload = targetFolderUri
+      ? Buffer.concat([ProtobufWriter.encodeString(7, targetFolderUri), ProtobufWriter.encodeString(18, targetProjectId)])
+      : ProtobufWriter.encodeString(18, targetProjectId);
+    out.push(ProtobufWriter.encodeLengthDelimited(17, metaPayload));
+  }
+  return Buffer.concat(out);
 }
 
 const TRAILING_NUMERIC_SUFFIX_RE = /^(.+?)\s+\d+$/;
@@ -322,11 +626,13 @@ export async function listLocalProjects(
     const seenIds = new Set<string>();
     let maxMtime = 0;
     let maxConvTime = 0;
+    let totalChats = 0;
     for (const item of bucket) {
       if (!seenIds.has(item.id)) {
         seenIds.add(item.id);
         mergedIds.push(item.id);
       }
+      totalChats += item.chatCount;
       if (item.mtimeMs > maxMtime) maxMtime = item.mtimeMs;
       if (item.lastConversationTimeMs > maxConvTime) maxConvTime = item.lastConversationTimeMs;
     }
@@ -336,6 +642,9 @@ export async function listLocalProjects(
       name: pickCleanProjectName(bucket),
       folderPaths: primary.folderPaths,
       primaryFolder: primary.primaryFolder,
+      folderExists: isDirectoryExisting(primary.primaryFolder),
+      disambiguateLabel: '',
+      conversationCount: totalChats,
       mtimeMs: maxMtime,
       lastConversationTimeMs: maxConvTime,
       isVirtualUnassigned: false,
@@ -345,10 +654,14 @@ export async function listLocalProjects(
   const unassignedStat = convStats.get(UNASSIGNED_PROJECT_ID);
   const emptyStat = convStats.get('');
   const cliStat = convStats.get('default-cli-project');
+  const unassignedCount =
+    (unassignedStat ? unassignedStat.count : 0) +
+    (emptyStat ? emptyStat.count : 0) +
+    (cliStat ? cliStat.count : 0);
   const unassignedLastConv = Math.max(
-    unassignedStat?.lastConversationTimeMs ?? 0,
-    emptyStat?.lastConversationTimeMs ?? 0,
-    cliStat?.lastConversationTimeMs ?? 0
+    unassignedStat ? unassignedStat.lastConversationTimeMs : 0,
+    emptyStat ? emptyStat.lastConversationTimeMs : 0,
+    cliStat ? cliStat.lastConversationTimeMs : 0
   );
 
   projects.push({
@@ -357,11 +670,15 @@ export async function listLocalProjects(
     name: UNASSIGNED_PROJECT_ID,
     folderPaths: [],
     primaryFolder: '',
+    folderExists: true,
+    disambiguateLabel: '',
+    conversationCount: unassignedCount,
     mtimeMs: 0,
     lastConversationTimeMs: unassignedLastConv,
     isVirtualUnassigned: true,
   });
 
+  applyProjectDisambiguation(projects);
   return sortWorkspaceProjects(projects, sortOrder);
 }
 
@@ -407,8 +724,8 @@ export function normalizeConversationRecord(raw: any): WorkspaceConversation | n
 
 export function sortWorkspaceConversations(conversations: readonly WorkspaceConversation[]): WorkspaceConversation[] {
   return [...conversations].sort((a, b) => {
-    if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
     if (b.updateTimeMs !== a.updateTimeMs) return b.updateTimeMs - a.updateTimeMs;
     return a.id.localeCompare(b.id);
   });
@@ -921,6 +1238,26 @@ export class WorkspaceService {
           : '';
       const filterIds = includeOnlyIds.length > 0 ? includeOnlyIds : excludeArchivedIds;
 
+      const pinnedSet = new Set<string>();
+      const runningSet = new Set<string>();
+      for (const [id, live] of liveMetaMap) {
+        if (live.pinned === true) pinnedSet.add(id);
+        if (live.isRunning) runningSet.add(id);
+      }
+      for (const [id, ov] of this.annotationOverrides) {
+        if (ov.pinned === true) pinnedSet.add(id);
+        else if (ov.pinned === false) pinnedSet.delete(id);
+      }
+      const pinnedOrderIds = pinnedSet.size > 0 && pinnedSet.size <= 200 ? [...pinnedSet] : [];
+      const runningOrderIds = runningSet.size > 0 && runningSet.size <= 200 ? [...runningSet] : [];
+
+      const pinnedOrderClause = pinnedOrderIds.length > 0
+        ? `CASE WHEN conversation_id IN (${pinnedOrderIds.map(() => '?').join(', ')}) THEN 0 ELSE 1 END ASC,\n          `
+        : '';
+      const runningOrderClause = runningOrderIds.length > 0
+        ? `CASE WHEN status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1 OR conversation_id IN (${runningOrderIds.map(() => '?').join(', ')}) THEN 0 ELSE 1 END ASC,`
+        : `CASE WHEN status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1 THEN 0 ELSE 1 END ASC,`;
+
       const sql = `
         SELECT
           conversation_id,
@@ -933,13 +1270,13 @@ export class WorkspaceService {
         FROM conversation_summaries
         WHERE ${whereClause}${archivedFilterClause}
         ORDER BY
-          CASE WHEN status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1 THEN 0 ELSE 1 END ASC,
+          ${pinnedOrderClause}${runningOrderClause}
           last_modified_time DESC
         LIMIT ? OFFSET ?
       `;
       const queryParams: Array<string | number> = isUnassigned
-        ? [options.projectId, ...filterIds, options.pageSize + 1, options.offset]
-        : [...targetIds, ...filterIds, options.pageSize + 1, options.offset];
+        ? [options.projectId, ...filterIds, ...pinnedOrderIds, ...runningOrderIds, options.pageSize + 1, options.offset]
+        : [...targetIds, ...filterIds, ...pinnedOrderIds, ...runningOrderIds, options.pageSize + 1, options.offset];
       const rows = db.prepare(sql).all(...queryParams) as Array<Record<string, any>>;
       const hasMore = rows.length > options.pageSize;
       const sliced = hasMore ? rows.slice(0, options.pageSize) : rows;
@@ -1218,5 +1555,765 @@ export class WorkspaceService {
       }
     }
     return updated;
+  }
+
+  private resolveConversationProjectIdFromRecent(conversationId: string): string {
+    for (const [pid, list] of this.recentCreatedByProject) {
+      if (list.some((item) => item.id === conversationId)) {
+        if (pid && pid !== UNASSIGNED_PROJECT_ID) return pid;
+      }
+    }
+    return '';
+  }
+
+  private async resolveConversationProjectIdFromSqlite(conversationId: string): Promise<string> {
+    if (!existsSync(this.summariesDbPath)) return '';
+    let db: DatabaseSync | undefined;
+    try {
+      const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+      db = new SqliteDatabaseSync(this.summariesDbPath, { readOnly: true, timeout: 1000 });
+      let currentId = conversationId;
+      for (let depth = 0; depth < 3 && currentId; depth++) {
+        const row = db
+          .prepare('SELECT project_id, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
+          .get(currentId) as { project_id?: unknown; parent_conversation_id?: unknown } | undefined;
+        if (!row) break;
+        const pid = typeof row.project_id === 'string' ? row.project_id.trim() : '';
+        if (pid && pid !== UNASSIGNED_PROJECT_ID && pid !== 'default-cli-project') {
+          return pid;
+        }
+        const parentId = typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : '';
+        if (!parentId || parentId === currentId) break;
+        currentId = parentId;
+      }
+      return '';
+    } catch {
+      return '';
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+  }
+
+  /**
+   * 根据当前会话 ID 和/或项目 ID 解析关联的本地项目主目录路径。
+   */
+  public async resolveProjectFolderForSession(options: {
+    projectId?: string;
+    conversationId?: string;
+  }): Promise<{ projectId: string; folderPath: string; folderPaths: string[] } | null> {
+    const rawConvId = typeof options.conversationId === 'string' ? options.conversationId.trim() : '';
+    const rawProjectId = typeof options.projectId === 'string' ? options.projectId.trim() : '';
+
+    const candidateProjectIds: string[] = [];
+    if (rawConvId) {
+      const fromRecent = this.resolveConversationProjectIdFromRecent(rawConvId);
+      if (fromRecent) candidateProjectIds.push(fromRecent);
+      const fromSqlite = await this.resolveConversationProjectIdFromSqlite(rawConvId);
+      if (fromSqlite && !candidateProjectIds.includes(fromSqlite)) {
+        candidateProjectIds.push(fromSqlite);
+      }
+    }
+    if (
+      rawProjectId &&
+      rawProjectId !== UNASSIGNED_PROJECT_ID &&
+      rawProjectId !== 'default-cli-project' &&
+      !candidateProjectIds.includes(rawProjectId)
+    ) {
+      candidateProjectIds.push(rawProjectId);
+    }
+
+    if (candidateProjectIds.length === 0) {
+      return null;
+    }
+
+    const projects = await this.listProjects();
+    for (const pid of candidateProjectIds) {
+      const matched = projects.find(
+        (proj) =>
+          !proj.isVirtualUnassigned &&
+          (proj.id === pid || (Array.isArray(proj.projectIds) && proj.projectIds.includes(pid)))
+      );
+      if (matched && matched.primaryFolder) {
+        return {
+          projectId: matched.id,
+          folderPath: matched.primaryFolder,
+          folderPaths: matched.folderPaths,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  private getProjectsDir(): string {
+    return join(this.geminiDir, 'config', 'projects');
+  }
+
+  private normalizeUserFolderPath(rawPath: string): string {
+    let trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
+    if (
+      trimmed.length >= 2 &&
+      ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+        (trimmed.startsWith("'") && trimmed.endsWith("'")))
+    ) {
+      trimmed = trimmed.slice(1, -1).trim();
+    }
+    return trimmed ? resolve(trimmed) : '';
+  }
+
+  private async assertExistingDirectory(folderPath: string): Promise<string> {
+    const resolvedPath = this.normalizeUserFolderPath(folderPath);
+    if (!resolvedPath) {
+      throw new Error('请选择或输入有效的本地项目目录');
+    }
+    let st;
+    try {
+      st = await stat(resolvedPath);
+    } catch {
+      throw new Error(`目标目录不存在: ${resolvedPath}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`目标路径不是文件夹: ${resolvedPath}`);
+    }
+    return resolvedPath;
+  }
+
+  private async findProjectFilesByIds(targetIds: ReadonlySet<string>): Promise<Array<{ id: string; filePath: string; doc: any }>> {
+    const projectsDir = this.getProjectsDir();
+    let entries: Dirent[] = [];
+    try {
+      entries = await readdir(projectsDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const results: Array<{ id: string; filePath: string; doc: any }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const filePath = join(projectsDir, entry.name);
+      try {
+        const st = await lstat(filePath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PROJECT_FILE_BYTES) continue;
+        const parsed = JSON.parse(await readFile(filePath, 'utf8'));
+        if (parsed && parsed.sidecar && typeof parsed.sidecar === 'object') continue;
+        const docId =
+          typeof (parsed && parsed.id) === 'string' && parsed.id.trim()
+            ? parsed.id.trim()
+            : entry.name.replace(/\.json$/i, '');
+        if (targetIds.has(docId)) {
+          results.push({ id: docId, filePath, doc: parsed });
+        }
+      } catch {
+        // 跳过损坏文件
+      }
+    }
+    return results;
+  }
+
+  private async getSummaryTableColumns(db: DatabaseSync): Promise<Set<string>> {
+    const cols = new Set<string>();
+    const rows = db.prepare('PRAGMA table_info(conversation_summaries)').all() as Array<{ name?: unknown }>;
+    for (const row of rows) {
+      if (typeof row.name === 'string' && row.name) {
+        cols.add(row.name);
+      }
+    }
+    return cols;
+  }
+
+  private updateSqliteConversationsProject(
+    db: DatabaseSync,
+    cols: ReadonlySet<string>,
+    whereSql: string,
+    whereParams: ReadonlyArray<string>,
+    targetProjectId: string,
+    targetFolderUri: string
+  ): number {
+    const hasWorkspaceUris = cols.has('workspace_uris');
+    const hasRawSummary = cols.has('raw_summary');
+    const selectCols = ['conversation_id'];
+    if (hasRawSummary) selectCols.push('raw_summary');
+    const targetRows = db
+      .prepare(`SELECT ${selectCols.join(', ')} FROM conversation_summaries WHERE ${whereSql}`)
+      .all(...whereParams) as Array<{ conversation_id?: unknown; raw_summary?: unknown }>;
+
+    if (targetRows.length === 0) return 0;
+
+    const nextWorkspaceUrisJson = targetFolderUri ? JSON.stringify([targetFolderUri]) : '';
+    const updateSimpleStmt = hasWorkspaceUris && targetFolderUri
+      ? db.prepare('UPDATE conversation_summaries SET project_id = ?, workspace_uris = ? WHERE conversation_id = ?')
+      : db.prepare('UPDATE conversation_summaries SET project_id = ? WHERE conversation_id = ?');
+    const updateWithRawStmt = hasRawSummary
+      ? hasWorkspaceUris && targetFolderUri
+        ? db.prepare('UPDATE conversation_summaries SET project_id = ?, workspace_uris = ?, raw_summary = ? WHERE conversation_id = ?')
+        : db.prepare('UPDATE conversation_summaries SET project_id = ?, raw_summary = ? WHERE conversation_id = ?')
+      : null;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of targetRows) {
+        const cid = typeof row.conversation_id === 'string' ? row.conversation_id : '';
+        if (!cid) continue;
+        const rewrittenRaw =
+          hasRawSummary && row.raw_summary instanceof Uint8Array
+            ? rewriteRawSummaryProject(row.raw_summary, targetProjectId, targetFolderUri)
+            : null;
+        if (updateWithRawStmt && rewrittenRaw) {
+          if (hasWorkspaceUris && targetFolderUri) {
+            updateWithRawStmt.run(targetProjectId, nextWorkspaceUrisJson, rewrittenRaw, cid);
+          } else {
+            updateWithRawStmt.run(targetProjectId, rewrittenRaw, cid);
+          }
+        } else if (hasWorkspaceUris && targetFolderUri) {
+          updateSimpleStmt.run(targetProjectId, nextWorkspaceUrisJson, cid);
+        } else {
+          updateSimpleStmt.run(targetProjectId, cid);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+    return targetRows.length;
+  }
+
+  /**
+   * 新建项目：允许不同物理路径但目录名相同的项目存在，仅拦截完全相同路径的重复添加。
+   */
+  public async createProject(options: {
+    folderPath: string;
+    name?: string;
+    sortOrder?: WorkspaceProjectSortOrder;
+  }): Promise<{ project: WorkspaceProject; projects: WorkspaceProject[] }> {
+    const resolvedPath = await this.assertExistingDirectory(options.folderPath);
+    const targetPathKey = normalizeFolderPathKey(resolvedPath, this.useWindowsInspect);
+    const existing = await this.listProjects(options.sortOrder || 'recent_desc');
+    const samePathProj = existing.find(
+      (p) => !p.isVirtualUnassigned && normalizeFolderPathKey(p.primaryFolder, this.useWindowsInspect) === targetPathKey
+    );
+    if (samePathProj) {
+      throw new Error(`该目录对应的项目已存在（${samePathProj.name}）`);
+    }
+
+    const rawName = typeof options.name === 'string' ? options.name.trim() : '';
+    const fallbackName = basename(resolvedPath.replace(/[\\/]+$/, '')) || resolvedPath;
+    const projectName = rawName || fallbackName;
+    const projectId = randomUUID();
+    const folderUri = buildLocalFolderUri(resolvedPath);
+
+    let createdViaRpc = false;
+    try {
+      await this.callRpc(lsRpcPath(LS_RPC_METHODS.CREATE_PROJECT), {
+        projectId,
+        project: {
+          id: projectId,
+          name: projectName,
+          projectResources: {
+            resources: [{ folderUri }],
+          },
+        },
+      });
+      createdViaRpc = true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAlreadyExistsOrOffline =
+        msg.includes('already_exists') ||
+        msg.includes('not reachable') ||
+        msg.includes('409');
+      if (!isAlreadyExistsOrOffline) {
+        throw err;
+      }
+    }
+
+    const projectsDir = this.getProjectsDir();
+    const targetFile = join(projectsDir, `${projectId}.json`);
+    if (!createdViaRpc || !existsSync(targetFile)) {
+      await mkdir(projectsDir, { recursive: true });
+      const doc = buildProjectDoc(projectId, projectName, folderUri);
+      await writeFile(targetFile, JSON.stringify(doc, null, 2), 'utf8');
+    }
+
+    this.aliasMapCache = null;
+    const projects = await this.listProjects(options.sortOrder || 'recent_desc');
+    const createdProj = projects.find(
+      (p) => !p.isVirtualUnassigned && (p.id === projectId || p.projectIds.includes(projectId))
+    );
+    if (!createdProj) {
+      throw new Error('项目创建后未能读取配置');
+    }
+    return { project: createdProj, projects };
+  }
+
+  /**
+   * 重命名或重定位本地项目绑定目录。
+   */
+  public async updateProject(options: {
+    projectId: string;
+    projectIds?: string[];
+    name?: string;
+    folderPath?: string;
+    sortOrder?: WorkspaceProjectSortOrder;
+  }): Promise<{ project: WorkspaceProject; projects: WorkspaceProject[]; needsReloadHint: boolean }> {
+    const rawId = typeof options.projectId === 'string' ? options.projectId.trim() : '';
+    if (!rawId || rawId === UNASSIGNED_PROJECT_ID) {
+      throw new Error('无效的项目 ID');
+    }
+    const projectsBefore = await this.listProjects(options.sortOrder || 'recent_desc');
+    const currentProj = projectsBefore.find(
+      (p) => !p.isVirtualUnassigned && (p.id === rawId || p.projectIds.includes(rawId))
+    );
+    if (!currentProj) {
+      throw new Error('未找到目标项目');
+    }
+
+    const nextName =
+      typeof options.name === 'string' && options.name.trim()
+        ? options.name.trim()
+        : currentProj.name;
+
+    let nextFolderPath = currentProj.primaryFolder;
+    let folderChanged = false;
+    if (typeof options.folderPath === 'string' && options.folderPath.trim()) {
+      const resolvedPath = await this.assertExistingDirectory(options.folderPath);
+      const nextKey = normalizeFolderPathKey(resolvedPath, this.useWindowsInspect);
+      const oldKey = normalizeFolderPathKey(currentProj.primaryFolder, this.useWindowsInspect);
+      if (nextKey !== oldKey) {
+        const conflict = projectsBefore.find(
+          (p) =>
+            !p.isVirtualUnassigned &&
+            p.id !== currentProj.id &&
+            normalizeFolderPathKey(p.primaryFolder, this.useWindowsInspect) === nextKey
+        );
+        if (conflict) {
+          throw new Error(`目标目录已绑定项目“${conflict.name}”，请使用迁移对话功能`);
+        }
+        nextFolderPath = resolvedPath;
+        folderChanged = true;
+      }
+    }
+
+    const idsToUpdate = Array.from(
+      new Set([
+        ...currentProj.projectIds,
+        ...(Array.isArray(options.projectIds) ? options.projectIds.filter((x) => typeof x === 'string' && x.trim()) : []),
+      ])
+    );
+    const nextFolderUri = nextFolderPath ? buildLocalFolderUri(nextFolderPath) : '';
+
+    // 主 ID 优先走官方 UpdateProject RPC 实时同步内存与磁盘
+    const updateMasks: string[] = [];
+    if (nextName !== currentProj.name) updateMasks.push('name');
+    if (folderChanged && nextFolderUri) updateMasks.push('projectResources');
+
+    let rpcSucceeded = false;
+    if (updateMasks.length > 0) {
+      try {
+        await this.callRpc(lsRpcPath(LS_RPC_METHODS.UPDATE_PROJECT), {
+          project: {
+            id: currentProj.id,
+            name: nextName,
+            ...(nextFolderUri
+              ? { projectResources: { resources: [{ folderUri: nextFolderUri }] } }
+              : {}),
+          },
+          updateMask: updateMasks.join(','),
+        });
+        rpcSucceeded = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const allowFallback =
+          msg.includes('already_exists') ||
+          msg.includes('not reachable') ||
+          msg.includes('409');
+        if (!allowFallback) {
+          throw err;
+        }
+      }
+    }
+
+    const fileEntries = await this.findProjectFilesByIds(new Set(idsToUpdate));
+    for (const entry of fileEntries) {
+      const existingName = typeof (entry.doc && entry.doc.name) === 'string' ? entry.doc.name : '';
+      const existingFolders = extractFolderPathsFromProjectDoc(entry.doc);
+      const existingUri = existingFolders[0] ? buildLocalFolderUri(existingFolders[0]) : '';
+      if (
+        rpcSucceeded &&
+        entry.id === currentProj.id &&
+        existingName === nextName &&
+        (!folderChanged || existingUri === nextFolderUri)
+      ) {
+        continue;
+      }
+      let updatedDoc: Record<string, unknown> =
+        entry.doc && typeof entry.doc === 'object' ? { ...entry.doc } : { id: entry.id };
+      updatedDoc.id = entry.id;
+      updatedDoc.name = nextName;
+      if (folderChanged && nextFolderUri) {
+        updatedDoc = updateProjectDocResources(updatedDoc, nextFolderUri);
+      }
+      await writeFile(entry.filePath, JSON.stringify(updatedDoc, null, 2), 'utf8');
+    }
+
+    this.aliasMapCache = null;
+    const projects = await this.listProjects(options.sortOrder || 'recent_desc');
+    const updatedProj = projects.find(
+      (p) => !p.isVirtualUnassigned && (p.id === currentProj.id || p.projectIds.includes(currentProj.id))
+    );
+    return {
+      project: updatedProj || { ...currentProj, name: nextName, primaryFolder: nextFolderPath },
+      projects,
+      needsReloadHint: folderChanged && currentProj.conversationCount > 0,
+    };
+  }
+
+  /**
+   * 读取指定项目下可供批量迁移的对话列表（排除子智能体会话）。
+   */
+  public async listMigratableConversations(options: {
+    projectId: string;
+    projectIds?: string[];
+  }): Promise<MigratableConversationItem[]> {
+    const projectId =
+      typeof options.projectId === 'string' && options.projectId.trim()
+        ? options.projectId.trim()
+        : UNASSIGNED_PROJECT_ID;
+    const aliasIds = await this.resolveAliasProjectIds(projectId, options.projectIds);
+    const items: MigratableConversationItem[] = [];
+    const seen = new Set<string>();
+
+    if (existsSync(this.summariesDbPath)) {
+      let db: DatabaseSync | undefined;
+      try {
+        const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+        db = new SqliteDatabaseSync(this.summariesDbPath, { readOnly: true, timeout: 1000 });
+        const archivedIds = this.getArchivedConversationIds(db);
+        const isUnassigned = projectId === UNASSIGNED_PROJECT_ID;
+        const targetIds = aliasIds.length > 0 ? aliasIds.slice(0, 200) : [projectId];
+        const whereClause = isUnassigned
+          ? `parent_conversation_id = '' AND (project_id = ? OR project_id = '' OR project_id = 'default-cli-project')`
+          : targetIds.length === 1
+            ? `parent_conversation_id = '' AND project_id = ?`
+            : `parent_conversation_id = '' AND project_id IN (${targetIds.map(() => '?').join(', ')})`;
+        const params = isUnassigned ? [projectId] : targetIds;
+        const rows = db
+          .prepare(
+            `SELECT conversation_id, title, preview, project_id, status, not_fully_idle, last_modified_time
+             FROM conversation_summaries
+             WHERE ${whereClause}
+             ORDER BY last_modified_time DESC
+             LIMIT 500`
+          )
+          .all(...params) as Array<Record<string, any>>;
+
+        for (const row of rows) {
+          const cid = String(row.conversation_id || '').trim();
+          if (!cid || seen.has(cid)) continue;
+          seen.add(cid);
+          const rawStatus = String(row.status || '');
+          const isRunning = rawStatus.includes('RUNNING') || Number(row.not_fully_idle) === 1;
+          const summary = String(row.preview || '').trim();
+          const title = String(row.title || '').trim() || summary || cid;
+          const updateTime = String(row.last_modified_time || '');
+          items.push({
+            id: cid,
+            projectId: String(row.project_id || '').trim() || UNASSIGNED_PROJECT_ID,
+            title,
+            isRunning,
+            archived: archivedIds.has(cid),
+            updateTime,
+            updateTimeMs: parseTimestampMs(updateTime),
+          });
+        }
+      } finally {
+        try {
+          if (db) db.close();
+        } catch {}
+      }
+    }
+
+    const recentCheckIds = aliasIds.length > 0 ? aliasIds : [projectId];
+    for (const pid of recentCheckIds) {
+      const recent = this.recentCreatedByProject.get(pid);
+      if (!recent) continue;
+      for (const conv of recent) {
+        if (seen.has(conv.id)) continue;
+        seen.add(conv.id);
+        items.unshift({
+          id: conv.id,
+          projectId: conv.projectId,
+          title: conv.title || conv.summary || conv.id,
+          isRunning: conv.isRunning,
+          archived: conv.archived,
+          updateTime: conv.updateTime,
+          updateTimeMs: conv.updateTimeMs,
+        });
+      }
+    }
+
+    return items;
+  }
+
+  /**
+   * 批量迁移指定对话到目标项目（同时更新 SQLite project_id、workspace_uris 及 raw_summary）。
+   */
+  public async moveConversations(options: {
+    conversationIds: string[];
+    targetProjectId: string;
+    sortOrder?: WorkspaceProjectSortOrder;
+  }): Promise<{ movedCount: number; needsReloadHint: boolean; projects: WorkspaceProject[] }> {
+    const cleanIds = Array.from(
+      new Set(
+        (Array.isArray(options.conversationIds) ? options.conversationIds : [])
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => x.trim())
+      )
+    );
+    if (cleanIds.length === 0) {
+      throw new Error('请至少选择一条需要迁移的对话');
+    }
+
+    const rawTargetId = typeof options.targetProjectId === 'string' ? options.targetProjectId.trim() : '';
+    if (!rawTargetId) {
+      throw new Error('请选择目标项目');
+    }
+
+    const projectsBefore = await this.listProjects(options.sortOrder || 'recent_desc');
+    let canonicalTargetId = UNASSIGNED_PROJECT_ID;
+    let targetFolderUri = '';
+    if (rawTargetId !== UNASSIGNED_PROJECT_ID) {
+      const matched = projectsBefore.find(
+        (p) => !p.isVirtualUnassigned && (p.id === rawTargetId || p.projectIds.includes(rawTargetId))
+      );
+      if (!matched) {
+        throw new Error('目标项目不存在');
+      }
+      canonicalTargetId = matched.id;
+      if (matched.primaryFolder) {
+        targetFolderUri = buildLocalFolderUri(matched.primaryFolder);
+      }
+    }
+
+    let movedCount = 0;
+    if (existsSync(this.summariesDbPath)) {
+      const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+      const db = new SqliteDatabaseSync(this.summariesDbPath, { timeout: 3000 });
+      try {
+        const cols = await this.getSummaryTableColumns(db);
+        const hasParent = cols.has('parent_conversation_id');
+        // 分批更新避免 SQLite 变量上限，并一并带走子智能体会话
+        for (let i = 0; i < cleanIds.length; i += 200) {
+          const chunk = cleanIds.slice(i, i + 200);
+          const placeholders = chunk.map(() => '?').join(', ');
+          const whereSql = hasParent
+            ? `conversation_id IN (${placeholders}) OR parent_conversation_id IN (${placeholders})`
+            : `conversation_id IN (${placeholders})`;
+          const whereParams = hasParent ? [...chunk, ...chunk] : chunk;
+          movedCount += this.updateSqliteConversationsProject(
+            db,
+            cols,
+            whereSql,
+            whereParams,
+            canonicalTargetId,
+            targetFolderUri
+          );
+        }
+      } finally {
+        try {
+          db.close();
+        } catch {}
+      }
+    }
+
+    // 同步内存 recentCreatedByProject 缓存
+    const idSet = new Set(cleanIds);
+    const movedMemItems: WorkspaceConversation[] = [];
+    for (const [pid, list] of this.recentCreatedByProject) {
+      const kept: WorkspaceConversation[] = [];
+      for (const item of list) {
+        if (idSet.has(item.id)) {
+          movedMemItems.push({ ...item, projectId: canonicalTargetId });
+        } else {
+          kept.push(item);
+        }
+      }
+      if (kept.length > 0) this.recentCreatedByProject.set(pid, kept);
+      else this.recentCreatedByProject.delete(pid);
+    }
+    if (movedMemItems.length > 0) {
+      const destList = this.recentCreatedByProject.get(canonicalTargetId) || [];
+      this.recentCreatedByProject.set(canonicalTargetId, [...movedMemItems, ...destList].slice(0, 20));
+      if (movedCount === 0) movedCount = movedMemItems.length;
+    }
+
+    this.recordProjectActivity([canonicalTargetId], Date.now());
+    this.aliasMapCache = null;
+    const projects = await this.listProjects(options.sortOrder || 'recent_desc');
+    return {
+      movedCount,
+      needsReloadHint: movedCount > 0 && canonicalTargetId !== UNASSIGNED_PROJECT_ID,
+      projects,
+    };
+  }
+
+  /**
+   * 删除本地项目记录，按用户选择的模式处理其历史对话：
+   * - move_to_unassigned: 移入「无项目」后仅删除 .json（不触发 DeleteProject 级联删对话）
+   * - move_to_project: 迁移到目标项目后仅删除 .json
+   * - delete_conversations: 确认无运行中会话后，连带清理历史对话
+   */
+  public async deleteProject(options: {
+    projectId: string;
+    projectIds?: string[];
+    mode: DeleteProjectMode;
+    targetProjectId?: string;
+    sortOrder?: WorkspaceProjectSortOrder;
+  }): Promise<{ deletedProjectId: string; affectedConversations: number; needsReloadHint: boolean; projects: WorkspaceProject[] }> {
+    const rawId = typeof options.projectId === 'string' ? options.projectId.trim() : '';
+    if (!rawId || rawId === UNASSIGNED_PROJECT_ID) {
+      throw new Error('「无项目」虚拟分组不可删除');
+    }
+    const mode = options.mode;
+    if (mode !== 'move_to_unassigned' && mode !== 'move_to_project' && mode !== 'delete_conversations') {
+      throw new Error('无效的删除模式');
+    }
+
+    const projectsBefore = await this.listProjects(options.sortOrder || 'recent_desc');
+    const currentProj = projectsBefore.find(
+      (p) => !p.isVirtualUnassigned && (p.id === rawId || p.projectIds.includes(rawId))
+    );
+    if (!currentProj) {
+      throw new Error('未找到要删除的项目');
+    }
+
+    const aliasIds = Array.from(
+      new Set([
+        ...currentProj.projectIds,
+        ...(Array.isArray(options.projectIds) ? options.projectIds.filter((x) => typeof x === 'string' && x.trim()) : []),
+      ])
+    );
+
+    let destProjectId = UNASSIGNED_PROJECT_ID;
+    let destFolderUri = '';
+    if (mode === 'move_to_project') {
+      const targetId = typeof options.targetProjectId === 'string' ? options.targetProjectId.trim() : '';
+      if (!targetId || targetId === UNASSIGNED_PROJECT_ID || aliasIds.includes(targetId)) {
+        throw new Error('请选择有效的迁移目标项目');
+      }
+      const targetProj = projectsBefore.find(
+        (p) => !p.isVirtualUnassigned && (p.id === targetId || p.projectIds.includes(targetId))
+      );
+      if (!targetProj) {
+        throw new Error('迁移目标项目不存在');
+      }
+      destProjectId = targetProj.id;
+      if (targetProj.primaryFolder) {
+        destFolderUri = buildLocalFolderUri(targetProj.primaryFolder);
+      }
+    }
+
+    let affectedConversations = 0;
+
+    if (mode === 'delete_conversations') {
+      if (existsSync(this.summariesDbPath)) {
+        const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+        const dbCheck = new SqliteDatabaseSync(this.summariesDbPath, { readOnly: true, timeout: 2000 });
+        try {
+          const placeholders = aliasIds.map(() => '?').join(', ');
+          const runningRow = dbCheck
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM conversation_summaries
+               WHERE project_id IN (${placeholders}) AND (status LIKE '%RUNNING%' OR not_fully_idle = 1)`
+            )
+            .get(...aliasIds) as { cnt?: unknown } | undefined;
+          if (Number(runningRow && runningRow.cnt) > 0) {
+            throw new Error('该项目下仍有正在运行中的对话，请先停止后再删除');
+          }
+        } finally {
+          try {
+            dbCheck.close();
+          } catch {}
+        }
+      }
+
+      for (const pid of aliasIds) {
+        try {
+          await this.callRpc(lsRpcPath(LS_RPC_METHODS.DELETE_PROJECT), { id: pid });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('not_found') && !msg.includes('not reachable')) {
+            throw err;
+          }
+        }
+      }
+
+      if (existsSync(this.summariesDbPath)) {
+        const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+        const dbWrite = new SqliteDatabaseSync(this.summariesDbPath, { timeout: 3000 });
+        try {
+          const placeholders = aliasIds.map(() => '?').join(', ');
+          const countRow = dbWrite
+            .prepare(`SELECT COUNT(*) AS cnt FROM conversation_summaries WHERE project_id IN (${placeholders})`)
+            .get(...aliasIds) as { cnt?: unknown } | undefined;
+          affectedConversations = Number(countRow && countRow.cnt) || 0;
+          if (affectedConversations > 0) {
+            dbWrite.prepare(`DELETE FROM conversation_summaries WHERE project_id IN (${placeholders})`).run(...aliasIds);
+          }
+        } finally {
+          try {
+            dbWrite.close();
+          } catch {}
+        }
+      }
+    } else if (existsSync(this.summariesDbPath)) {
+      const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+      const dbWrite = new SqliteDatabaseSync(this.summariesDbPath, { timeout: 3000 });
+      try {
+        const cols = await this.getSummaryTableColumns(dbWrite);
+        const placeholders = aliasIds.map(() => '?').join(', ');
+        affectedConversations = this.updateSqliteConversationsProject(
+          dbWrite,
+          cols,
+          `project_id IN (${placeholders})`,
+          aliasIds,
+          destProjectId,
+          destFolderUri
+        );
+      } finally {
+        try {
+          dbWrite.close();
+        } catch {}
+      }
+    }
+
+    // 同步内存缓存并确保清理残留的项目 JSON 配置文件
+    for (const pid of aliasIds) {
+      const recent = this.recentCreatedByProject.get(pid);
+      if (recent && mode !== 'delete_conversations') {
+        const destList = this.recentCreatedByProject.get(destProjectId) || [];
+        const moved = recent.map((c) => ({ ...c, projectId: destProjectId }));
+        this.recentCreatedByProject.set(destProjectId, [...moved, ...destList].slice(0, 20));
+      }
+      this.recentCreatedByProject.delete(pid);
+    }
+
+    const fileEntries = await this.findProjectFilesByIds(new Set(aliasIds));
+    for (const entry of fileEntries) {
+      try {
+        await unlink(entry.filePath);
+      } catch {}
+    }
+
+    this.aliasMapCache = null;
+    const projects = await this.listProjects(options.sortOrder || 'recent_desc');
+    return {
+      deletedProjectId: currentProj.id,
+      affectedConversations,
+      needsReloadHint: mode === 'move_to_project' && affectedConversations > 0,
+      projects,
+    };
   }
 }
