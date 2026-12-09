@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync, type Dirent } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -1523,22 +1523,52 @@ export class WorkspaceService {
     if (!conversationId) {
       throw new Error('conversationId is required');
     }
+    const cleanAnnotations: {
+      title?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      starred?: boolean;
+    } = { ...options.annotations };
+    if (cleanAnnotations.title !== undefined) {
+      const trimmedTitle = typeof cleanAnnotations.title === 'string' ? cleanAnnotations.title.trim() : '';
+      if (!trimmedTitle) {
+        throw new Error('会话名称不能为空');
+      }
+      cleanAnnotations.title = trimmedTitle;
+    }
     const res = await this.callRpc(conversationRpcPath(CONVERSATION_RPC_METHODS.UPDATE_CONVERSATION), {
       conversationId,
-      annotations: options.annotations,
+      annotations: cleanAnnotations,
     });
-    const updated = normalizeConversationRecord(res?.conversation ?? res);
+    const updated = normalizeConversationRecord(res && res.conversation ? res.conversation : res);
     if (!updated) {
       throw new Error('Failed to update conversation');
     }
     this.archivedCache = null;
-    const prevOv = this.annotationOverrides.get(conversationId) ?? {};
+    const prevOv = this.annotationOverrides.get(conversationId) || {};
     this.annotationOverrides.set(conversationId, {
       ...prevOv,
-      ...(typeof options.annotations.title === 'string' ? { title: options.annotations.title } : {}),
-      ...(typeof options.annotations.pinned === 'boolean' ? { pinned: options.annotations.pinned } : {}),
-      ...(typeof options.annotations.archived === 'boolean' ? { archived: options.annotations.archived } : {}),
+      ...(typeof cleanAnnotations.title === 'string' ? { title: cleanAnnotations.title } : {}),
+      ...(typeof cleanAnnotations.pinned === 'boolean' ? { pinned: cleanAnnotations.pinned } : {}),
+      ...(typeof cleanAnnotations.archived === 'boolean' ? { archived: cleanAnnotations.archived } : {}),
     });
+    if (typeof cleanAnnotations.title === 'string' && existsSync(this.summariesDbPath)) {
+      try {
+        const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+        const dbWrite = new SqliteDatabaseSync(this.summariesDbPath, { timeout: 2000 });
+        try {
+          dbWrite
+            .prepare('UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?')
+            .run(cleanAnnotations.title, conversationId);
+        } finally {
+          try {
+            dbWrite.close();
+          } catch {}
+        }
+      } catch {
+        // 同步索引标题失败不影响已成功的 RPC 更新
+      }
+    }
     for (const [pid, list] of this.recentCreatedByProject) {
       const idx = list.findIndex((c) => c.id === conversationId);
       if (idx !== -1) {
@@ -1547,7 +1577,7 @@ export class WorkspaceService {
         nextList[idx] = {
           ...prevItem,
           ...(updated.title && updated.title !== updated.id ? { title: updated.title } : {}),
-          ...(typeof options.annotations.title === 'string' ? { title: options.annotations.title } : {}),
+          ...(typeof cleanAnnotations.title === 'string' ? { title: cleanAnnotations.title } : {}),
           pinned: updated.pinned,
           archived: updated.archived,
         };
@@ -2313,6 +2343,221 @@ export class WorkspaceService {
       deletedProjectId: currentProj.id,
       affectedConversations,
       needsReloadHint: mode === 'move_to_project' && affectedConversations > 0,
+      projects,
+    };
+  }
+
+  private getAgentDataDir(): string {
+    return this.hasExplicitSummariesDbPath
+      ? dirname(this.summariesDbPath)
+      : join(this.geminiDir, 'antigravity');
+  }
+
+  private assertSafeConversationId(rawId: string): string {
+    const cid = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!cid || !/^[A-Za-z0-9_-]{3,128}$/.test(cid)) {
+      throw new Error('无效的会话 ID');
+    }
+    return cid;
+  }
+
+  private async safeRemovePathIfExists(targetPath: string, allowDirectory: boolean): Promise<boolean> {
+    let st;
+    try {
+      st = await lstat(targetPath);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink()) return false;
+    if (st.isDirectory()) {
+      if (!allowDirectory) return false;
+      await rm(targetPath, { recursive: true, force: true });
+      return true;
+    }
+    if (st.isFile()) {
+      await unlink(targetPath);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 物理删除单条会话及其关联的本地存储文件（conversations/*.db*、annotations/*.pbtxt、brain/<id>、implicit/*.pb、presence/*.lock）与 SQLite 索引记录。
+   */
+  public async deleteConversation(options: {
+    conversationId: string;
+    sortOrder?: WorkspaceProjectSortOrder;
+  }): Promise<{
+    deletedConversationId: string;
+    deletedIds: string[];
+    removedFilesCount: number;
+    projects: WorkspaceProject[];
+  }> {
+    const conversationId = this.assertSafeConversationId(options.conversationId);
+    const collectedIds: string[] = [conversationId];
+    const seenIds = new Set<string>([conversationId]);
+
+    if (existsSync(this.summariesDbPath)) {
+      const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+      const dbRead = new SqliteDatabaseSync(this.summariesDbPath, { readOnly: true, timeout: 2000 });
+      try {
+        const cols = await this.getSummaryTableColumns(dbRead);
+        if (cols.has('parent_conversation_id')) {
+          let frontier: string[] = [conversationId];
+          for (let depth = 0; depth < 4 && frontier.length > 0 && collectedIds.length < 200; depth++) {
+            const placeholders = frontier.map(() => '?').join(', ');
+            const childRows = dbRead
+              .prepare(
+                `SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id IN (${placeholders})`
+              )
+              .all(...frontier) as Array<{ conversation_id?: unknown }>;
+            const nextFrontier: string[] = [];
+            for (const row of childRows) {
+              const childId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
+              if (!childId || seenIds.has(childId) || !/^[A-Za-z0-9_-]{3,128}$/.test(childId)) continue;
+              seenIds.add(childId);
+              collectedIds.push(childId);
+              nextFrontier.push(childId);
+              if (collectedIds.length >= 200) break;
+            }
+            frontier = nextFrontier;
+          }
+        }
+
+        const checkPlaceholders = collectedIds.map(() => '?').join(', ');
+        const runningRow = dbRead
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM conversation_summaries
+             WHERE conversation_id IN (${checkPlaceholders}) AND (status LIKE '%RUNNING%' OR not_fully_idle = 1)`
+          )
+          .get(...collectedIds) as { cnt?: unknown } | undefined;
+        if (Number(runningRow && runningRow.cnt) > 0) {
+          throw new Error('该会话或子智能体正在运行中，请先停止后再删除');
+        }
+      } finally {
+        try {
+          dbRead.close();
+        } catch {}
+      }
+    }
+
+    for (const list of this.recentCreatedByProject.values()) {
+      for (const item of list) {
+        if (seenIds.has(item.id) && item.isRunning) {
+          throw new Error('该会话正在运行中，请先停止后再删除');
+        }
+      }
+    }
+
+    const liveMeta = await this.fetchLiveTrajectoryMeta();
+    for (const id of collectedIds) {
+      const live = liveMeta.get(id);
+      if (live && live.isRunning) {
+        throw new Error('该会话或子智能体正在运行中，请先停止后再删除');
+      }
+    }
+
+    // 先通过官方 RPC 释放进程内部引用与文件句柄（子会话优先，主会话最后）
+    const deleteOrder = [...collectedIds].reverse();
+    for (const cid of deleteOrder) {
+      try {
+        await this.callRpc(conversationRpcPath(CONVERSATION_RPC_METHODS.DELETE_CONVERSATION), {
+          conversationId: cid,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('not_found') && !msg.includes('not reachable')) {
+          throw err;
+        }
+      }
+    }
+
+    // 物理清理本地磁盘对应会话文件与目录
+    const agentDir = this.getAgentDataDir();
+    let removedFilesCount = 0;
+    for (const cid of deleteOrder) {
+      const fileTargets = [
+        join(agentDir, 'conversations', `${cid}.db`),
+        join(agentDir, 'conversations', `${cid}.db-wal`),
+        join(agentDir, 'conversations', `${cid}.db-shm`),
+        join(agentDir, 'conversations', `${cid}.pb`),
+        join(agentDir, 'annotations', `${cid}.pbtxt`),
+        join(agentDir, 'implicit', `${cid}.pb`),
+        join(agentDir, 'presence', `${cid}.lock`),
+      ];
+      for (const fp of fileTargets) {
+        if (await this.safeRemovePathIfExists(fp, false)) {
+          removedFilesCount++;
+        }
+      }
+      if (await this.safeRemovePathIfExists(join(agentDir, 'brain', cid), true)) {
+        removedFilesCount++;
+      }
+    }
+
+    // 同步清理 conversation_summaries.db 索引表及全文/父子表
+    if (existsSync(this.summariesDbPath)) {
+      const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+      const dbWrite = new SqliteDatabaseSync(this.summariesDbPath, { timeout: 3000 });
+      try {
+        const tableRows = dbWrite
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as Array<{ name?: unknown }>;
+        const existingTables = new Set<string>();
+        for (const r of tableRows) {
+          if (typeof r.name === 'string' && r.name) existingTables.add(r.name);
+        }
+        const placeholders = collectedIds.map(() => '?').join(', ');
+        dbWrite.exec('BEGIN IMMEDIATE');
+        try {
+          if (existingTables.has('conversation_summaries')) {
+            dbWrite
+              .prepare(`DELETE FROM conversation_summaries WHERE conversation_id IN (${placeholders})`)
+              .run(...collectedIds);
+          }
+          if (existingTables.has('conversations_fts')) {
+            dbWrite
+              .prepare(`DELETE FROM conversations_fts WHERE conversation_id IN (${placeholders})`)
+              .run(...collectedIds);
+          }
+          if (existingTables.has('conversation_parents')) {
+            dbWrite
+              .prepare(
+                `DELETE FROM conversation_parents WHERE conversation_id IN (${placeholders}) OR parent_id IN (${placeholders})`
+              )
+              .run(...collectedIds, ...collectedIds);
+          }
+          dbWrite.exec('COMMIT');
+        } catch (err) {
+          try {
+            dbWrite.exec('ROLLBACK');
+          } catch {}
+          throw err;
+        }
+      } finally {
+        try {
+          dbWrite.close();
+        } catch {}
+      }
+    }
+
+    // 清理内存缓存
+    this.archivedCache = null;
+    this.aliasMapCache = null;
+    for (const cid of collectedIds) {
+      this.annotationOverrides.delete(cid);
+    }
+    for (const [pid, list] of this.recentCreatedByProject) {
+      const kept = list.filter((item) => !seenIds.has(item.id));
+      if (kept.length > 0) this.recentCreatedByProject.set(pid, kept);
+      else this.recentCreatedByProject.delete(pid);
+    }
+
+    const projects = await this.listProjects(options.sortOrder || 'recent_desc');
+    return {
+      deletedConversationId: conversationId,
+      deletedIds: collectedIds,
+      removedFilesCount,
       projects,
     };
   }

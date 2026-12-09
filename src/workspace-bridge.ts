@@ -389,6 +389,16 @@ export class CdpWorkspaceBridge {
         return;
       }
 
+      if (action === 'DELETE_CONVERSATION') {
+        const sortOrder = this.deps.getPrefs().projectSortOrder;
+        const result = await this.deps.workspaceService.deleteConversation({
+          conversationId: typeof payload.conversationId === 'string' ? payload.conversationId : '',
+          sortOrder,
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, result);
+        return;
+      }
+
       await this.pushBridgeResponse(targetId, reqId, false, undefined, `Unknown action: ${action}`);
     } catch (error) {
       await this.pushBridgeResponse(

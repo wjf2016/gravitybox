@@ -100,6 +100,17 @@ const WORKSPACE_I18N = {
     dismissHint: '知道了',
     runningWarnSuffix: '（进行中）',
     archivedSuffix: '（已归档）',
+    renameConversationMenu: '重命名会话…',
+    migrateConversationMenu: '迁移会话到…',
+    deleteConversationMenu: '删除会话…',
+    renameConversationTitle: '重命名会话',
+    conversationNameLabel: '会话名称',
+    conversationNamePlaceholder: '输入新的会话标题',
+    deleteConversationTitle: '删除会话',
+    deleteConversationDesc: '确定要删除会话「{title}」吗？',
+    deleteConversationWarn: '将物理删除本地磁盘上对应的会话数据库、标注与脑图产物文件（含关联子智能体文件），操作不可恢复。',
+    deleteConversationRunningErr: '该会话正在运行中，请先停止后再删除',
+    deleteConversationSubmit: '确认物理删除',
   },
   en: {
     projectsTitle: 'Projects',
@@ -196,6 +207,17 @@ const WORKSPACE_I18N = {
     dismissHint: 'Got it',
     runningWarnSuffix: ' (Running)',
     archivedSuffix: ' (Archived)',
+    renameConversationMenu: 'Rename conversation…',
+    migrateConversationMenu: 'Move to project…',
+    deleteConversationMenu: 'Delete conversation…',
+    renameConversationTitle: 'Rename Conversation',
+    conversationNameLabel: 'Conversation title',
+    conversationNamePlaceholder: 'Enter a new conversation title',
+    deleteConversationTitle: 'Delete Conversation',
+    deleteConversationDesc: 'Delete conversation "{title}"?',
+    deleteConversationWarn: 'Physically deletes the conversation database, annotations, and brain files on disk (including subagents). Cannot be undone.',
+    deleteConversationRunningErr: 'Conversation is running. Stop it before deleting.',
+    deleteConversationSubmit: 'Delete Permanently',
   },
 };
 
@@ -1969,6 +1991,7 @@ export class AntigravityWorkspaceManager {
       for (const conv of this.conversations) {
         const card = document.createElement('div');
         card.className = `gb-ws-conv-item${this.selectedConversationId === conv.id ? ' is-selected' : ''}`;
+        card.setAttribute('data-gb-conv-id', conv.id);
         card.setAttribute('role', 'button');
         card.tabIndex = 0;
         card.title = conv.title;
@@ -2039,10 +2062,7 @@ export class AntigravityWorkspaceManager {
         card.addEventListener('contextmenu', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          const currentProj = this.projects.find((p) => p.id === this.selectedProjectId) || null;
-          if (currentProj) {
-            void this.openMigrateConversationsModal(currentProj, [conv.id]);
-          }
+          this.openConversationMenu(conv, { clientX: e.clientX, clientY: e.clientY });
         });
         card.addEventListener('click', () => this.navigateToConversation(conv.id, this.selectedProjectId));
         card.addEventListener('keydown', (e) => {
@@ -2129,13 +2149,10 @@ export class AntigravityWorkspaceManager {
     }
   }
 
-  openProjectMenu(proj, pos = {}) {
-    if (!proj || proj.isVirtualUnassigned || typeof document === 'undefined' || !document.body) return;
-    const prevId = this.activeMenuProjectId;
-    this.closeProjectMenu();
-    if (prevId === proj.id && pos.anchorEl) return;
+  openOverlayMenu(entries, pos = {}, opts = {}) {
+    if (typeof document === 'undefined' || !document.body) return;
 
-    // 先在 DOM 未变更前测量锚点或鼠标坐标，避免坐标归零跑到左上角
+    // 先测量锚点或鼠标坐标，避免状态变更导致节点脱离 DOM 后坐标归零
     let rawLeft = Number(pos.clientX);
     let rawTop = Number(pos.clientY);
     if (pos.anchorEl && typeof pos.anchorEl.getBoundingClientRect === 'function') {
@@ -2148,19 +2165,23 @@ export class AntigravityWorkspaceManager {
     if (!Number.isFinite(rawLeft) || rawLeft <= 0) rawLeft = 120;
     if (!Number.isFinite(rawTop) || rawTop <= 0) rawTop = 120;
 
-    this.activeMenuProjectId = proj.id;
-    this.syncProjectMenuOpenClass();
+    if (typeof opts.onBeforeShow === 'function') {
+      opts.onBeforeShow();
+    }
 
     const menu = document.createElement('div');
     menu.className = 'gb-ws-context-menu';
     menu.setAttribute(OVERLAY_ATTR, 'true');
     menu.setAttribute('data-gravitybox-protect', 'true');
     menu.setAttribute('role', 'menu');
+    if (opts.menuScope) {
+      menu.setAttribute('data-gb-menu-scope', opts.menuScope);
+    }
 
     const maxW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1280;
     const maxH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 760;
     const estMenuW = 196;
-    const estMenuH = 210;
+    const estMenuH = Math.max(120, entries.length * 32 + 16);
     let leftPx = Math.round(rawLeft);
     let topPx = Math.round(rawTop);
     if (leftPx + estMenuW > maxW - 8) {
@@ -2174,45 +2195,30 @@ export class AntigravityWorkspaceManager {
     document.documentElement.style.setProperty('--gb-ws-menu-left', `${leftPx}px`);
     document.documentElement.style.setProperty('--gb-ws-menu-top', `${topPx}px`);
 
-    const addMenuItem = (label, onClick, opts = {}) => {
+    for (const entry of entries) {
+      if (entry && entry.divider) {
+        const divider = document.createElement('div');
+        divider.className = 'gb-ws-menu-divider';
+        menu.appendChild(divider);
+        continue;
+      }
       const item = document.createElement('button');
       item.type = 'button';
-      item.className = 'gb-ws-menu-item' + (opts.danger ? ' is-danger' : '');
-      if (opts.testId) item.setAttribute('data-gb-menu-action', opts.testId);
-      item.disabled = Boolean(opts.disabled);
-      item.textContent = label;
+      item.className = 'gb-ws-menu-item' + (entry.danger ? ' is-danger' : '');
+      if (entry.attrName && entry.testId) {
+        item.setAttribute(entry.attrName, entry.testId);
+      } else if (entry.testId) {
+        item.setAttribute('data-gb-menu-action', entry.testId);
+      }
+      item.disabled = Boolean(entry.disabled);
+      item.textContent = entry.label;
       item.addEventListener('click', (e) => {
         e.stopPropagation();
         this.closeProjectMenu();
-        onClick();
+        entry.onClick();
       });
       menu.appendChild(item);
-    };
-
-    addMenuItem(this.t('relocateProject'), () => this.openRelocateProjectModal(proj), { testId: 'relocate' });
-    addMenuItem(this.t('migrateConversations'), () => void this.openMigrateConversationsModal(proj), { testId: 'migrate' });
-    addMenuItem(this.t('renameProject'), () => this.openRenameProjectModal(proj), { testId: 'rename' });
-    addMenuItem(
-      this.t('openProjectFolder'),
-      () => {
-        void this.callBridge('OPEN_PROJECT_FOLDER', { folderPath: proj.primaryFolder || '' }).catch((err) => {
-          this.showWincToast((err && err.message) || this.t('missingFolderBadge'));
-        });
-      },
-      {
-        testId: 'open-folder',
-        disabled: !proj.primaryFolder || proj.folderExists === false,
-      }
-    );
-
-    const divider = document.createElement('div');
-    divider.className = 'gb-ws-menu-divider';
-    menu.appendChild(divider);
-
-    addMenuItem(this.t('deleteProject'), () => this.openDeleteProjectModal(proj), {
-      testId: 'delete',
-      danger: true,
-    });
+    }
 
     document.body.appendChild(menu);
     this.activeMenuEl = menu;
@@ -2244,6 +2250,263 @@ export class AntigravityWorkspaceManager {
       this.closeProjectMenu();
     };
     document.addEventListener('mousedown', this.onOverlayMouseDownBound, true);
+  }
+
+  openProjectMenu(proj, pos = {}) {
+    if (!proj || proj.isVirtualUnassigned || typeof document === 'undefined' || !document.body) return;
+    const prevId = this.activeMenuProjectId;
+    this.closeProjectMenu();
+    if (prevId === proj.id && pos.anchorEl) return;
+
+    const entries = [
+      {
+        label: this.t('relocateProject'),
+        testId: 'relocate',
+        onClick: () => this.openRelocateProjectModal(proj),
+      },
+      {
+        label: this.t('migrateConversations'),
+        testId: 'migrate',
+        onClick: () => void this.openMigrateConversationsModal(proj),
+      },
+      {
+        label: this.t('renameProject'),
+        testId: 'rename',
+        onClick: () => this.openRenameProjectModal(proj),
+      },
+      {
+        label: this.t('openProjectFolder'),
+        testId: 'open-folder',
+        disabled: !proj.primaryFolder || proj.folderExists === false,
+        onClick: () => {
+          void this.callBridge('OPEN_PROJECT_FOLDER', { folderPath: proj.primaryFolder || '' }).catch((err) => {
+            this.showWincToast((err && err.message) || this.t('missingFolderBadge'));
+          });
+        },
+      },
+      { divider: true },
+      {
+        label: this.t('deleteProject'),
+        testId: 'delete',
+        danger: true,
+        onClick: () => this.openDeleteProjectModal(proj),
+      },
+    ];
+
+    this.openOverlayMenu(entries, pos, {
+      menuScope: 'project',
+      onBeforeShow: () => {
+        this.activeMenuProjectId = proj.id;
+        this.syncProjectMenuOpenClass();
+      },
+    });
+  }
+
+  openConversationMenu(conv, pos = {}) {
+    if (!conv || !conv.id || typeof document === 'undefined' || !document.body) return;
+    this.closeProjectMenu();
+
+    const currentProj = this.projects.find((p) => p.id === this.selectedProjectId) || {
+      id: this.selectedProjectId || 'outside-of-project',
+      projectIds: [this.selectedProjectId || 'outside-of-project'],
+      name: this.selectedProjectId || 'outside-of-project',
+      isVirtualUnassigned: !this.selectedProjectId || this.selectedProjectId === 'outside-of-project',
+    };
+
+    const entries = [
+      {
+        label: this.t('renameConversationMenu'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'rename',
+        onClick: () => this.openRenameConversationModal(conv),
+      },
+      {
+        label: this.t('migrateConversationMenu'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'migrate',
+        onClick: () => void this.openMigrateConversationsModal(currentProj, [conv.id]),
+      },
+      {
+        label: conv.pinned ? this.t('unpinAction') : this.t('pinAction'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'pin',
+        onClick: () => void this.toggleConversationAnnotation(conv, 'pinned'),
+      },
+      {
+        label: conv.archived ? this.t('unarchiveAction') : this.t('archiveAction'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'archive',
+        onClick: () => void this.toggleConversationAnnotation(conv, 'archived'),
+      },
+      { divider: true },
+      {
+        label: this.t('deleteConversationMenu'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'delete',
+        danger: true,
+        onClick: () => this.openDeleteConversationModal(conv),
+      },
+    ];
+
+    this.openOverlayMenu(entries, pos, { menuScope: 'conversation' });
+  }
+
+  openRenameConversationModal(conv) {
+    if (!conv || !conv.id) return;
+    const shell = this.openModalShell(this.t('renameConversationTitle'), 'rename-conversation');
+    if (!shell) return;
+
+    const field = document.createElement('div');
+    field.className = 'gb-ws-field';
+    const label = document.createElement('label');
+    label.className = 'gb-ws-field-label';
+    label.textContent = this.t('conversationNameLabel');
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'gb-ws-input';
+    input.setAttribute('data-gb-rename-conv-input', 'true');
+    input.placeholder = this.t('conversationNamePlaceholder');
+    input.value = conv.title || '';
+    field.append(label, input);
+
+    const errBox = document.createElement('div');
+    errBox.className = 'gb-ws-error-box';
+    shell.body.appendChild(field);
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'gb-ws-modal-footer-right';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gb-ws-secondary-btn';
+    cancelBtn.textContent = this.t('cancel');
+    cancelBtn.addEventListener('click', () => this.closeActiveModal());
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'gb-ws-confirm-btn';
+    submitBtn.setAttribute('data-gb-modal-submit', 'true');
+    submitBtn.textContent = this.t('save');
+
+    const doSubmit = async () => {
+      const nextTitle = input.value.trim();
+      if (!nextTitle) {
+        errBox.textContent = this.t('conversationNamePlaceholder');
+        if (!errBox.parentElement) shell.body.appendChild(errBox);
+        return;
+      }
+      submitBtn.disabled = true;
+      submitBtn.textContent = this.t('submitting');
+      try {
+        if (errBox.parentElement) errBox.remove();
+        const res = await this.callBridge('UPDATE_CONVERSATION', {
+          conversationId: conv.id,
+          annotations: { title: nextTitle },
+        });
+        if (res && res.conversation) {
+          this.conversations = this.conversations.map((item) =>
+            item.id === conv.id ? { ...item, title: nextTitle } : item
+          );
+          this.renderConversationsColumn();
+        }
+        this.closeActiveModal();
+        await this.loadProjectConversations(this.selectedProjectId, { autoSelect: false });
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+        submitBtn.disabled = false;
+        submitBtn.textContent = this.t('save');
+      }
+    };
+
+    submitBtn.addEventListener('click', () => void doSubmit());
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void doSubmit();
+      }
+    });
+
+    footerRight.append(cancelBtn, submitBtn);
+    shell.footer.appendChild(footerRight);
+  }
+
+  openDeleteConversationModal(conv) {
+    if (!conv || !conv.id) return;
+    const shell = this.openModalShell(this.t('deleteConversationTitle'), 'delete-conversation');
+    if (!shell) return;
+
+    const infoBox = document.createElement('div');
+    infoBox.className = 'gb-ws-info-box';
+    infoBox.textContent = this.t('deleteConversationDesc').replace('{title}', conv.title || conv.id);
+
+    const warnDesc = document.createElement('p');
+    warnDesc.className = 'gb-ws-modal-desc';
+    warnDesc.textContent = this.t('deleteConversationWarn');
+
+    shell.body.append(infoBox, warnDesc);
+
+    const errBox = document.createElement('div');
+    errBox.className = 'gb-ws-error-box';
+
+    const footerRight = document.createElement('div');
+    footerRight.className = 'gb-ws-modal-footer-right';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gb-ws-secondary-btn';
+    cancelBtn.textContent = this.t('cancel');
+    cancelBtn.addEventListener('click', () => this.closeActiveModal());
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'gb-ws-confirm-btn is-danger';
+    submitBtn.setAttribute('data-gb-modal-submit', 'true');
+    submitBtn.textContent = this.t('deleteConversationSubmit');
+
+    if (conv.isRunning) {
+      submitBtn.disabled = true;
+      errBox.textContent = this.t('deleteConversationRunningErr');
+      shell.body.appendChild(errBox);
+    }
+
+    submitBtn.addEventListener('click', async () => {
+      submitBtn.disabled = true;
+      submitBtn.textContent = this.t('submitting');
+      try {
+        if (errBox.parentElement) errBox.remove();
+        const res = await this.callBridge('DELETE_CONVERSATION', {
+          conversationId: conv.id,
+        });
+        const deletedIds = res && Array.isArray(res.deletedIds) ? res.deletedIds : [conv.id];
+        const deletedSet = new Set(deletedIds);
+        this.conversations = this.conversations.filter((item) => !deletedSet.has(item.id));
+        if (res && Array.isArray(res.projects)) {
+          this.applyProjectsListUpdate(res.projects);
+        }
+        const deletedCurrent = deletedSet.has(this.selectedConversationId);
+        this.closeActiveModal();
+        if (deletedCurrent) {
+          const nextConv = this.conversations[0] || null;
+          if (nextConv && nextConv.id) {
+            this.navigateToConversation(nextConv.id, this.selectedProjectId);
+          } else {
+            this.selectedConversationId = '';
+            this.navigateToProjectHome(this.selectedProjectId);
+            this.renderConversationsColumn();
+          }
+        } else {
+          this.renderConversationsColumn();
+        }
+        await this.loadProjectConversations(this.selectedProjectId, { autoSelect: false });
+      } catch (err) {
+        errBox.textContent = (err && err.message) || String(err);
+        shell.body.appendChild(errBox);
+        submitBtn.disabled = false;
+        submitBtn.textContent = this.t('deleteConversationSubmit');
+      }
+    });
+
+    footerRight.append(cancelBtn, submitBtn);
+    shell.footer.appendChild(footerRight);
   }
 
   closeActiveModal() {
