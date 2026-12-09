@@ -2596,3 +2596,310 @@ test('runtime workspace-manager: 会话栏右键菜单支持重命名、迁移�
 
   sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
 });
+
+test('runtime workspace-manager: 新建与手选空项目不误点 a[href="/"] 且不被宿主路由回弹覆盖', async () => {
+  const bundleSource = await readFile(new URL('../dist/workspace-runtime.js', import.meta.url), 'utf8');
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.className = '';
+      this.textContent = '';
+      this.value = '';
+      this.title = '';
+      this.disabled = false;
+      this.scrollTop = 0;
+      this.dataset = {};
+      this.style = { setProperty() {} };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    get firstElementChild() { return this.children[0] || null; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        n.parentElement = this;
+        this.children.push(n);
+      }
+    }
+    appendChild(n) { this.append(n); return n; }
+    insertBefore(node, refNode) {
+      if (!node) return node;
+      node.parentElement = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+      return node;
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.children) c.parentElement = null;
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {
+      if (!this.parentElement) return;
+      this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+      this.parentElement = null;
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      this.listeners.set(type, list.filter((x) => x !== fn));
+    }
+    click() {
+      for (const fn of (this.listeners.get('click') || [])) fn({ stopPropagation() {}, preventDefault() {}, target: this });
+    }
+    matches(selector) {
+      const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const part of parts) {
+        const attrMatch = part.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attrMatch && this.getAttribute(attrMatch[1]) === attrMatch[2]) return true;
+        const bareAttrMatch = part.match(/^\[([^=\]]+)\]$/);
+        if (bareAttrMatch && this.attributes.has(bareAttrMatch[1])) return true;
+        if (part.startsWith('.') && this.className.split(/\s+/).includes(part.slice(1))) return true;
+        if (part.toLowerCase() === this.tagName.toLowerCase()) return true;
+      }
+      return false;
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+
+  const doc = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    head: new MockElement('head'),
+    body: new MockElement('body'),
+    createElement(tag) { return new MockElement(tag); },
+    getElementById(id) { return this.documentElement.querySelectorAll('style').find((el) => el.id === id) || null; },
+    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
+    querySelector(sel) { return this.documentElement.querySelector(sel); },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement.append(doc.head, doc.body);
+
+  const split = new MockElement('div');
+  split.setAttribute('data-testid', 'sidebar-split');
+  const nativeLeft = new MockElement('div');
+  const nativeHomeLink = new MockElement('a');
+  nativeHomeLink.setAttribute('href', '/');
+  let nativeHomeClicked = 0;
+  nativeHomeLink.addEventListener('click', () => {
+    nativeHomeClicked += 1;
+  });
+  nativeLeft.append(nativeHomeLink);
+  split.append(nativeLeft);
+  doc.body.append(split);
+
+  const initialProjects = [
+    {
+      id: 'p1',
+      projectIds: ['p1'],
+      name: 'Alpha Proj',
+      folderPaths: ['D:\\alpha'],
+      primaryFolder: 'D:\\alpha',
+      folderExists: true,
+      disambiguateLabel: '',
+      conversationCount: 1,
+      mtimeMs: 200,
+      lastConversationTimeMs: 200,
+      isVirtualUnassigned: false,
+    },
+    {
+      id: 'p2',
+      projectIds: ['p2'],
+      name: 'Beta Proj',
+      folderPaths: ['D:\\beta'],
+      primaryFolder: 'D:\\beta',
+      folderExists: true,
+      disambiguateLabel: '',
+      conversationCount: 1,
+      mtimeMs: 100,
+      lastConversationTimeMs: 100,
+      isVirtualUnassigned: false,
+    },
+  ];
+  const convByProject = {
+    p1: [{ id: 'c-alpha-1', projectId: 'p1', title: 'Alpha Chat', summary: '', runState: 'RUN_STATE_IDLE', isRunning: false, pinned: false, starred: false, archived: false, createTime: '2026-12-08T02:00:00Z', updateTime: '2026-12-08T02:00:00Z', updateTimeMs: 200 }],
+    p2: [{ id: 'c-beta-1', projectId: 'p2', title: 'Beta Chat', summary: '', runState: 'RUN_STATE_IDLE', isRunning: false, pinned: false, starred: false, archived: false, createTime: '2026-12-08T01:00:00Z', updateTime: '2026-12-08T01:00:00Z', updateTimeMs: 100 }],
+    'p-new': [],
+  };
+
+  const windowListeners = new Map();
+  const origin = 'https://127.0.0.1:50421';
+  const loc = { href: `${origin}/c/c-alpha-1?project=p1`, origin, pathname: '/c/c-alpha-1', search: '?project=p1' };
+  const setLocation = (nextFull) => {
+    const u = new URL(nextFull, origin);
+    loc.href = u.href;
+    loc.pathname = u.pathname;
+    loc.search = u.search;
+  };
+  let lastValidHostFull = '/c/c-alpha-1?project=p1';
+  let hostRevertCount = 0;
+
+  // 模拟宿主 SPA 路由器：先于 GravityBox 注册 popstate，当不认识新建项目时把 URL 回弹到上一个已知会话
+  const addWindowListener = (type, fn) => {
+    const list = windowListeners.get(type) || [];
+    list.push(fn);
+    windowListeners.set(type, list);
+  };
+  const removeWindowListener = (type, fn) => {
+    const list = windowListeners.get(type) || [];
+    windowListeners.set(type, list.filter((x) => x !== fn));
+  };
+  const dispatchWindowEvent = (evt) => {
+    const list = [...(windowListeners.get(evt.type) || [])];
+    for (const fn of list) fn(evt);
+  };
+
+  addWindowListener('popstate', () => {
+    if (loc.pathname === '/' && loc.search === '?project=p-new') {
+      hostRevertCount += 1;
+      setLocation(lastValidHostFull);
+    } else if (loc.pathname.startsWith('/c/')) {
+      lastValidHostFull = loc.pathname + loc.search;
+    }
+  });
+
+  const sandbox = {
+    document: doc,
+    location: loc,
+    history: {
+      pushState(_state, _title, url) {
+        setLocation(url);
+      },
+    },
+    PopStateEvent: class PopStateEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.state = init.state || null;
+      }
+    },
+    addEventListener: addWindowListener,
+    removeEventListener: removeWindowListener,
+    dispatchEvent: dispatchWindowEvent,
+    URL,
+    Set,
+    Map,
+    Array,
+    Object,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+    window: null,
+    __GRAVITYBOX_WORKSPACE_BOOT__: {
+      runtimeId: 'test-create-proj-select',
+      locale: 'zh-Hans',
+      prefs: { ...DEFAULT_WORKSPACE_PREFS, threeColumnEnabled: true },
+    },
+    __gravityboxWorkspaceBridge(raw) {
+      const parsed = JSON.parse(raw);
+      const reply = (data) =>
+        sandbox.__GRAVITYBOX_WORKSPACE_V1__.onBridgeResponse({ reqId: parsed.reqId, ok: true, data });
+      if (parsed.action === 'WORKSPACE_INIT') {
+        reply({ prefs: sandbox.__GRAVITYBOX_WORKSPACE_BOOT__.prefs, locale: 'zh-Hans', projects: initialProjects });
+      } else if (parsed.action === 'LIST_CONVERSATIONS') {
+        const pid = parsed.payload.projectId;
+        const convs = convByProject[pid] || [];
+        reply({ projectId: pid, conversations: convs, nextPageToken: '', autoSelectedConversationId: convs[0]?.id || null });
+      } else if (parsed.action === 'CREATE_PROJECT') {
+        const created = {
+          id: 'p-new',
+          projectIds: ['p-new'],
+          name: parsed.payload.name || 'NewProj',
+          folderPaths: [parsed.payload.folderPath],
+          primaryFolder: parsed.payload.folderPath,
+          folderExists: true,
+          disambiguateLabel: '',
+          conversationCount: 0,
+          mtimeMs: 300,
+          lastConversationTimeMs: 0,
+          isVirtualUnassigned: false,
+        };
+        reply({ project: created, projects: [...initialProjects, created] });
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  runInNewContext(bundleSource, sandbox, { filename: 'workspace-runtime-create-proj-select.js' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sandbox.__GRAVITYBOX_WORKSPACE_V1__.selectedProjectId, 'p1');
+
+  // 1. 通过弹窗新建项目 p-new -> 应自动保持选中 p-new，不触发原生 a[href="/"]，也不被宿主回弹回 p1
+  doc.querySelector('[data-gb-add-project-btn="true"]').click();
+  const createModal = doc.querySelector('[data-gb-modal="create-project"]');
+  createModal.querySelector('[data-gb-create-folder-input="true"]').value = 'D:\\new-proj';
+  createModal.querySelector('[data-gb-create-name-input="true"]').value = 'NewProj';
+  createModal.querySelector('[data-gb-modal-submit="true"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(nativeHomeClicked, 0);
+  assert.equal(hostRevertCount, 1);
+  assert.equal(sandbox.__GRAVITYBOX_WORKSPACE_V1__.selectedProjectId, 'p-new');
+  assert.equal(doc.querySelector('[data-gb-project-id="p-new"]').className.includes('is-selected'), true);
+
+  // 2. 切到有会话的项目 Beta Proj (p2) -> 正常选中 p2
+  doc.querySelector('[data-gb-project-id="p2"]').querySelector('.gb-ws-project-btn').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sandbox.__GRAVITYBOX_WORKSPACE_V1__.selectedProjectId, 'p2');
+  assert.equal(loc.pathname, '/c/c-beta-1');
+
+  // 3. 手动点击新建的项目 NewProj (p-new) -> 即使宿主再次回弹到 p2，也应保持选中 p-new
+  doc.querySelector('[data-gb-project-id="p-new"]').querySelector('.gb-ws-project-btn').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nativeHomeClicked, 0);
+  assert.equal(hostRevertCount, 2);
+  assert.equal(sandbox.__GRAVITYBOX_WORKSPACE_V1__.selectedProjectId, 'p-new');
+  assert.equal(doc.querySelector('[data-gb-project-id="p-new"]').className.includes('is-selected'), true);
+  assert.equal(doc.querySelector('[data-gb-project-id="p2"]').className.includes('is-selected'), false);
+
+  sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
+});

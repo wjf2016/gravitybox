@@ -50,8 +50,21 @@ const fixtureHtml = `<!doctype html>
 <body>
   <div data-testid="sidebar-split">
     <div class="native-left">
+      <a id="native-home-link" href="/" onclick="window.__NATIVE_HOME_CLICKED__ = (window.__NATIVE_HOME_CLICKED__ || 0) + 1; return false;">Home</a>
       <button data-testid="sidebar-add-project-button" onclick="window.__LAST_NATIVE_ADD_RECT__ = this.getBoundingClientRect().toJSON()">New Project</button>
     </div>
+    <script>
+      window.__NATIVE_HOME_CLICKED__ = 0;
+      window.addEventListener('popstate', function () {
+        if (location.pathname === '/' && location.search.indexOf('project=proj-delta') !== -1) {
+          setTimeout(function () {
+            history.replaceState(null, '', '/c/conv-a-new?project=proj-alpha');
+            var el = document.getElementById('prose-sample');
+            if (el) el.setAttribute('data-host-reverted', '1');
+          }, 30);
+        }
+      });
+    </script>
     <div class="native-sash"><div><div data-testid="sidebar-sash"></div></div></div>
     <div class="native-main" data-testid="aux-pane-split">
       <div data-testid="conversation-view">
@@ -596,6 +609,36 @@ try {
     'auto project refresh shows Delta App'
   );
   assert.equal(afterAutoRefresh.some((t) => t.includes('Delta App')), true);
+
+  // 4.8 选中空项目 Delta App：不误点原生 a[href="/"]，且宿主异步回弹 URL 到 proj-alpha 后仍保持选中 Delta App；再切有会话项目 Beta Server 仍正常
+  await cdp.evaluateIsolated(
+    `[...document.querySelectorAll('[data-gb-project-list] .gb-ws-project-item')].find(e => e.textContent.includes('Delta App')).click()`,
+    contextId
+  );
+  const afterHostRevert = await waitUntil(
+    () =>
+      cdp.evaluateIsolated(
+        `location.pathname.includes('/c/conv-a-new') ? document.querySelector('.gb-ws-project-row.is-selected')?.getAttribute('data-gb-project-id') : null`,
+        contextId
+      ),
+    'host reverted route after empty project selection'
+  );
+  assert.equal(afterHostRevert, 'proj-delta');
+  assert.equal(await cdp.evaluate(`window.__NATIVE_HOME_CLICKED__`), 0);
+
+  await cdp.evaluateIsolated(
+    `[...document.querySelectorAll('[data-gb-project-list] .gb-ws-project-item')].find(e => e.textContent.includes('Beta Server')).click()`,
+    contextId
+  );
+  const afterSwitchBeta = await waitUntil(
+    () =>
+      cdp.evaluateIsolated(
+        `location.search.includes('project=proj-beta') ? document.querySelector('.gb-ws-project-row.is-selected')?.getAttribute('data-gb-project-id') : null`,
+        contextId
+      ),
+    'switch to non-empty project Beta Server works normally'
+  );
+  assert.equal(afterSwitchBeta, 'proj-beta');
 
   // 5. 推送字体与字号设置 -> 验证正文与代码块样式独立生效
   await bridge.broadcastPrefs({

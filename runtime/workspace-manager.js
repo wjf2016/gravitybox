@@ -414,6 +414,7 @@ export class AntigravityWorkspaceManager {
     this.onOverlayMouseDownBound = null;
     this.onOverlayKeyDownBound = null;
     this.lastObservedHref = typeof location !== 'undefined' ? location.href : '';
+    this.pendingProjectHomeGuard = null;
     this.onPopStateBound = null;
     this.onWindowFocusBound = null;
     this.onVisibilityChangeBound = null;
@@ -497,6 +498,7 @@ export class AntigravityWorkspaceManager {
     this.closeProjectMenu();
     this.closeActiveModal();
     this.dismissReloadHint();
+    this.pendingProjectHomeGuard = null;
     try { this.observer?.disconnect(); } catch {}
     try { this.sentinelObserver?.disconnect(); } catch {}
     try { this.themeObserver?.disconnect(); } catch {}
@@ -1021,17 +1023,36 @@ export class AntigravityWorkspaceManager {
     await task;
   }
 
-  async selectProject(projectId) {
-    if (!projectId || projectId === this.selectedProjectId) return;
+  armProjectHomeGuard(projectId, previousProjectId = '') {
+    const targetProjectId = projectId || 'outside-of-project';
+    const routeBefore = this.readRouteContext();
+    const fallbackPrev =
+      previousProjectId && previousProjectId !== targetProjectId ? previousProjectId : '';
+    this.pendingProjectHomeGuard = {
+      projectId: targetProjectId,
+      previousHref: typeof location !== 'undefined' ? location.href : '',
+      previousProjectId: routeBefore.projectId || fallbackPrev,
+      previousConversationId: routeBefore.conversationId || '',
+      expiresAt: Date.now() + 3000,
+    };
+  }
+
+  async selectProject(projectId, opts = {}) {
+    if (!projectId || (projectId === this.selectedProjectId && opts.force !== true)) return;
+    const prevSelectedProjectId = this.selectedProjectId || '';
     this.selectedProjectId = projectId;
+    this.armProjectHomeGuard(projectId, prevSelectedProjectId);
     this.conversations = [];
     this.nextPageToken = '';
     this.hasLoadedMorePages = false;
     this.resetConvScrollPending = true;
     this.conversationsWatchUntilMs = 0;
     this.loadError = '';
-    this.renderProjectsList();
-    await this.loadProjectConversations(projectId, { autoSelect: true });
+    this.renderProjectsList({ scrollSelectedIntoView: true });
+    await this.loadProjectConversations(projectId, {
+      autoSelect: true,
+      previousProjectId: prevSelectedProjectId,
+    });
   }
 
   async loadProjectConversations(projectId, opts = {}) {
@@ -1083,11 +1104,12 @@ export class AntigravityWorkspaceManager {
       if (opts.autoSelect && !isAppend) {
         const targetId = res?.autoSelectedConversationId || null;
         if (targetId) {
+          this.pendingProjectHomeGuard = null;
           this.selectedConversationId = targetId;
           this.navigateToConversation(targetId, projectId);
         } else {
           this.selectedConversationId = '';
-          this.navigateToProjectHome(projectId);
+          this.navigateToProjectHome(projectId, { previousProjectId: opts.previousProjectId });
         }
       }
     } catch (err) {
@@ -1100,6 +1122,23 @@ export class AntigravityWorkspaceManager {
     }
   }
 
+  findMatchingRouteLink(targetUrl, nextFull) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
+    const links = document.querySelectorAll('a');
+    let pathnameMatch = null;
+    for (const link of links) {
+      if (!link || typeof link.getAttribute !== 'function') continue;
+      const href = link.getAttribute('href') || '';
+      if (!href) continue;
+      if (href === nextFull) return link;
+      // 仅对非根路径（如 /c/<id>）回退匹配 pathname，避免 /?project=<id> 误点击原生 a[href="/"] 丢失项目参数
+      if (targetUrl.pathname !== '/' && href === targetUrl.pathname && !pathnameMatch) {
+        pathnameMatch = link;
+      }
+    }
+    return pathnameMatch;
+  }
+
   navigateToRoute(targetPathAndQuery) {
     try {
       const targetUrl = new URL(targetPathAndQuery, location.origin);
@@ -1107,7 +1146,7 @@ export class AntigravityWorkspaceManager {
       const nextFull = targetUrl.pathname + targetUrl.search;
       if (currentFull === nextFull) return;
       // 优先点击原生页面内对应会话锚点，交由宿主前端路由自然处理
-      const matchingLink = document.querySelector(`a[href="${targetUrl.pathname}"], a[href="${nextFull}"]`);
+      const matchingLink = this.findMatchingRouteLink(targetUrl, nextFull);
       if (matchingLink && typeof matchingLink.click === 'function') {
         matchingLink.click();
         return;
@@ -1119,19 +1158,24 @@ export class AntigravityWorkspaceManager {
 
   navigateToConversation(conversationId, projectId) {
     if (!conversationId) return;
+    this.pendingProjectHomeGuard = null;
     this.selectedConversationId = conversationId;
     const pid = encodeURIComponent(projectId || this.selectedProjectId || 'outside-of-project');
     this.navigateToRoute(`/c/${encodeURIComponent(conversationId)}?project=${pid}`);
     this.renderConversationsColumn();
   }
 
-  navigateToProjectHome(projectId) {
-    const pid = encodeURIComponent(projectId || 'outside-of-project');
+  navigateToProjectHome(projectId, opts = {}) {
+    const targetProjectId = projectId || 'outside-of-project';
+    const prevSelected = opts && typeof opts.previousProjectId === 'string' ? opts.previousProjectId : '';
+    this.armProjectHomeGuard(targetProjectId, prevSelected);
+    const pid = encodeURIComponent(targetProjectId);
     this.navigateToRoute(`/?project=${pid}`);
   }
 
   async handleCreateConversation() {
     if (this.creatingConversation) return;
+    this.pendingProjectHomeGuard = null;
     this.creatingConversation = true;
     this.renderConversationsColumn();
     try {
@@ -1251,6 +1295,27 @@ export class AntigravityWorkspaceManager {
   syncRouteFromLocation() {
     this.lastObservedHref = location.href;
     const route = this.readRouteContext();
+    const guard = this.pendingProjectHomeGuard;
+    if (guard) {
+      if (Date.now() > guard.expiresAt || this.selectedProjectId !== guard.projectId) {
+        this.pendingProjectHomeGuard = null;
+      } else {
+        const isTargetRoute =
+          !route.conversationId && (!route.projectId || route.projectId === guard.projectId);
+        if (isTargetRoute) {
+          return;
+        }
+        const isRevertToPrevious =
+          (guard.previousHref && location.href === guard.previousHref) ||
+          (guard.previousProjectId && route.projectId === guard.previousProjectId) ||
+          (guard.previousConversationId && route.conversationId === guard.previousConversationId);
+        if (isRevertToPrevious) {
+          // 宿主 SPA 尚未同步新建/空项目或自动恢复上一会话时，阻止同步回弹覆盖用户刚选中的项目
+          return;
+        }
+        this.pendingProjectHomeGuard = null;
+      }
+    }
     let projectChanged = false;
     if (route.projectId) {
       const matched = this.getProjectMatch(route.projectId);
@@ -2722,8 +2787,7 @@ export class AntigravityWorkspaceManager {
         }
         this.closeActiveModal();
         if (res && res.project && res.project.id) {
-          this.selectedProjectId = '';
-          await this.selectProject(res.project.id);
+          await this.selectProject(res.project.id, { force: true });
         }
       } catch (err) {
         errBox.textContent = (err && err.message) || String(err);

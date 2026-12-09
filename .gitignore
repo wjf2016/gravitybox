@@ -42,6 +42,7 @@
 
 # Local assistant instructions
 /AGENTS.md
+/GEMINI.md
 /.agents/
 
 # Local per-machine build toolchain overrides (Node 22 / vcvars64.bat / makensis.exe)
