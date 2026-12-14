@@ -1280,6 +1280,7 @@ test('Stage 2 Windows 后端修复回归: 凭据容量裁剪、IPC 缺助手阻�
 
   assert.match(nsiText, /FileOpen \$0 "\$INSTDIR\\\$\{APP_EXE\}" a/, 'NSIS 必须检查主程序文件占用锁');
   assert.match(nsiText, /FileExists\} "\$INSTDIR\\resources\\core\\dist\\main\.js"/, 'NSIS 递归删除 resources 前必须核验双哨兵文件');
+  assert.match(nsiText, /^Section "\$\(SEC_DesktopTitle\)" SecDesktop$/m, 'NSIS 桌面快捷方式组件必须默认勾选（不得使用 Section /o）');
   assert.match(pkgWinText, /signing:\s*'unsigned'/, 'package-win build-info 必须显式标记 signing 为 unsigned');
   assert.equal(trayRsText.includes('ui-config-changed'), false, 'tray.rs 严禁以动作包覆盖 UiConfig ui-config-changed');
 

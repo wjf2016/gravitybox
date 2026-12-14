@@ -1134,7 +1134,7 @@ Section "$(SEC_StartMenuTitle)" SecStartMenu
   ${EndIf}
 SectionEnd
 
-Section /o "$(SEC_DesktopTitle)" SecDesktop
+Section "$(SEC_DesktopTitle)" SecDesktop
   ${If} $GB_SMOKE_ISOLATED != "1"
     CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   ${EndIf}
