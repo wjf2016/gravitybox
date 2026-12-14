@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync, type Dirent } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -358,6 +358,13 @@ function parseProtoFields(buf: Buffer): ParsedProtoField[] | null {
   return fields;
 }
 
+function buildWorkspaceSubMessagePayload(folderUri: string): Buffer {
+  return Buffer.concat([
+    ProtobufWriter.encodeString(1, folderUri),
+    ProtobufWriter.encodeString(2, folderUri),
+  ]);
+}
+
 function rewriteWorkspaceSubMessage(buf: Buffer, folderUri: string): Buffer {
   const fields = parseProtoFields(buf);
   if (!fields) return buf;
@@ -387,20 +394,30 @@ function rewriteMetadataSubMessage(buf: Buffer, targetProjectId: string, folderU
   const fields = parseProtoFields(buf);
   if (!fields) return buf;
   const out: Buffer[] = [];
+  let keptFirstWorkspace = false;
   let wroteF7 = false;
   let wroteF18 = false;
   for (const f of fields) {
-    if (f.fieldNumber === 1 && f.wireType === 2 && folderUri) {
-      out.push(ProtobufWriter.encodeLengthDelimited(1, rewriteWorkspaceSubMessage(f.payload, folderUri)));
-    } else if (f.fieldNumber === 7 && f.wireType === 2 && folderUri) {
-      out.push(ProtobufWriter.encodeString(7, folderUri));
-      wroteF7 = true;
+    if (f.fieldNumber === 1 && f.wireType === 2) {
+      // 迁往无项目 (folderUri='') 时彻底剔除旧工作区，避免按工作区路径反推回旧项目
+      if (folderUri && !keptFirstWorkspace) {
+        out.push(ProtobufWriter.encodeLengthDelimited(1, rewriteWorkspaceSubMessage(f.payload, folderUri)));
+        keptFirstWorkspace = true;
+      }
+    } else if (f.fieldNumber === 7 && f.wireType === 2) {
+      if (folderUri && !wroteF7) {
+        out.push(ProtobufWriter.encodeString(7, folderUri));
+        wroteF7 = true;
+      }
     } else if (f.fieldNumber === 18 && f.wireType === 2) {
       out.push(ProtobufWriter.encodeString(18, targetProjectId));
       wroteF18 = true;
     } else {
       out.push(f.rawSlice);
     }
+  }
+  if (folderUri && !keptFirstWorkspace) {
+    out.push(ProtobufWriter.encodeLengthDelimited(1, buildWorkspaceSubMessagePayload(folderUri)));
   }
   if (folderUri && !wroteF7) {
     out.push(ProtobufWriter.encodeString(7, folderUri));
@@ -409,6 +426,19 @@ function rewriteMetadataSubMessage(buf: Buffer, targetProjectId: string, folderU
     out.push(ProtobufWriter.encodeString(18, targetProjectId));
   }
   return Buffer.concat(out);
+}
+
+/**
+ * 无损更新单会话数据库 trajectory_metadata_blob (CascadeTrajectoryMetadata) 中的 project_id 与工作区路径。
+ */
+export function rewriteTrajectoryMetadataProject(
+  rawMetadata: unknown,
+  targetProjectId: string,
+  targetFolderUri: string
+): Uint8Array | null {
+  if (!(rawMetadata instanceof Uint8Array) || rawMetadata.length === 0) return null;
+  const buf = Buffer.from(rawMetadata);
+  return rewriteMetadataSubMessage(buf, targetProjectId, targetFolderUri);
 }
 
 /**
@@ -427,8 +457,8 @@ export function rewriteRawSummaryProject(
   let keptFirstWorkspace = false;
   let wroteMetadata = false;
   for (const f of fields) {
-    if (f.fieldNumber === 9 && f.wireType === 2 && targetFolderUri) {
-      if (!keptFirstWorkspace) {
+    if (f.fieldNumber === 9 && f.wireType === 2) {
+      if (targetFolderUri && !keptFirstWorkspace) {
         out.push(ProtobufWriter.encodeLengthDelimited(9, rewriteWorkspaceSubMessage(f.payload, targetFolderUri)));
         keptFirstWorkspace = true;
       }
@@ -444,13 +474,78 @@ export function rewriteRawSummaryProject(
       out.push(f.rawSlice);
     }
   }
+  if (targetFolderUri && !keptFirstWorkspace) {
+    out.push(ProtobufWriter.encodeLengthDelimited(9, buildWorkspaceSubMessagePayload(targetFolderUri)));
+  }
   if (!wroteMetadata) {
     const metaPayload = targetFolderUri
-      ? Buffer.concat([ProtobufWriter.encodeString(7, targetFolderUri), ProtobufWriter.encodeString(18, targetProjectId)])
+      ? Buffer.concat([
+          ProtobufWriter.encodeLengthDelimited(1, buildWorkspaceSubMessagePayload(targetFolderUri)),
+          ProtobufWriter.encodeString(7, targetFolderUri),
+          ProtobufWriter.encodeString(18, targetProjectId),
+        ])
       : ProtobufWriter.encodeString(18, targetProjectId);
     out.push(ProtobufWriter.encodeLengthDelimited(17, metaPayload));
   }
   return Buffer.concat(out);
+}
+
+/**
+ * 无损更新 agyhub_summaries_proto.pb 中指定会话条目的项目归属，保留其余会话与删除墓碑字段。
+ */
+export function rewriteAgyhubSummariesProto(
+  rawProto: unknown,
+  targetIds: ReadonlySet<string>,
+  targetProjectId: string,
+  targetFolderUri: string
+): Uint8Array | null {
+  if (!(rawProto instanceof Uint8Array) || rawProto.length === 0 || targetIds.size === 0) {
+    return null;
+  }
+  const buf = Buffer.from(rawProto);
+  const topFields = parseProtoFields(buf);
+  if (!topFields) return null;
+  const out: Buffer[] = [];
+  let changed = false;
+
+  for (const f of topFields) {
+    if (f.fieldNumber !== 1 || f.wireType !== 2) {
+      out.push(f.rawSlice);
+      continue;
+    }
+    const entryFields = parseProtoFields(f.payload);
+    if (!entryFields) {
+      out.push(f.rawSlice);
+      continue;
+    }
+    const keyField = entryFields.find((ef) => ef.fieldNumber === 1 && ef.wireType === 2);
+    const cid = keyField ? keyField.payload.toString('utf8') : '';
+    if (!cid || !targetIds.has(cid)) {
+      out.push(f.rawSlice);
+      continue;
+    }
+    let entryChanged = false;
+    const nextEntryOut: Buffer[] = [];
+    for (const ef of entryFields) {
+      if (ef.fieldNumber === 2 && ef.wireType === 2) {
+        const rewritten = rewriteRawSummaryProject(ef.payload, targetProjectId, targetFolderUri);
+        if (rewritten && !Buffer.from(ef.payload).equals(Buffer.from(rewritten))) {
+          nextEntryOut.push(ProtobufWriter.encodeLengthDelimited(2, Buffer.from(rewritten)));
+          entryChanged = true;
+          continue;
+        }
+      }
+      nextEntryOut.push(ef.rawSlice);
+    }
+    if (entryChanged) {
+      out.push(ProtobufWriter.encodeLengthDelimited(1, Buffer.concat(nextEntryOut)));
+      changed = true;
+    } else {
+      out.push(f.rawSlice);
+    }
+  }
+
+  return changed ? Buffer.concat(out) : null;
 }
 
 const TRAILING_NUMERIC_SUFFIX_RE = /^(.+?)\s+\d+$/;
@@ -1767,7 +1862,7 @@ export class WorkspaceService {
     whereParams: ReadonlyArray<string>,
     targetProjectId: string,
     targetFolderUri: string
-  ): number {
+  ): string[] {
     const hasWorkspaceUris = cols.has('workspace_uris');
     const hasRawSummary = cols.has('raw_summary');
     const selectCols = ['conversation_id'];
@@ -1776,18 +1871,19 @@ export class WorkspaceService {
       .prepare(`SELECT ${selectCols.join(', ')} FROM conversation_summaries WHERE ${whereSql}`)
       .all(...whereParams) as Array<{ conversation_id?: unknown; raw_summary?: unknown }>;
 
-    if (targetRows.length === 0) return 0;
+    if (targetRows.length === 0) return [];
 
     const nextWorkspaceUrisJson = targetFolderUri ? JSON.stringify([targetFolderUri]) : '';
-    const updateSimpleStmt = hasWorkspaceUris && targetFolderUri
+    const updateSimpleStmt = hasWorkspaceUris
       ? db.prepare('UPDATE conversation_summaries SET project_id = ?, workspace_uris = ? WHERE conversation_id = ?')
       : db.prepare('UPDATE conversation_summaries SET project_id = ? WHERE conversation_id = ?');
     const updateWithRawStmt = hasRawSummary
-      ? hasWorkspaceUris && targetFolderUri
+      ? hasWorkspaceUris
         ? db.prepare('UPDATE conversation_summaries SET project_id = ?, workspace_uris = ?, raw_summary = ? WHERE conversation_id = ?')
         : db.prepare('UPDATE conversation_summaries SET project_id = ?, raw_summary = ? WHERE conversation_id = ?')
       : null;
 
+    const updatedIds: string[] = [];
     db.exec('BEGIN IMMEDIATE');
     try {
       for (const row of targetRows) {
@@ -1798,16 +1894,17 @@ export class WorkspaceService {
             ? rewriteRawSummaryProject(row.raw_summary, targetProjectId, targetFolderUri)
             : null;
         if (updateWithRawStmt && rewrittenRaw) {
-          if (hasWorkspaceUris && targetFolderUri) {
+          if (hasWorkspaceUris) {
             updateWithRawStmt.run(targetProjectId, nextWorkspaceUrisJson, rewrittenRaw, cid);
           } else {
             updateWithRawStmt.run(targetProjectId, rewrittenRaw, cid);
           }
-        } else if (hasWorkspaceUris && targetFolderUri) {
+        } else if (hasWorkspaceUris) {
           updateSimpleStmt.run(targetProjectId, nextWorkspaceUrisJson, cid);
         } else {
           updateSimpleStmt.run(targetProjectId, cid);
         }
+        updatedIds.push(cid);
       }
       db.exec('COMMIT');
     } catch (err) {
@@ -1816,7 +1913,165 @@ export class WorkspaceService {
       } catch {}
       throw err;
     }
-    return targetRows.length;
+    return updatedIds;
+  }
+
+  /**
+   * 同步更新单会话数据库 conversations/<cid>.db 的 trajectory_metadata_blob，
+   * 防止 Antigravity 后台重算/对账或打开会话时从单会话库把旧项目写回汇总库。
+   */
+  private async updateConversationMetaBlobs(
+    cids: ReadonlyArray<string>,
+    targetProjectId: string,
+    targetFolderUri: string
+  ): Promise<void> {
+    if (cids.length === 0) return;
+    const convDir = join(this.getAgentDataDir(), 'conversations');
+    if (!existsSync(convDir)) return;
+    const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+    for (const cid of cids) {
+      if (!cid || cid.includes('/') || cid.includes('\\') || cid.includes('..')) continue;
+      const convDbPath = join(convDir, `${cid}.db`);
+      if (!existsSync(convDbPath)) continue;
+      let cdb: DatabaseSync | null = null;
+      try {
+        cdb = new SqliteDatabaseSync(convDbPath, { timeout: 3000 });
+        const hasBlobTable = cdb
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob' LIMIT 1")
+          .get();
+        if (!hasBlobTable) continue;
+        const rows = cdb.prepare('SELECT id, data FROM trajectory_metadata_blob').all() as Array<{
+          id?: unknown;
+          data?: unknown;
+        }>;
+        const updates: Array<{ id: string; nextData: Uint8Array }> = [];
+        for (const row of rows) {
+          if (typeof row.id !== 'string' || !(row.data instanceof Uint8Array)) continue;
+          const rewritten = rewriteTrajectoryMetadataProject(row.data, targetProjectId, targetFolderUri);
+          if (rewritten && !Buffer.from(row.data).equals(Buffer.from(rewritten))) {
+            updates.push({ id: row.id, nextData: rewritten });
+          }
+        }
+        if (updates.length > 0) {
+          const updateStmt = cdb.prepare('UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?');
+          cdb.exec('BEGIN IMMEDIATE');
+          try {
+            for (const item of updates) {
+              updateStmt.run(item.nextData, item.id);
+            }
+            cdb.exec('COMMIT');
+          } catch (err) {
+            try {
+              cdb.exec('ROLLBACK');
+            } catch {}
+            throw err;
+          }
+        }
+      } catch {
+        // 单个会话库缺失表、损坏或被临时占用时降级跳过，避免阻断整批迁移
+      } finally {
+        if (cdb) {
+          try {
+            cdb.close();
+          } catch {}
+        }
+      }
+    }
+  }
+
+  private async updateAgyhubSummariesProtoFile(
+    targetIds: ReadonlySet<string>,
+    targetProjectId: string,
+    targetFolderUri: string
+  ): Promise<void> {
+    if (targetIds.size === 0) return;
+    const agyhubPath = join(this.getAgentDataDir(), 'agyhub_summaries_proto.pb');
+    if (!existsSync(agyhubPath)) return;
+    try {
+      const raw = await readFile(agyhubPath);
+      const rewritten = rewriteAgyhubSummariesProto(raw, targetIds, targetProjectId, targetFolderUri);
+      if (!rewritten) return;
+      const tmpPath = `${agyhubPath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmpPath, rewritten);
+      await rename(tmpPath, agyhubPath);
+    } catch {
+      // agyhub_summaries_proto.pb 写入或占用失败时静默降级
+    }
+  }
+
+  /**
+   * 通过 JetboxWriteSummary 刷新运行中的 Antigravity language_server 内存缓存，
+   * 避免切项目/查看会话时把内存中的旧 projectId 写回磁盘。
+   */
+  private async syncMovedConversationsToLanguageServer(
+    targetIds: ReadonlySet<string>,
+    targetProjectId: string,
+    targetFolderUri: string
+  ): Promise<void> {
+    if (targetIds.size === 0) return;
+    let res: any = null;
+    try {
+      res = await this.callRpc(lsRpcPath(LS_RPC_METHODS.GET_ALL_CASCADE_TRAJECTORIES), {});
+    } catch {
+      return;
+    }
+    const summaries =
+      res && res.trajectorySummaries && typeof res.trajectorySummaries === 'object'
+        ? (res.trajectorySummaries as Record<string, unknown>)
+        : null;
+    if (!summaries) return;
+
+    for (const cid of targetIds) {
+      if (!Object.prototype.hasOwnProperty.call(summaries, cid)) continue;
+      const existing = summaries[cid];
+      if (!existing || typeof existing !== 'object') continue;
+      let nextSummary: Record<string, any>;
+      try {
+        nextSummary = JSON.parse(JSON.stringify(existing)) as Record<string, any>;
+      } catch {
+        continue;
+      }
+      const nextMeta: Record<string, any> =
+        nextSummary.trajectoryMetadata && typeof nextSummary.trajectoryMetadata === 'object'
+          ? { ...(nextSummary.trajectoryMetadata as Record<string, any>) }
+          : {};
+      nextMeta.projectId = targetProjectId;
+      if (targetFolderUri) {
+        nextSummary.workspaces = [
+          { workspaceFolderAbsoluteUri: targetFolderUri, gitRootAbsoluteUri: targetFolderUri },
+        ];
+        nextMeta.workspaces = [
+          { workspaceFolderAbsoluteUri: targetFolderUri, gitRootAbsoluteUri: targetFolderUri },
+        ];
+        nextMeta.workspaceUris = [targetFolderUri];
+      } else {
+        delete nextSummary.workspaces;
+        delete nextMeta.workspaces;
+        delete nextMeta.workspaceUris;
+      }
+      nextSummary.trajectoryMetadata = nextMeta;
+      try {
+        await this.callRpc(lsRpcPath(LS_RPC_METHODS.JETBOX_WRITE_SUMMARY), {
+          cascadeId: cid,
+          summary: nextSummary,
+        });
+      } catch {
+        // 单条通知失败不影响本地已完成迁移
+      }
+    }
+  }
+
+  private async syncMovedConversationsPersistence(
+    movedIds: ReadonlyArray<string>,
+    targetProjectId: string,
+    targetFolderUri: string
+  ): Promise<void> {
+    const idSet = new Set(movedIds.filter((id) => typeof id === 'string' && id.trim().length > 0));
+    if (idSet.size === 0) return;
+    const uniqueIds = Array.from(idSet);
+    await this.updateConversationMetaBlobs(uniqueIds, targetProjectId, targetFolderUri);
+    await this.updateAgyhubSummariesProtoFile(idSet, targetProjectId, targetFolderUri);
+    await this.syncMovedConversationsToLanguageServer(idSet, targetProjectId, targetFolderUri);
   }
 
   /**
@@ -2135,7 +2390,7 @@ export class WorkspaceService {
       }
     }
 
-    let movedCount = 0;
+    const movedSqliteIds: string[] = [];
     if (existsSync(this.summariesDbPath)) {
       const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
       const db = new SqliteDatabaseSync(this.summariesDbPath, { timeout: 3000 });
@@ -2150,7 +2405,7 @@ export class WorkspaceService {
             ? `conversation_id IN (${placeholders}) OR parent_conversation_id IN (${placeholders})`
             : `conversation_id IN (${placeholders})`;
           const whereParams = hasParent ? [...chunk, ...chunk] : chunk;
-          movedCount += this.updateSqliteConversationsProject(
+          const updatedChunk = this.updateSqliteConversationsProject(
             db,
             cols,
             whereSql,
@@ -2158,6 +2413,9 @@ export class WorkspaceService {
             canonicalTargetId,
             targetFolderUri
           );
+          for (const id of updatedChunk) {
+            movedSqliteIds.push(id);
+          }
         }
       } finally {
         try {
@@ -2166,6 +2424,7 @@ export class WorkspaceService {
       }
     }
 
+    let movedCount = movedSqliteIds.length;
     // 同步内存 recentCreatedByProject 缓存
     const idSet = new Set(cleanIds);
     const movedMemItems: WorkspaceConversation[] = [];
@@ -2186,6 +2445,9 @@ export class WorkspaceService {
       this.recentCreatedByProject.set(canonicalTargetId, [...movedMemItems, ...destList].slice(0, 20));
       if (movedCount === 0) movedCount = movedMemItems.length;
     }
+
+    const allMovedIds = movedSqliteIds.length > 0 ? movedSqliteIds : movedMemItems.map((item) => item.id);
+    await this.syncMovedConversationsPersistence(allMovedIds, canonicalTargetId, targetFolderUri);
 
     this.recordProjectActivity([canonicalTargetId], Date.now());
     this.aliasMapCache = null;
@@ -2308,11 +2570,12 @@ export class WorkspaceService {
       }
     } else if (existsSync(this.summariesDbPath)) {
       const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+      let movedIds: string[] = [];
       const dbWrite = new SqliteDatabaseSync(this.summariesDbPath, { timeout: 3000 });
       try {
         const cols = await this.getSummaryTableColumns(dbWrite);
         const placeholders = aliasIds.map(() => '?').join(', ');
-        affectedConversations = this.updateSqliteConversationsProject(
+        movedIds = this.updateSqliteConversationsProject(
           dbWrite,
           cols,
           `project_id IN (${placeholders})`,
@@ -2320,11 +2583,13 @@ export class WorkspaceService {
           destProjectId,
           destFolderUri
         );
+        affectedConversations = movedIds.length;
       } finally {
         try {
           dbWrite.close();
         } catch {}
       }
+      await this.syncMovedConversationsPersistence(movedIds, destProjectId, destFolderUri);
     }
 
     // 同步内存缓存并确保清理残留的项目 JSON 配置文件

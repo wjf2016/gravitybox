@@ -24,6 +24,7 @@ export const LS_RPC_METHODS = {
   CREATE_PROJECT: 'CreateProject',
   UPDATE_PROJECT: 'UpdateProject',
   DELETE_PROJECT: 'DeleteProject',
+  JETBOX_WRITE_SUMMARY: 'JetboxWriteSummary',
 } as const;
 
 export const CONVERSATION_RPC_METHODS = {

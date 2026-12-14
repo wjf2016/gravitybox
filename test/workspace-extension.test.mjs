@@ -34,7 +34,9 @@ import {
   WorkspaceService,
   listLocalProjects,
   pickAutoSelectedConversation,
+  rewriteAgyhubSummariesProto,
   rewriteRawSummaryProject,
+  rewriteTrajectoryMetadataProject,
   sortWorkspaceConversations,
   sortWorkspaceProjects,
 } from '../dist/workspace-service.js';
@@ -1956,7 +1958,6 @@ test('runtime workspace-manager: 失效警示、重名区分、悬浮菜单、�
 
   sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
 });
-
 test('runtime workspace-manager: 存在置顶会话时新建会话绝不跑到置顶会话上面', async () => {
   const bundleSource = await readFile(new URL('../dist/workspace-runtime.js', import.meta.url), 'utf8');
   class MockElement {
@@ -2181,7 +2182,6 @@ test('runtime workspace-manager: 存在置顶会话时新建会话绝不跑到�
   assert.deepEqual(renderedTitles, ['置顶会话', '新建进行中会话', '普通历史']);
   sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
 });
-
 test('workspace-service: 重命名会话同步索引及物理删除会话磁盘文件与子智能体清理', async () => {
   const root = mkdtempSync(join(tmpdir(), 'gb-ws-del-conv-'));
   try {
@@ -2604,7 +2604,6 @@ test('runtime workspace-manager: 会话栏右键菜单支持重命名、迁移�
 
   sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
 });
-
 test('runtime workspace-manager: 新建与手选空项目不误点 a[href="/"] 且不被宿主路由回弹覆盖', async () => {
   const bundleSource = await readFile(new URL('../dist/workspace-runtime.js', import.meta.url), 'utf8');
   class MockElement {
@@ -2911,7 +2910,6 @@ test('runtime workspace-manager: 新建与手选空项目不误点 a[href="/"] �
 
   sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
 });
-
 test('conversation-export: Protobuf/RPC 解析、剥离思考与工具调用、剥离系统包裹标签与轮次合并', () => {
   assert.equal(
     cleanUserPromptText('<USER_REQUEST>\n帮我导出会话记录\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time: 2026\n</ADDITIONAL_METADATA>'),
@@ -3457,4 +3455,233 @@ test('workspace-manager: 会话右键菜单「导出会话…」触发导出、�
   assert.equal(openCall.payload.filePath, 'D:\\exports\\需要导出的会话.md');
 
   sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
+});
+
+test('workspace-service: 迁移会话同步更新单会话库 trajectory_metadata_blob、agyhub_summaries_proto.pb 与 LS JetboxWriteSummary，切回无项目彻底清空工作区', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-mig-persist-'));
+  try {
+    const dirA = join(root, 'proj-a');
+    const dirB = join(root, 'proj-b');
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+
+    const projDir = join(root, 'config', 'projects');
+    const convDir = join(root, 'conversations');
+    mkdirSync(projDir, { recursive: true });
+    mkdirSync(convDir, { recursive: true });
+
+    const uriA = pathToFileURL(dirA).toString();
+    const uriB = pathToFileURL(dirB).toString();
+
+    writeFileSync(
+      join(projDir, 'proj-a.json'),
+      JSON.stringify({ id: 'proj-a', name: 'app-a', projectResources: { resources: [{ folderUri: uriA }] } })
+    );
+    writeFileSync(
+      join(projDir, 'proj-b.json'),
+      JSON.stringify({ id: 'proj-b', name: 'app-b', projectResources: { resources: [{ folderUri: uriB }] } })
+    );
+
+    const makeWsProto = (uri) =>
+      Buffer.concat([
+        ProtobufWriter.encodeString(1, uri),
+        ProtobufWriter.encodeString(2, uri),
+        ProtobufWriter.encodeString(4, 'main'),
+      ]);
+    const makeMetaProto = (pid, uri) =>
+      Buffer.concat([
+        ProtobufWriter.encodeLengthDelimited(1, makeWsProto(uri)),
+        ProtobufWriter.encodeString(3, '2026-12-14T00:00:00Z'),
+        ProtobufWriter.encodeString(7, uri),
+        ProtobufWriter.encodeString(18, pid),
+      ]);
+    const makeSummaryProto = (title, pid, uri) =>
+      Buffer.concat([
+        ProtobufWriter.encodeString(1, title),
+        ProtobufWriter.encodeVarintField(2, 9),
+        ProtobufWriter.encodeLengthDelimited(9, makeWsProto(uri)),
+        ProtobufWriter.encodeLengthDelimited(17, makeMetaProto(pid, uri)),
+      ]);
+
+    const dbPath = join(root, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        project_id TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        not_fully_idle INTEGER DEFAULT 0,
+        parent_conversation_id TEXT DEFAULT '',
+        last_modified_time TEXT,
+        raw_summary BLOB
+      );
+    `);
+    const ins = db.prepare(`
+      INSERT INTO conversation_summaries
+      (conversation_id, title, preview, project_id, workspace_uris, status, not_fully_idle, parent_conversation_id, last_modified_time, raw_summary)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    ins.run('conv-1', 'Main Chat', 'p1', 'proj-a', JSON.stringify([uriA]), 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-14T01:00:00Z', makeSummaryProto('Main Chat', 'proj-a', uriA));
+    ins.run('conv-1-child', 'Child Chat', 'c1', 'proj-a', JSON.stringify([uriA]), 'CASCADE_RUN_STATUS_IDLE', 0, 'conv-1', '2026-12-14T01:01:00Z', makeSummaryProto('Child Chat', 'proj-a', uriA));
+    ins.run('conv-keep', 'Untouched Chat', 'k1', 'proj-a', JSON.stringify([uriA]), 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-14T01:02:00Z', makeSummaryProto('Untouched Chat', 'proj-a', uriA));
+    db.close();
+
+    // 为 conv-1 和 conv-1-child 建立单会话 DB 的 trajectory_metadata_blob
+    for (const [cid, extra] of [['conv-1', 'root-keep'], ['conv-1-child', 'child-keep']]) {
+      const cdb = new DatabaseSync(join(convDir, `${cid}.db`));
+      cdb.exec('CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);');
+      const blob = Buffer.concat([
+        makeMetaProto('proj-a', uriA),
+        ProtobufWriter.encodeString(12, extra),
+      ]);
+      cdb.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)').run('main', blob);
+      cdb.close();
+    }
+
+    // 建立 agyhub_summaries_proto.pb (包含 f1 条目 + f2 删除墓碑)
+    const agyhubPath = join(root, 'agyhub_summaries_proto.pb');
+    const agyTombstone = Buffer.concat([
+      ProtobufWriter.encodeString(1, 'deleted-conv'),
+      ProtobufWriter.encodeVarintField(2, 1797217527),
+    ]);
+    const makeAgyEntry = (cid, title) =>
+      Buffer.concat([
+        ProtobufWriter.encodeString(1, cid),
+        ProtobufWriter.encodeLengthDelimited(2, makeSummaryProto(title, 'proj-a', uriA)),
+      ]);
+    writeFileSync(
+      agyhubPath,
+      Buffer.concat([
+        ProtobufWriter.encodeLengthDelimited(1, makeAgyEntry('conv-1', 'Main Chat')),
+        ProtobufWriter.encodeLengthDelimited(1, makeAgyEntry('conv-keep', 'Untouched Chat')),
+        ProtobufWriter.encodeLengthDelimited(2, agyTombstone),
+      ])
+    );
+
+    const lsState = new Map([
+      [
+        'conv-1',
+        {
+          summary: 'Main Chat',
+          stepCount: 9,
+          workspaces: [{ workspaceFolderAbsoluteUri: uriA, gitRootAbsoluteUri: uriA, branchName: 'main' }],
+          trajectoryMetadata: {
+            workspaces: [{ workspaceFolderAbsoluteUri: uriA, gitRootAbsoluteUri: uriA, branchName: 'main' }],
+            workspaceUris: [uriA],
+            projectId: 'proj-a',
+            rootConversationId: 'conv-1',
+          },
+        },
+      ],
+    ]);
+    const writeSummaryCalls = [];
+    const expectedLsExe = resolveBundleLayout(applicationTarget().appPath).languageServerPath;
+    const service = new WorkspaceService({
+      geminiDir: root,
+      summariesDbPath: dbPath,
+      isWindowsPlatform: true,
+      lsInspectImpl: async () => [
+        {
+          pid: 45678,
+          exePath: expectedLsExe,
+          cmdLine: `"${expectedLsExe}"`,
+          ports: [54421],
+          csrfToken: 'test-csrf',
+        },
+      ],
+      rpcFetchImpl: async (_proto, _port, path, _csrf, body) => {
+        const req = JSON.parse(body || '{}');
+        if (path.endsWith('/GetAllCascadeTrajectories')) {
+          const out = {};
+          for (const [k, v] of lsState.entries()) out[k] = v;
+          return { trajectorySummaries: out };
+        }
+        if (path.endsWith('/JetboxWriteSummary')) {
+          writeSummaryCalls.push(req);
+          lsState.set(req.cascadeId, req.summary);
+          return {};
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      },
+    });
+
+    // 1. 从 proj-a 迁移到 proj-b
+    const moveToB = await service.moveConversations({
+      conversationIds: ['conv-1'],
+      targetProjectId: 'proj-b',
+    });
+    assert.equal(moveToB.movedCount, 2);
+
+    // 验证单会话 DB trajectory_metadata_blob 已同步到 proj-b 且保留其他字段
+    for (const [cid, extra] of [['conv-1', 'root-keep'], ['conv-1-child', 'child-keep']]) {
+      const cdb = new DatabaseSync(join(convDir, `${cid}.db`), { readOnly: true });
+      const row = cdb.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get();
+      cdb.close();
+      const buf = Buffer.from(row.data);
+      assert.equal(ProtobufReader.findString(buf, 18), 'proj-b');
+      assert.equal(ProtobufReader.findString(buf, 7), uriB);
+      assert.equal(ProtobufReader.findString(buf, 12), extra);
+      const ws = ProtobufReader.findField(buf, 1);
+      assert.ok(ws);
+      assert.equal(ProtobufReader.findString(ws, 1), uriB);
+    }
+
+    // 验证 JetboxWriteSummary 被调用并更新 LS 内存状态
+    assert.equal(writeSummaryCalls.length, 1);
+    assert.equal(writeSummaryCalls[0].cascadeId, 'conv-1');
+    assert.equal(writeSummaryCalls[0].summary.trajectoryMetadata.projectId, 'proj-b');
+    assert.deepEqual(writeSummaryCalls[0].summary.trajectoryMetadata.workspaceUris, [uriB]);
+    assert.equal(writeSummaryCalls[0].summary.workspaces[0].workspaceFolderAbsoluteUri, uriB);
+    assert.equal(writeSummaryCalls[0].summary.trajectoryMetadata.rootConversationId, 'conv-1');
+
+    // 验证 agyhub_summaries_proto.pb 只改了 conv-1，未改动 conv-keep 与 tombstone
+    const agyAfterB = await readFile(agyhubPath);
+    const agyKeepRewrite = rewriteAgyhubSummariesProto(agyAfterB, new Set(['conv-1']), 'proj-b', uriB);
+    assert.equal(agyKeepRewrite, null);
+
+    // 2. 再把 conv-1 迁移到 UNASSIGNED_PROJECT_ID (outside-of-project)：应彻底清理所有 workspace 字段
+    await service.moveConversations({
+      conversationIds: ['conv-1'],
+      targetProjectId: UNASSIGNED_PROJECT_ID,
+    });
+
+    const dbVerify = new DatabaseSync(dbPath, { readOnly: true });
+    const rowUnassigned = dbVerify
+      .prepare('SELECT project_id, workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id = ?')
+      .get('conv-1');
+    dbVerify.close();
+    assert.equal(rowUnassigned.project_id, UNASSIGNED_PROJECT_ID);
+    assert.equal(rowUnassigned.workspace_uris, '');
+    const rawUnassigned = Buffer.from(rowUnassigned.raw_summary);
+    assert.equal(ProtobufReader.findField(rawUnassigned, 9), null);
+    const metaUnassigned = ProtobufReader.findField(rawUnassigned, 17);
+    assert.equal(ProtobufReader.findString(metaUnassigned, 18), UNASSIGNED_PROJECT_ID);
+    assert.equal(ProtobufReader.findField(metaUnassigned, 1), null);
+    assert.equal(ProtobufReader.findField(metaUnassigned, 7), null);
+
+    const cdbVerify = new DatabaseSync(join(convDir, 'conv-1.db'), { readOnly: true });
+    const blobUnassigned = Buffer.from(cdbVerify.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get().data);
+    cdbVerify.close();
+    assert.equal(ProtobufReader.findString(blobUnassigned, 18), UNASSIGNED_PROJECT_ID);
+    assert.equal(ProtobufReader.findField(blobUnassigned, 1), null);
+    assert.equal(ProtobufReader.findField(blobUnassigned, 7), null);
+    assert.equal(ProtobufReader.findString(blobUnassigned, 12), 'root-keep');
+
+    assert.equal(writeSummaryCalls.length, 2);
+    assert.equal(writeSummaryCalls[1].summary.trajectoryMetadata.projectId, UNASSIGNED_PROJECT_ID);
+    assert.equal(writeSummaryCalls[1].summary.workspaces, undefined);
+    assert.equal(writeSummaryCalls[1].summary.trajectoryMetadata.workspaces, undefined);
+    assert.equal(writeSummaryCalls[1].summary.trajectoryMetadata.workspaceUris, undefined);
+
+    // 3. 反向从无项目迁回 proj-a：应补回工作区字段 (f9 / f17.f1 / f17.f7)
+    const backMeta = rewriteTrajectoryMetadataProject(blobUnassigned, 'proj-a', uriA);
+    assert.equal(ProtobufReader.findString(Buffer.from(backMeta), 18), 'proj-a');
+    assert.equal(ProtobufReader.findString(Buffer.from(backMeta), 7), uriA);
+    assert.equal(ProtobufReader.findString(ProtobufReader.findField(Buffer.from(backMeta), 1), 1), uriA);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
