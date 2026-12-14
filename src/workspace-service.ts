@@ -8,6 +8,14 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { ProtobufReader, ProtobufWriter } from './protobuf.js';
+import {
+  extractTurnEventsFromRpcSteps,
+  extractTurnEventsFromSqliteRows,
+  formatConversationAsMarkdown,
+  groupConversationTurns,
+  type ExportedConversationResult,
+  type RawConversationTurnEvent,
+} from './conversation-export.js';
 import type { WorkspaceProjectSortOrder } from './workspace-prefs.js';
 import {
   collectLanguageServerCandidates,
@@ -2560,5 +2568,187 @@ export class WorkspaceService {
       removedFilesCount,
       projects,
     };
+  }
+
+  private async loadConversationEventsFromDb(
+    conversationId: string,
+    locale: string
+  ): Promise<RawConversationTurnEvent[]> {
+    const convDbPath = join(this.getAgentDataDir(), 'conversations', `${conversationId}.db`);
+    if (!existsSync(convDbPath)) {
+      return [];
+    }
+    const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+    let db: DatabaseSync | undefined;
+    try {
+      db = new SqliteDatabaseSync(convDbPath, { readOnly: true, timeout: 1500 });
+      const rows = db
+        .prepare('SELECT idx, step_type, step_payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ASC')
+        .all() as Array<{ idx: number; step_type: number; step_payload: Uint8Array | Buffer | null }>;
+      return extractTurnEventsFromSqliteRows(rows, locale);
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {}
+      }
+    }
+  }
+
+  private async loadConversationEventsFromRpc(
+    conversationId: string,
+    locale: string
+  ): Promise<RawConversationTurnEvent[]> {
+    const collected: Array<Record<string, unknown>> = [];
+    const seenIdx = new Set<number>();
+    let stepOffset = 0;
+
+    for (let page = 0; page < 50; page++) {
+      const res = await this.callRpc(lsRpcPath(LS_RPC_METHODS.GET_TRAJECTORY_STEPS), {
+        cascadeId: conversationId,
+        stepOffset,
+        disableRehydration: true,
+      });
+      const list = res && Array.isArray(res.steps) ? (res.steps as Array<Record<string, unknown>>) : [];
+      if (list.length === 0) break;
+
+      let added = 0;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item || typeof item !== 'object') continue;
+        const idx = typeof item.idx === 'number' && Number.isSafeInteger(item.idx) ? item.idx : stepOffset + i;
+        if (seenIdx.has(idx)) continue;
+        seenIdx.add(idx);
+        collected.push({ ...item, idx });
+        added++;
+      }
+      if (added === 0) break;
+      stepOffset += list.length;
+    }
+
+    return extractTurnEventsFromRpcSteps(collected, locale);
+  }
+
+  /**
+   * 导出单条会话的用户提问与 AI 正式回复为结构化 Markdown（过滤思考过程与工具调用）。
+   */
+  public async exportConversationMarkdown(options: {
+    conversationId: string;
+    title?: string;
+    projectId?: string;
+    locale?: string;
+  }): Promise<ExportedConversationResult> {
+    const conversationId = this.assertSafeConversationId(options.conversationId);
+    const locale = options.locale === 'en' ? 'en' : 'zh-Hans';
+
+    let dbTitle = '';
+    let dbProjectId = '';
+    let dbIsRunning = false;
+
+    if (existsSync(this.summariesDbPath)) {
+      const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
+      let db: DatabaseSync | undefined;
+      try {
+        db = new SqliteDatabaseSync(this.summariesDbPath, { readOnly: true, timeout: 1000 });
+        const row = db
+          .prepare('SELECT title, preview, project_id, status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
+          .get(conversationId) as
+          | { title?: unknown; preview?: unknown; project_id?: unknown; status?: unknown; not_fully_idle?: unknown }
+          | undefined;
+        if (row) {
+          const rawTitle = typeof row.title === 'string' ? row.title.trim() : '';
+          const rawPreview = typeof row.preview === 'string' ? row.preview.trim() : '';
+          dbTitle = rawTitle || rawPreview;
+          dbProjectId = typeof row.project_id === 'string' ? row.project_id.trim() : '';
+          const statusStr = typeof row.status === 'string' ? row.status : '';
+          dbIsRunning = statusStr.includes('RUNNING') || Number(row.not_fully_idle) === 1;
+        }
+      } catch {
+        // 摘要库读取异常时忽略，继续尝试回退数据源
+      } finally {
+        if (db) {
+          try {
+            db.close();
+          } catch {}
+        }
+      }
+    }
+
+    const liveMetaMap = await this.fetchLiveTrajectoryMeta();
+    const liveMeta = liveMetaMap.get(conversationId);
+    const override = this.annotationOverrides.get(conversationId);
+    const isRunning = liveMeta ? liveMeta.isRunning : dbIsRunning;
+
+    const liveTitle = liveMeta
+      ? liveMeta.annotationsTitle || liveMeta.summary
+      : '';
+    const optionTitle = typeof options.title === 'string' ? options.title.trim() : '';
+    const resolvedTitle =
+      (override && typeof override.title === 'string' && override.title.trim() ? override.title.trim() : '') ||
+      (liveTitle && liveTitle !== conversationId ? liveTitle : '') ||
+      (dbTitle && dbTitle !== conversationId ? dbTitle : '') ||
+      (optionTitle && optionTitle !== conversationId ? optionTitle : '') ||
+      conversationId;
+
+    let projectName = '';
+    let projectPath = '';
+    try {
+      const resolvedFolder = await this.resolveProjectFolderForSession({
+        conversationId,
+        projectId: typeof options.projectId === 'string' && options.projectId.trim() ? options.projectId.trim() : dbProjectId,
+      });
+      if (resolvedFolder && resolvedFolder.folderPath) {
+        projectPath = resolvedFolder.folderPath;
+        const projects = await this.listProjects();
+        const matched = projects.find((p) => p.id === resolvedFolder.projectId);
+        if (matched && matched.name) {
+          projectName = matched.name;
+        }
+      }
+    } catch {
+      // 项目信息解析失败不影响会话导出
+    }
+
+    let events: RawConversationTurnEvent[] = [];
+    if (isRunning) {
+      try {
+        events = await this.loadConversationEventsFromRpc(conversationId, locale);
+      } catch {
+        events = [];
+      }
+      if (events.length === 0) {
+        events = await this.loadConversationEventsFromDb(conversationId, locale);
+      }
+    } else {
+      events = await this.loadConversationEventsFromDb(conversationId, locale);
+      if (events.length === 0) {
+        try {
+          events = await this.loadConversationEventsFromRpc(conversationId, locale);
+        } catch {
+          events = [];
+        }
+      }
+    }
+
+    const turns = groupConversationTurns(events);
+    if (turns.length === 0) {
+      throw new Error(
+        locale === 'en'
+          ? 'No exportable messages in this conversation'
+          : '当前会话暂无可导出的对话内容'
+      );
+    }
+
+    return formatConversationAsMarkdown(
+      {
+        conversationId,
+        title: resolvedTitle,
+        projectName,
+        projectPath,
+        exportedAtMs: Date.now(),
+        locale,
+      },
+      turns
+    );
   }
 }

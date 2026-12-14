@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { basename, dirname, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { CDP } from './cdp.js';
 import { isValidExecutionContextId } from './cdp.js';
@@ -53,7 +54,147 @@ async function defaultPickFolder(): Promise<string> {
   throw new Error('当前平台暂不支持系统目录选择框，请直接输入完整路径');
 }
 
-async function defaultOpenFolder(folderPath: string): Promise<void> {
+async function defaultPickSaveFile(options: { defaultFileName: string; locale?: string }): Promise<string> {
+  const defaultFileName = typeof options.defaultFileName === 'string' && options.defaultFileName.trim()
+    ? options.defaultFileName.trim()
+    : 'conversation.md';
+  const isEn = options.locale === 'en';
+
+  if (isWindows()) {
+    const fileNameB64 = Buffer.from(defaultFileName, 'utf8').toString('base64');
+    const titleB64 = Buffer.from(isEn ? 'Export Conversation as Markdown' : '导出会话为 Markdown', 'utf8').toString('base64');
+    const filterB64 = Buffer.from(
+      isEn ? 'Markdown files (*.md)|*.md|All files (*.*)|*.*' : 'Markdown 文件 (*.md)|*.md|所有文件 (*.*)|*.*',
+      'utf8'
+    ).toString('base64');
+    const uiLangName = isEn ? 'en-US' : 'zh-CN';
+    const uiLangId = isEn ? '0x0409' : '0x0804';
+    const csCode = [
+      'using System;',
+      'using System.Globalization;',
+      'using System.Runtime.InteropServices;',
+      'using System.Threading;',
+      'using System.Windows.Forms;',
+      'public static class GbSaveFileDlg {',
+      '  [DllImport("kernel32.dll")] public static extern ushort SetThreadUILanguage(ushort langId);',
+      '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool SetThreadPreferredUILanguages(uint dwFlags, char[] pwszLanguagesBuffer, out uint pulNumLanguages);',
+      '  public static string Pick(string title, string filter, string fileName, string uiLangName, ushort uiLangId) {',
+      '    string selected = "";',
+      '    Exception threadErr = null;',
+      '    var thread = new Thread(() => {',
+      '      try {',
+      '        Thread.CurrentThread.CurrentUICulture = CultureInfo.GetCultureInfo(uiLangName);',
+      '        uint cnt = 0;',
+      '        SetThreadPreferredUILanguages(8, (uiLangName + "\\0\\0").ToCharArray(), out cnt);',
+      '        SetThreadUILanguage(uiLangId);',
+      '        using (var owner = new Form()) {',
+      '          owner.TopMost = true;',
+      '          owner.ShowInTaskbar = false;',
+      '          owner.StartPosition = FormStartPosition.CenterScreen;',
+      '          using (var dlg = new SaveFileDialog()) {',
+      '            dlg.Title = title;',
+      '            dlg.Filter = filter;',
+      '            dlg.DefaultExt = "md";',
+      '            dlg.AddExtension = true;',
+      '            dlg.OverwritePrompt = true;',
+      '            dlg.FileName = fileName;',
+      '            if (dlg.ShowDialog(owner) == DialogResult.OK) {',
+      '              selected = dlg.FileName ?? "";',
+      '            }',
+      '          }',
+      '        }',
+      '      } catch (Exception ex) {',
+      '        threadErr = ex;',
+      '      }',
+      '    });',
+      '    thread.SetApartmentState(ApartmentState.STA);',
+      '    thread.Start();',
+      '    thread.Join();',
+      '    if (threadErr != null) throw threadErr;',
+      '    return selected;',
+      '  }',
+      '}',
+    ].join('\n');
+    const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      `Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition '${csCode.replace(/'/g, "''")}';`,
+      `$title = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${titleB64}'));`,
+      `$filter = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${filterB64}'));`,
+      `$fileName = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${fileNameB64}'));`,
+      `$picked = [GbSaveFileDlg]::Pick($title, $filter, $fileName, '${uiLangName}', [uint16]${uiLangId});`,
+      'if ($picked) { [Console]::Out.Write([System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($picked))); }',
+    ].join(' ');
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      { encoding: 'utf8', timeout: 120000, windowsHide: true }
+    );
+    const trimmed = typeof stdout === 'string' ? stdout.trim() : '';
+    if (!trimmed) return '';
+    return Buffer.from(trimmed, 'base64').toString('utf8').trim();
+  }
+
+  if (process.platform === 'darwin') {
+    try {
+      const promptText = isEn ? 'Export Conversation as Markdown' : '导出会话为 Markdown';
+      const { stdout } = await execFileAsync(
+        'osascript',
+        [
+          '-e',
+          'on run argv',
+          '-e',
+          'POSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))',
+          '-e',
+          'end run',
+          promptText,
+          defaultFileName,
+        ],
+        { encoding: 'utf8', timeout: 120000 }
+      );
+      return typeof stdout === 'string' ? stdout.trim() : '';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('-128') || msg.toLowerCase().includes('cancel')) return '';
+      throw err;
+    }
+  }
+
+  throw new Error('当前平台暂不支持系统保存文件对话框');
+}
+
+async function defaultOpenFolder(folderPath: string, selectFilePath?: string): Promise<void> {
+  const rawFile = typeof selectFilePath === 'string' ? selectFilePath.trim() : '';
+  if (rawFile) {
+    const resolvedFile = resolve(rawFile);
+    let isFile = false;
+    try {
+      isFile = statSync(resolvedFile).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (isFile) {
+      if (isWindows()) {
+        const child = spawn('explorer.exe', [`/select,${resolvedFile}`], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        child.unref();
+        return;
+      }
+      if (process.platform === 'darwin') {
+        const child = spawn('open', ['-R', resolvedFile], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        child.unref();
+        return;
+      }
+    }
+  }
+
   const trimmed = typeof folderPath === 'string' ? folderPath.trim() : '';
   if (!trimmed) {
     throw new Error('项目目录为空');
@@ -92,7 +233,8 @@ export interface WorkspaceBridgeDeps {
   getLocale: () => string;
   launchWincImpl?: (wincExePath: string, projectPath: string) => Promise<{ exePath: string; projectPath: string }>;
   pickFolderImpl?: () => Promise<string>;
-  openFolderImpl?: (folderPath: string) => Promise<void>;
+  pickSaveFileImpl?: (options: { defaultFileName: string; locale?: string }) => Promise<string>;
+  openFolderImpl?: (folderPath: string, selectFilePath?: string) => Promise<void>;
 }
 
 interface WorkspaceBridgeRequest {
@@ -314,9 +456,10 @@ export class CdpWorkspaceBridge {
 
       if (action === 'OPEN_PROJECT_FOLDER') {
         const folderPath = typeof payload.folderPath === 'string' ? payload.folderPath : '';
+        const filePath = typeof payload.filePath === 'string' ? payload.filePath : '';
         const openFn = this.deps.openFolderImpl || defaultOpenFolder;
-        await openFn(folderPath);
-        await this.pushBridgeResponse(targetId, reqId, true, { folderPath });
+        await openFn(folderPath, filePath || undefined);
+        await this.pushBridgeResponse(targetId, reqId, true, { folderPath, filePath });
         return;
       }
 
@@ -396,6 +539,39 @@ export class CdpWorkspaceBridge {
           sortOrder,
         });
         await this.pushBridgeResponse(targetId, reqId, true, result);
+        return;
+      }
+
+      if (action === 'EXPORT_CONVERSATION') {
+        const locale = this.deps.getLocale();
+        const exported = await this.deps.workspaceService.exportConversationMarkdown({
+          conversationId: typeof payload.conversationId === 'string' ? payload.conversationId : '',
+          title: typeof payload.title === 'string' ? payload.title : undefined,
+          projectId: typeof payload.projectId === 'string' ? payload.projectId : undefined,
+          locale,
+        });
+        const pickSaveFn = this.deps.pickSaveFileImpl || defaultPickSaveFile;
+        const selectedRaw = await pickSaveFn({
+          defaultFileName: exported.suggestedFileName,
+          locale,
+        });
+        const selectedTrimmed = typeof selectedRaw === 'string' ? selectedRaw.trim() : '';
+        if (!selectedTrimmed) {
+          await this.pushBridgeResponse(targetId, reqId, true, { canceled: true });
+          return;
+        }
+        const filePath = resolve(selectedTrimmed);
+        await mkdir(dirname(filePath), { recursive: true });
+        await writeFile(filePath, exported.markdown, 'utf8');
+        await this.pushBridgeResponse(targetId, reqId, true, {
+          canceled: false,
+          filePath,
+          folderPath: dirname(filePath),
+          fileName: basename(filePath),
+          title: exported.title,
+          turnCount: exported.turnCount,
+          messageCount: exported.messageCount,
+        });
         return;
       }
 

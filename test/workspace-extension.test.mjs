@@ -39,6 +39,14 @@ import {
   sortWorkspaceProjects,
 } from '../dist/workspace-service.js';
 import { ProtobufReader, ProtobufWriter } from '../dist/protobuf.js';
+import {
+  cleanUserPromptText,
+  extractTurnEventsFromRpcSteps,
+  extractTurnEventsFromSqliteRows,
+  formatConversationAsMarkdown,
+  groupConversationTurns,
+  sanitizeExportFileName,
+} from '../dist/conversation-export.js';
 import { CdpWorkspaceBridge } from '../dist/workspace-bridge.js';
 import { applicationTarget, resolveBundleLayout } from '../dist/application-target.js';
 import { resolveCockpitAccountsPaths } from '../dist/account-backup.js';
@@ -2900,6 +2908,553 @@ test('runtime workspace-manager: 新建与手选空项目不误点 a[href="/"] �
   assert.equal(sandbox.__GRAVITYBOX_WORKSPACE_V1__.selectedProjectId, 'p-new');
   assert.equal(doc.querySelector('[data-gb-project-id="p-new"]').className.includes('is-selected'), true);
   assert.equal(doc.querySelector('[data-gb-project-id="p2"]').className.includes('is-selected'), false);
+
+  sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
+});
+
+test('conversation-export: Protobuf/RPC 解析、剥离思考与工具调用、剥离系统包裹标签与轮次合并', () => {
+  assert.equal(
+    cleanUserPromptText('<USER_REQUEST>\n帮我导出会话记录\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time: 2026\n</ADDITIONAL_METADATA>'),
+    '帮我导出会话记录'
+  );
+  assert.equal(
+    cleanUserPromptText('直接提问内容\n<USER_SETTINGS_CHANGE>model changed</USER_SETTINGS_CHANGE>'),
+    '直接提问内容'
+  );
+  assert.equal(sanitizeExportFileName('项目/规划: A*B? <v1>'), '项目_规划_ A_B_ _v1_.md');
+  assert.equal(sanitizeExportFileName('   ', 'abcd1234-ef56'), 'abcd1234-ef56.md');
+
+  const encodeStep14 = (userText, mediaFileName) => {
+    const parts = [];
+    if (userText) {
+      parts.push(ProtobufWriter.encodeString(2, userText));
+    }
+    if (mediaFileName) {
+      const mediaBuf = Buffer.concat([
+        ProtobufWriter.encodeString(1, 'image/png'),
+        ProtobufWriter.encodeString(4, mediaFileName),
+      ]);
+      parts.push(ProtobufWriter.encodeLengthDelimited(9, mediaBuf));
+    }
+    const tsBuf = ProtobufWriter.encodeVarintField(1, 1765420000);
+    const metaBuf = ProtobufWriter.encodeLengthDelimited(1, tsBuf);
+    return Buffer.concat([
+      ProtobufWriter.encodeVarintField(1, 14),
+      ProtobufWriter.encodeLengthDelimited(5, metaBuf),
+      ProtobufWriter.encodeLengthDelimited(19, Buffer.concat(parts)),
+    ]);
+  };
+
+  const encodeStep15 = (opts) => {
+    const parts = [];
+    if (opts.response) parts.push(ProtobufWriter.encodeString(1, opts.response));
+    if (opts.thought) parts.push(ProtobufWriter.encodeString(3, opts.thought));
+    if (opts.toolCallName) {
+      parts.push(ProtobufWriter.encodeLengthDelimited(7, ProtobufWriter.encodeString(2, opts.toolCallName)));
+    }
+    if (opts.modifiedResponse) parts.push(ProtobufWriter.encodeString(8, opts.modifiedResponse));
+    return Buffer.concat([
+      ProtobufWriter.encodeVarintField(1, 15),
+      ProtobufWriter.encodeLengthDelimited(20, Buffer.concat(parts)),
+    ]);
+  };
+
+  const rows = [
+    {
+      idx: 0,
+      step_type: 14,
+      step_payload: encodeStep14('<USER_REQUEST>\n第一步问题\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>', 'ui.png'),
+    },
+    {
+      idx: 1,
+      step_type: 15,
+      step_payload: encodeStep15({
+        thought: 'SECRET_THINKING_SHOULD_NOT_EXPORT',
+        toolCallName: 'run_command',
+        response: '我先查看一下代码。',
+      }),
+    },
+    {
+      idx: 2,
+      step_type: 132,
+      step_payload: Buffer.from('SECRET_TOOL_OUTPUT_STEP_132', 'utf8'),
+    },
+    {
+      idx: 3,
+      step_type: 15,
+      step_payload: encodeStep15({
+        thought: 'ANOTHER_THINKING',
+        toolCallName: 'read_file',
+      }),
+    },
+    {
+      idx: 4,
+      step_type: 15,
+      step_payload: encodeStep15({
+        response: '旧文本',
+        modifiedResponse: '代码已检查完毕，结论如下。',
+      }),
+    },
+    {
+      idx: 5,
+      step_type: 14,
+      step_payload: encodeStep14('', ''),
+    },
+    {
+      idx: 6,
+      step_type: 14,
+      step_payload: encodeStep14('第二轮追问', ''),
+    },
+    {
+      idx: 7,
+      step_type: 15,
+      step_payload: encodeStep15({
+        response: '第二轮回复正文',
+      }),
+    },
+  ];
+
+  const events = extractTurnEventsFromSqliteRows(rows, 'zh-Hans');
+  const turns = groupConversationTurns(events);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].userText, '第一步问题\n\n[附件: ui.png]');
+  assert.equal(turns[0].assistantText, '我先查看一下代码。\n\n代码已检查完毕，结论如下。');
+  assert.equal(turns[1].userText, '第二轮追问');
+  assert.equal(turns[1].assistantText, '第二轮回复正文');
+
+  const exported = formatConversationAsMarkdown(
+    {
+      conversationId: 'conv-export-1',
+      title: '测试导出/会话',
+      projectName: 'gravitybox',
+      projectPath: 'D:/projects/gravitybox',
+      exportedAtMs: 1765420000000,
+      locale: 'zh-Hans',
+    },
+    turns
+  );
+  assert.equal(exported.suggestedFileName, '测试导出_会话.md');
+  assert.equal(exported.turnCount, 2);
+  assert.equal(exported.messageCount, 4);
+  assert.ok(exported.markdown.includes('给接续 AI 的上下文说明'));
+  assert.ok(exported.markdown.includes('## 第 1 轮'));
+  assert.ok(exported.markdown.includes('### 用户'));
+  assert.ok(exported.markdown.includes('### AI'));
+  assert.ok(!exported.markdown.includes('SECRET_THINKING_SHOULD_NOT_EXPORT'));
+  assert.ok(!exported.markdown.includes('ANOTHER_THINKING'));
+  assert.ok(!exported.markdown.includes('SECRET_TOOL_OUTPUT_STEP_132'));
+  assert.ok(!exported.markdown.includes('run_command'));
+  assert.ok(!exported.markdown.includes('ADDITIONAL_METADATA'));
+
+  // RPC 步骤解析验证
+  const rpcEvents = extractTurnEventsFromRpcSteps([
+    {
+      idx: 0,
+      type: 'CORTEX_STEP_TYPE_USER_INPUT',
+      userInput: { userResponse: '<USER_REQUEST>\nRPC hello\n</USER_REQUEST>' },
+    },
+    {
+      idx: 1,
+      type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+      plannerResponse: { thought: 'RPC_THOUGHT_HIDDEN', response: 'RPC reply', toolCalls: [{ name: 'view_file' }] },
+    },
+    {
+      idx: 2,
+      type: 'CORTEX_STEP_TYPE_RUN_COMMAND',
+      runCommand: { commandLine: 'ls' },
+    },
+  ], 'en');
+  const rpcTurns = groupConversationTurns(rpcEvents);
+  assert.equal(rpcTurns.length, 1);
+  assert.equal(rpcTurns[0].userText, 'RPC hello');
+  assert.equal(rpcTurns[0].assistantText, 'RPC reply');
+});
+
+test('workspace-service + bridge: EXPORT_CONVERSATION 写盘、取消与打开所在目录', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-ws-export-'));
+  try {
+    const agDir = join(root, 'antigravity');
+    const convDir = join(agDir, 'conversations');
+    const outDir = join(root, 'exports');
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+
+    const convId = 'conv-export-bridge-1';
+    const emptyConvId = 'conv-export-empty-2';
+    const summariesDbPath = join(agDir, 'conversation_summaries.db');
+    const sumDb = new DatabaseSync(summariesDbPath);
+    sumDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        project_id TEXT,
+        status TEXT,
+        not_fully_idle INTEGER DEFAULT 0,
+        parent_conversation_id TEXT DEFAULT '',
+        last_modified_time TEXT
+      );
+    `);
+    sumDb
+      .prepare('INSERT INTO conversation_summaries (conversation_id, title, preview, project_id, status, not_fully_idle, parent_conversation_id, last_modified_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(convId, '导出测试会话', 'preview', 'outside-of-project', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-11T01:00:00Z');
+    sumDb
+      .prepare('INSERT INTO conversation_summaries (conversation_id, title, preview, project_id, status, not_fully_idle, parent_conversation_id, last_modified_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(emptyConvId, '空会话', '', 'outside-of-project', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-11T01:00:00Z');
+    sumDb.close();
+
+    const stepDb = new DatabaseSync(join(convDir, `${convId}.db`));
+    stepDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 3, step_payload BLOB)');
+    const userPayload = Buffer.concat([
+      ProtobufWriter.encodeVarintField(1, 14),
+      ProtobufWriter.encodeLengthDelimited(19, ProtobufWriter.encodeString(2, '请解释一下这个架构')),
+    ]);
+    const aiPayload = Buffer.concat([
+      ProtobufWriter.encodeVarintField(1, 15),
+      ProtobufWriter.encodeLengthDelimited(
+        20,
+        Buffer.concat([
+          ProtobufWriter.encodeString(3, 'INTERNAL_THOUGHT_NO_LEAK'),
+          ProtobufWriter.encodeString(8, '这是一个分层桥接架构。'),
+        ])
+      ),
+    ]);
+    stepDb.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(0, 14, userPayload);
+    stepDb.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(1, 15, aiPayload);
+    stepDb.close();
+
+    const service = new WorkspaceService({
+      geminiDir: root,
+      summariesDbPath,
+      isWindowsPlatform: true,
+      lsInspectImpl: async () => [],
+    });
+
+    const evalCalls = [];
+    const openedCalls = [];
+    let nextPickPath = '';
+    const bridge = new CdpWorkspaceBridge({
+      workspaceService: service,
+      getPrefs: () => ({ ...DEFAULT_WORKSPACE_PREFS }),
+      savePrefs: async (p) => ({ ...DEFAULT_WORKSPACE_PREFS, ...p }),
+      getLocale: () => 'zh-Hans',
+      pickSaveFileImpl: async (opts) => {
+        assert.equal(opts.defaultFileName, '导出测试会话.md');
+        return nextPickPath;
+      },
+      openFolderImpl: async (folderPath, filePath) => {
+        openedCalls.push({ folderPath, filePath });
+      },
+    });
+
+    await bridge.attachToTarget('t1', {
+      send: async () => ({}),
+      evaluate: async () => ({}),
+      evaluateIsolated: async (expr) => {
+        evalCalls.push(expr);
+      },
+    }, () => 1);
+
+    const parseLastBridgeResp = () => {
+      const expr = evalCalls[evalCalls.length - 1];
+      const prefix = 'globalThis.__GRAVITYBOX_WORKSPACE_V1__?.onBridgeResponse?.(';
+      const jsonStr = expr.slice(prefix.length, -1);
+      return JSON.parse(jsonStr);
+    };
+
+    // 1. 取消保存对话框
+    nextPickPath = '';
+    bridge.handleRawBindingPayload('t1', JSON.stringify({
+      reqId: 'r-cancel',
+      action: 'EXPORT_CONVERSATION',
+      payload: { conversationId: convId },
+    }));
+    await new Promise((r) => setTimeout(r, 40));
+    const cancelResp = parseLastBridgeResp();
+    assert.equal(cancelResp.ok, true);
+    assert.equal(cancelResp.data.canceled, true);
+
+    // 2. 选定路径并成功导出 Markdown
+    const targetFile = join(outDir, '我的导出记录.md');
+    nextPickPath = targetFile;
+    bridge.handleRawBindingPayload('t1', JSON.stringify({
+      reqId: 'r-ok',
+      action: 'EXPORT_CONVERSATION',
+      payload: { conversationId: convId },
+    }));
+    await new Promise((r) => setTimeout(r, 50));
+    const okResp = parseLastBridgeResp();
+    assert.equal(okResp.ok, true);
+    assert.equal(okResp.data.canceled, false);
+    assert.equal(okResp.data.filePath, targetFile);
+    assert.equal(okResp.data.turnCount, 1);
+
+    const writtenMd = await readFile(targetFile, 'utf8');
+    assert.ok(writtenMd.includes('# 会话记录：导出测试会话'));
+    assert.ok(writtenMd.includes('请解释一下这个架构'));
+    assert.ok(writtenMd.includes('这是一个分层桥接架构。'));
+    assert.ok(!writtenMd.includes('INTERNAL_THOUGHT_NO_LEAK'));
+
+    // 3. 打开所在目录（带 filePath 高亮）
+    bridge.handleRawBindingPayload('t1', JSON.stringify({
+      reqId: 'r-open',
+      action: 'OPEN_PROJECT_FOLDER',
+      payload: { folderPath: outDir, filePath: targetFile },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(openedCalls.length, 1);
+    assert.equal(openedCalls[0].folderPath, outDir);
+    assert.equal(openedCalls[0].filePath, targetFile);
+
+    // 4. 空会话返回可读错误
+    bridge.handleRawBindingPayload('t1', JSON.stringify({
+      reqId: 'r-empty',
+      action: 'EXPORT_CONVERSATION',
+      payload: { conversationId: emptyConvId },
+    }));
+    await new Promise((r) => setTimeout(r, 40));
+    const errResp = parseLastBridgeResp();
+    assert.equal(errResp.ok, false);
+    assert.match(errResp.error, /暂无可导出/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('workspace-manager: 会话右键菜单「导出会话…」触发导出、提示反馈与打开目录', async () => {
+  const bundleSource = await readFile(new URL('../dist/workspace-runtime.js', import.meta.url), 'utf8');
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.dataset = {};
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.value = '';
+      this.disabled = false;
+      this.type = '';
+      this.cssVars = new Map();
+      this.style = {
+        setProperty: (k, v) => {
+          this.cssVars.set(k, String(v));
+        },
+      };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    get firstElementChild() { return this.children[0] || null; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    append(...nodes) { for (const n of nodes) this.appendChild(n); }
+    appendChild(node) { if (!node) return node; node.parentElement = this; this.children.push(node); return node; }
+    insertBefore(newNode, refNode) {
+      if (!newNode) return newNode;
+      newNode.parentElement = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx === -1) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+      return newNode;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx !== -1) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    replaceChildren(...nodes) { for (const c of this.children) c.parentElement = null; this.children = []; this.append(...nodes); }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    click() {
+      for (const fn of (this.listeners.get('click') || [])) fn({ stopPropagation() {}, preventDefault() {}, target: this });
+    }
+    dispatchContextMenu(clientX, clientY) {
+      for (const fn of (this.listeners.get('contextmenu') || [])) {
+        fn({ clientX, clientY, stopPropagation() {}, preventDefault() {}, target: this });
+      }
+    }
+    matches(selector) {
+      const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const part of parts) {
+        const attrMatch = part.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attrMatch && this.getAttribute(attrMatch[1]) === attrMatch[2]) return true;
+        const bareAttrMatch = part.match(/^\[([^=\]]+)\]$/);
+        if (bareAttrMatch && this.attributes.has(bareAttrMatch[1])) return true;
+        if (part.startsWith('.') && this.className.split(/\s+/).includes(part.slice(1))) return true;
+        if (part.toLowerCase() === this.tagName.toLowerCase()) return true;
+      }
+      return false;
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+
+  const doc = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    head: new MockElement('head'),
+    body: new MockElement('body'),
+    createElement(tag) { return new MockElement(tag); },
+    getElementById(id) { return this.documentElement.querySelectorAll('style').find((el) => el.id === id) || null; },
+    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
+    querySelector(sel) { return this.documentElement.querySelector(sel); },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement.append(doc.head, doc.body);
+  const split = new MockElement('div');
+  split.setAttribute('data-testid', 'sidebar-split');
+  doc.body.append(split);
+  const convList = [
+    {
+      id: 'c-exp-1',
+      projectId: 'p1',
+      title: '需要导出的会话',
+      summary: 'summary',
+      runState: 'RUN_STATE_IDLE',
+      isRunning: false,
+      pinned: false,
+      starred: false,
+      archived: false,
+      createTime: '',
+      updateTime: '2026-12-11T01:00:00Z',
+      updateTimeMs: 1765420000000,
+    },
+  ];
+  const projList = [
+    {
+      id: 'p1',
+      projectIds: ['p1'],
+      name: 'Alpha Proj',
+      folderPaths: ['D:\\proj-alpha'],
+      primaryFolder: 'D:\\proj-alpha',
+      folderExists: true,
+      disambiguateLabel: '',
+      conversationCount: 1,
+      mtimeMs: 100,
+      lastConversationTimeMs: 100,
+      isVirtualUnassigned: false,
+    },
+  ];
+  const bridgeCalls = [];
+
+  const sandbox = {
+    document: doc,
+    location: { href: 'https://127.0.0.1:50421/', origin: 'https://127.0.0.1:50421', pathname: '/', search: '' },
+    URL,
+    Set,
+    Map,
+    Array,
+    Object,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+    window: null,
+    __GRAVITYBOX_WORKSPACE_BOOT__: {
+      runtimeId: 'test-conv-export',
+      locale: 'zh-Hans',
+      prefs: { ...DEFAULT_WORKSPACE_PREFS, threeColumnEnabled: true },
+    },
+    __gravityboxWorkspaceBridge(raw) {
+      const parsed = JSON.parse(raw);
+      bridgeCalls.push(parsed);
+      const reply = (data) =>
+        sandbox.__GRAVITYBOX_WORKSPACE_V1__.onBridgeResponse({ reqId: parsed.reqId, ok: true, data });
+      if (parsed.action === 'WORKSPACE_INIT') {
+        reply({ prefs: sandbox.__GRAVITYBOX_WORKSPACE_BOOT__.prefs, locale: 'zh-Hans', projects: projList });
+      } else if (parsed.action === 'LIST_CONVERSATIONS') {
+        reply({ projectId: 'p1', conversations: convList, nextPageToken: '', autoSelectedConversationId: 'c-exp-1' });
+      } else if (parsed.action === 'EXPORT_CONVERSATION') {
+        reply({
+          canceled: false,
+          filePath: 'D:\\exports\\需要导出的会话.md',
+          folderPath: 'D:\\exports',
+          fileName: '需要导出的会话.md',
+          turnCount: 3,
+          messageCount: 6,
+        });
+      } else if (parsed.action === 'OPEN_PROJECT_FOLDER') {
+        reply({ folderPath: parsed.payload.folderPath, filePath: parsed.payload.filePath });
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  runInNewContext(bundleSource, sandbox, { filename: 'workspace-runtime-conv-export.js' });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const card = doc.querySelector('[data-gb-conv-id="c-exp-1"]');
+  assert.ok(card);
+  card.dispatchContextMenu(300, 240);
+
+  const exportMenuItem = doc.querySelector('[data-gb-conv-menu-action="export"]');
+  assert.ok(exportMenuItem);
+  exportMenuItem.click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const expCall = bridgeCalls.find((c) => c.action === 'EXPORT_CONVERSATION');
+  assert.ok(expCall);
+  assert.equal(expCall.payload.conversationId, 'c-exp-1');
+  assert.equal(expCall.payload.title, '需要导出的会话');
+
+  const toast = doc.querySelector('[data-gb-export-toast="success"]');
+  assert.ok(toast);
+  const toastText = toast.querySelector('.gb-ws-export-toast-text');
+  assert.ok(toastText);
+  assert.ok(toastText.textContent.includes('3'));
+  assert.ok(toastText.textContent.includes('D:\\exports\\需要导出的会话.md'));
+
+  const openFolderBtn = doc.querySelector('[data-gb-export-open-folder="true"]');
+  assert.ok(openFolderBtn);
+  openFolderBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const openCall = bridgeCalls.find((c) => c.action === 'OPEN_PROJECT_FOLDER');
+  assert.ok(openCall);
+  assert.equal(openCall.payload.folderPath, 'D:\\exports');
+  assert.equal(openCall.payload.filePath, 'D:\\exports\\需要导出的会话.md');
 
   sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
 });

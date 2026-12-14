@@ -102,7 +102,11 @@ const WORKSPACE_I18N = {
     archivedSuffix: '（已归档）',
     renameConversationMenu: '重命名会话…',
     migrateConversationMenu: '迁移会话到…',
+    exportConversationMenu: '导出会话…',
     deleteConversationMenu: '删除会话…',
+    exportConversationSuccess: '已导出 {count} 轮对话至：{path}',
+    exportConversationFailed: '导出会话失败',
+    openExportFolder: '打开所在目录',
     renameConversationTitle: '重命名会话',
     conversationNameLabel: '会话名称',
     conversationNamePlaceholder: '输入新的会话标题',
@@ -209,7 +213,11 @@ const WORKSPACE_I18N = {
     archivedSuffix: ' (Archived)',
     renameConversationMenu: 'Rename conversation…',
     migrateConversationMenu: 'Move to project…',
+    exportConversationMenu: 'Export conversation…',
     deleteConversationMenu: 'Delete conversation…',
+    exportConversationSuccess: 'Exported {count} turns to: {path}',
+    exportConversationFailed: 'Failed to export conversation',
+    openExportFolder: 'Open folder',
     renameConversationTitle: 'Rename Conversation',
     conversationNameLabel: 'Conversation title',
     conversationNamePlaceholder: 'Enter a new conversation title',
@@ -411,6 +419,9 @@ export class AntigravityWorkspaceManager {
     this.activeMenuProjectId = '';
     this.activeModalEl = null;
     this.activeReloadToastEl = null;
+    this.activeExportToastEl = null;
+    this.exportToastTimer = null;
+    this.exportingConversation = false;
     this.onOverlayMouseDownBound = null;
     this.onOverlayKeyDownBound = null;
     this.lastObservedHref = typeof location !== 'undefined' ? location.href : '';
@@ -498,6 +509,7 @@ export class AntigravityWorkspaceManager {
     this.closeProjectMenu();
     this.closeActiveModal();
     this.dismissReloadHint();
+    this.dismissExportToast();
     this.pendingProjectHomeGuard = null;
     try { this.observer?.disconnect(); } catch {}
     try { this.sentinelObserver?.disconnect(); } catch {}
@@ -2392,6 +2404,12 @@ export class AntigravityWorkspaceManager {
         onClick: () => void this.openMigrateConversationsModal(currentProj, [conv.id]),
       },
       {
+        label: this.t('exportConversationMenu'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'export',
+        onClick: () => void this.exportConversation(conv, currentProj),
+      },
+      {
         label: conv.pinned ? this.t('unpinAction') : this.t('pinAction'),
         attrName: 'data-gb-conv-menu-action',
         testId: 'pin',
@@ -2668,6 +2686,108 @@ export class AntigravityWorkspaceManager {
     banner.append(text, acts);
     document.body.appendChild(banner);
     this.activeReloadToastEl = banner;
+  }
+
+  dismissExportToast() {
+    if (this.exportToastTimer) {
+      clearTimeout(this.exportToastTimer);
+      this.exportToastTimer = null;
+    }
+    if (this.activeExportToastEl) {
+      try { this.activeExportToastEl.remove(); } catch {}
+      this.activeExportToastEl = null;
+    }
+  }
+
+  showExportResultBanner(options) {
+    if (typeof document === 'undefined' || !document.body) return;
+    this.dismissExportToast();
+
+    const isError = Boolean(options && options.isError);
+    const banner = document.createElement('div');
+    banner.className = isError ? 'gb-ws-export-toast is-error' : 'gb-ws-export-toast';
+    banner.setAttribute(OVERLAY_ATTR, 'true');
+    banner.setAttribute('data-gravitybox-protect', 'true');
+    banner.setAttribute('data-gb-export-toast', isError ? 'error' : 'success');
+    banner.setAttribute('role', 'status');
+
+    const text = document.createElement('div');
+    text.className = 'gb-ws-export-toast-text';
+    text.textContent = (options && options.message) || '';
+
+    const acts = document.createElement('div');
+    acts.className = 'gb-ws-export-toast-actions';
+
+    if (!isError && options && options.folderPath) {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'gb-ws-secondary-btn';
+      openBtn.setAttribute('data-gb-export-open-folder', 'true');
+      openBtn.textContent = this.t('openExportFolder');
+      openBtn.addEventListener('click', () => {
+        void this.callBridge('OPEN_PROJECT_FOLDER', {
+          folderPath: options.folderPath,
+          filePath: options.filePath || '',
+        }).catch((err) => {
+          const msg = (err && err.message) || String(err);
+          this.showWincToast(msg);
+        });
+      });
+      acts.appendChild(openBtn);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gb-ws-secondary-btn';
+    closeBtn.setAttribute('data-gb-export-close', 'true');
+    closeBtn.textContent = this.t('dismissHint');
+    closeBtn.addEventListener('click', () => this.dismissExportToast());
+    acts.appendChild(closeBtn);
+
+    banner.append(text, acts);
+    document.body.appendChild(banner);
+    this.activeExportToastEl = banner;
+
+    this.exportToastTimer = setTimeout(() => {
+      this.exportToastTimer = null;
+      this.dismissExportToast();
+    }, isError ? 8000 : 12000);
+  }
+
+  async exportConversation(conv, proj) {
+    if (!conv || !conv.id || this.exportingConversation) return;
+    this.exportingConversation = true;
+    try {
+      const res = await this.callBridge(
+        'EXPORT_CONVERSATION',
+        {
+          conversationId: conv.id,
+          title: conv.title || '',
+          projectId: conv.projectId || (proj && proj.id) || '',
+        },
+        125000
+      );
+      if (!res || res.canceled) {
+        return;
+      }
+      const msg = this.t('exportConversationSuccess')
+        .replace('{count}', String(res.turnCount !== undefined && res.turnCount !== null ? res.turnCount : 0))
+        .replace('{path}', String(res.filePath || res.fileName || ''));
+      this.showExportResultBanner({
+        isError: false,
+        message: msg,
+        folderPath: res.folderPath || '',
+        filePath: res.filePath || '',
+      });
+    } catch (err) {
+      const errMsg = (err && err.message) || String(err);
+      this.showExportResultBanner({
+        isError: true,
+        message: `${this.t('exportConversationFailed')}: ${errMsg}`,
+      });
+    } finally {
+      this.exportingConversation = false;
+    }
   }
 
   extractBaseNameFromPath(rawPath) {

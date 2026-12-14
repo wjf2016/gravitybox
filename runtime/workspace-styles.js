@@ -1019,4 +1019,36 @@ html:not([data-gb-three-column="1"]) [data-gb-workspace-root="true"] {
   line-height: 1.4;
   pointer-events: none;
 }
+
+.gb-ws-export-toast {
+  position: fixed;
+  top: 44px;
+  right: 16px;
+  z-index: 100005;
+  max-width: 460px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--gb-ws-border);
+  background: var(--gb-ws-panel-bg);
+  color: var(--gb-ws-text);
+  box-shadow: var(--gb-ws-shadow);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.gb-ws-export-toast.is-error {
+  border-color: var(--gb-ws-danger);
+}
+.gb-ws-export-toast-text {
+  word-break: break-all;
+}
+.gb-ws-export-toast-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
 `;
