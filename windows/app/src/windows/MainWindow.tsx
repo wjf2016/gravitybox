@@ -210,6 +210,8 @@ export function MainWindow() {
                     : isConnectedHudOnly
                     ? t('status.connected_hud_only')
                     : t('status.paused')
+                  : status.mode === 'starting'
+                  ? t('status.starting')
                   : t('status.waiting_app')}
               </span>
             </div>

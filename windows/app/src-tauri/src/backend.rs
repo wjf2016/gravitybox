@@ -452,7 +452,7 @@ impl BackendManager {
         let clean_state_dir = strip_verbatim_prefix(&self.state_dir);
         let mut cmd = Command::new(&target.node_exe);
         cmd.current_dir(&target.working_dir)
-            .arg("--max-old-space-size=256")
+            .arg("--max-old-space-size=512")
             .arg(&target.main_js)
             .arg("--state-dir")
             .arg(&clean_state_dir);

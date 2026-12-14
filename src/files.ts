@@ -1,4 +1,4 @@
-import { open, lstat, mkdir, readFile } from 'node:fs/promises';
+import { open, lstat, mkdir, readFile, type FileHandle } from 'node:fs/promises';
 import { renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -9,9 +9,56 @@ export interface AtomicWriteOptions {
   durability?: 'strict' | 'relaxed';
 }
 
-/** Write completely before committing; cancellation and rename share one event-loop turn. */
-export async function atomicText(path: string, text: string, signal?: AbortSignal, options?: AtomicWriteOptions): Promise<void> {
-  const strict = options?.durability !== 'relaxed';
+const TEXT_WRITE_CHUNK_CHARS = 512 * 1024;
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal && signal.aborted) {
+    if (typeof signal.throwIfAborted === 'function') signal.throwIfAborted();
+    const err = new Error('The operation was aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+}
+
+async function writeBufferAll(handle: FileHandle, buf: Uint8Array, signal?: AbortSignal): Promise<void> {
+  let offset = 0;
+  while (offset < buf.length) {
+    throwIfAborted(signal);
+    const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
+    if (bytesWritten <= 0) throw new Error('Short write while writing atomic temp file');
+    offset += bytesWritten;
+  }
+}
+
+async function writeTextChunked(handle: FileHandle, text: string, signal?: AbortSignal): Promise<void> {
+  if (text.length === 0) return;
+  if (text.length <= TEXT_WRITE_CHUNK_CHARS) {
+    await writeBufferAll(handle, Buffer.from(text, 'utf8'), signal);
+    return;
+  }
+  let offset = 0;
+  while (offset < text.length) {
+    let end = Math.min(text.length, offset + TEXT_WRITE_CHUNK_CHARS);
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        end -= 1;
+      }
+    }
+    if (end <= offset) end = Math.min(text.length, offset + 2);
+    await writeBufferAll(handle, Buffer.from(text.slice(offset, end), 'utf8'), signal);
+    offset = end;
+  }
+}
+
+/** Stream chunks to a temp file and atomically rename into place without materializing a single giant Buffer. */
+export async function atomicWriteChunks(
+  path: string,
+  chunks: Iterable<string | Uint8Array> | AsyncIterable<string | Uint8Array>,
+  signal?: AbortSignal,
+  options?: AtomicWriteOptions
+): Promise<void> {
+  const strict = !options || options.durability !== 'relaxed';
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   try {
     const info = await lstat(path);
@@ -19,14 +66,20 @@ export async function atomicText(path: string, text: string, signal?: AbortSigna
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     const handle = await open(temp, 'wx', 0o600);
     try {
-      await handle.writeFile(text);
+      for await (const chunk of chunks) {
+        if (typeof chunk === 'string') {
+          await writeTextChunked(handle, chunk, signal);
+        } else {
+          await writeBufferAll(handle, chunk, signal);
+        }
+      }
       // fsync the payload before the rename: rename is atomic for the namespace, not for the data.
       if (strict) await handle.sync();
     } finally { await handle.close(); }
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     if (isWindows()) {
       await atomicRenameWithRetry(temp, path, { signal });
     } else {
@@ -38,6 +91,11 @@ export async function atomicText(path: string, text: string, signal?: AbortSigna
       if (dir) { try { await dir.sync(); } catch { /* filesystems without directory fsync */ } finally { await dir.close(); } }
     }
   } finally { await unlinkWithRetry(temp).catch(() => {}); }
+}
+
+/** Write completely before committing; cancellation and rename share one event-loop turn. */
+export async function atomicText(path: string, text: string, signal?: AbortSignal, options?: AtomicWriteOptions): Promise<void> {
+  await atomicWriteChunks(path, [text], signal, options);
 }
 
 export async function atomicJson(path: string, value: unknown, signal?: AbortSignal, options?: AtomicWriteOptions): Promise<void> {

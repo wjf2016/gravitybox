@@ -1,16 +1,17 @@
 import { USAGE_DATA_DIRECTORY_NAMES, type UsageDataDirectoryName } from './application-target.js';
-import { lstat, readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { atomicJson, atomicText } from './files.js';
+import { atomicJson, atomicText, atomicWriteChunks } from './files.js';
 import { bt, getActiveLocale } from './i18n.js';
 import {
   defaultGravityBoxCacheDir,
   defaultGravityBoxStateDir,
   pathsEqual,
+  unlinkWithRetry,
 } from './platform/index.js';
 import { collectConflictingEmailsFromEvents, formatLocalDate, isCompatibleLegacyEventMatch, isUnpricedZeroSentinel, matchesUsageAccountFilter, type LedgerSnapshot } from './usage-aggregate.js';
 import { UsageLedger, type LedgerEvent } from './usage-ledger.js';
@@ -1043,11 +1044,32 @@ export class UsageStatsManager {
     }
   }
 
+  private async cleanupStalePersistTempFiles(targetPath: string): Promise<void> {
+    try {
+      const dir = dirname(targetPath);
+      const prefix = basename(targetPath) + '.';
+      const names = await readdir(dir);
+      const cutoff = Date.now() - 60_000;
+      for (const name of names) {
+        if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+        const full = join(dir, name);
+        try {
+          const st = await lstat(full);
+          if (st.isFile() && !st.isSymbolicLink() && (st.size === 0 || st.mtimeMs < cutoff)) {
+            await unlinkWithRetry(full).catch(() => {});
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
   private async loadPersistentFileCache(): Promise<void> {
     if (this.persistLoaded || !this.persistCachePath) return;
     this.persistLoaded = true;
+    const targetPath = this.persistCachePath;
+    void this.cleanupStalePersistTempFiles(targetPath);
     try {
-      const raw = JSON.parse(await readFile(this.persistCachePath, 'utf8'));
+      const raw = JSON.parse(await readFile(targetPath, 'utf8'));
       if (raw && raw.version === 3 && typeof raw.entries === 'object' && raw.entries !== null) {
         for (const [k, v] of Object.entries(raw.entries as Record<string, any>)) {
           if (!v || typeof v.mtimeMs !== 'number' || typeof v.size !== 'number' || !Array.isArray(v.events) || !isFileCacheEntryReusable(v) || this.fileCache.has(k)) {
@@ -1066,17 +1088,35 @@ export class UsageStatsManager {
     } catch {}
   }
 
+  private *buildPersistentFileCacheChunks(entries: ReadonlyArray<[string, FileCacheEntry]>): Generator<string> {
+    const CHUNK_TARGET_CHARS = 256 * 1024;
+    let buf = '{"version":3,"entries":{';
+    let first = true;
+    for (let i = 0; i < entries.length; i++) {
+      const pair = entries[i]!;
+      const serialized = JSON.stringify(pair[0]) + ':' + JSON.stringify(pair[1]);
+      buf += (first ? '' : ',') + serialized;
+      first = false;
+      if (buf.length >= CHUNK_TARGET_CHARS) {
+        yield buf;
+        buf = '';
+      }
+    }
+    buf += '}}\n';
+    if (buf.length > 0) yield buf;
+  }
+
   private savePersistentFileCache(): Promise<void> {
     if (!this.persistCachePath || !this.fileCacheDirty) return this.persistSaveChain;
     this.fileCacheDirty = false;
-    const entries: Record<string, any> = {};
+    const entries: Array<[string, FileCacheEntry]> = [];
     for (const [k, v] of this.fileCache.entries()) {
-      if (isFileCacheEntryReusable(v) && !v.events.some(e => hasUnresolvedModelName(e.model))) entries[k] = v;
+      if (isFileCacheEntryReusable(v) && !v.events.some(e => hasUnresolvedModelName(e.model))) entries.push([k, v]);
     }
     const targetPath = this.persistCachePath;
     this.persistSaveChain = this.persistSaveChain
       .catch(() => {})
-      .then(() => atomicJson(targetPath, { version: 3, entries }, undefined, { durability: 'relaxed' }))
+      .then(() => atomicWriteChunks(targetPath, this.buildPersistentFileCacheChunks(entries), undefined, { durability: 'relaxed' }))
       .catch(() => {
         this.fileCacheDirty = true;
       });

@@ -386,10 +386,12 @@ export class LocalizationCoordinator {
       this.lastInspectedSha = sha;
 
       const extracted =
-        this.lastInspectedBundle?.sha === sha
+        this.lastInspectedBundle && this.lastInspectedBundle.sha === sha && this.lastInspectedBundle.extracted.length > 0
           ? this.lastInspectedBundle.extracted
           : extractUiStrings(source, { includeJsxRuntime: true });
-      this.lastInspectedBundle = { sha, extracted };
+      const verified = this.verifiedBundle();
+      // 已官方校验的版本无需在堆中常驻 2 万余条 ExtractedString，仅在未认证 adaptive 模式保留以便词典热更新重算覆盖率
+      this.lastInspectedBundle = { sha, extracted: verified ? [] : extracted };
       this.lastInspectedDictVersion = dictionary.version;
       const bundleCoverage = computeBundleDictionaryCoverage(extracted, dictionary);
       const missing = bundleCoverage.missing;
@@ -406,7 +408,7 @@ export class LocalizationCoordinator {
       if (stateDir) {
         const reportsDir = join(stateDir, 'reports');
         await mkdir(reportsDir, { recursive: true });
-        if (!this.verifiedBundle()) {
+        if (!verified) {
           const byKind: Record<string, number> = {};
           for (const entry of extracted) for (const kind of entry.kinds) byKind[kind] = (byKind[kind] ?? 0) + 1;
           await atomicJson(join(reportsDir, `ui-strings-${appVersion}.json`), {
@@ -518,7 +520,7 @@ export class LocalizationCoordinator {
   public async applyDictionary(dictionary: Dictionary): Promise<void> {
     this.deps.setDictionary(dictionary);
     this.recomputeSessionVerifications();
-    if (this.lastInspectedBundle) {
+    if (this.lastInspectedBundle && this.lastInspectedBundle.extracted.length > 0) {
       const bundleCoverage = computeBundleDictionaryCoverage(this.lastInspectedBundle.extracted, dictionary);
       const highConfidenceAdaptive =
         bundleCoverage.total >= ADAPTIVE_FULL_TRANSLATION_MIN_STRINGS &&

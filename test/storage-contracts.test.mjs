@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { pathToFileURL } from "node:url";
 import { acquireProcessLease, withProcessLease } from "../dist/process-lock.js";
-import { atomicJson } from "../dist/files.js";
+import { atomicJson, atomicText, atomicWriteChunks } from "../dist/files.js";
 
 // Fixture state and hooks are scoped to this group; child cases run serially.
 describeContractGroup("锁与原子写入 · optimization-20261022", { concurrency: false }, async () => {
@@ -122,5 +122,26 @@ test('[1-02] 零等待 acquireProcessLease(path, 0) 首次即回收死进程锁/
   const lease3 = await acquireProcessLease(emptyLockPath, 0, 'lock busy');
   assert.ok((await readdir(d)).some(n => n.startsWith('orphan-zero.lock.orphan-')));
   await lease3.release();
+});
+
+test('分块原子写入 atomicText 与 atomicWriteChunks 在跨 512K 代理对边界下保持字节级一致', async (t) => {
+  const d = await fixture(t);
+  // 构造跨越 512*1024 字符切分边界的代理对 emoji 字符串（512*1024 - 1 个 'a' + 成对 emoji + 尾巴）
+  const prefix = 'a'.repeat(512 * 1024 - 1);
+  const emojiChunk = '🚀中文边界测试';
+  const payload = prefix + emojiChunk + 'b'.repeat(600 * 1024);
+  const textPath = join(d, 'chunked-text.txt');
+  await atomicText(textPath, payload, undefined, { durability: 'relaxed' });
+  const readBack = await readFile(textPath, 'utf8');
+  assert.equal(readBack, payload);
+
+  const streamPath = join(d, 'chunked-stream.json');
+  async function* gen() {
+    yield '{"a":1,';
+    yield Buffer.from('"b":"🚀', 'utf8');
+    yield 'ok"}';
+  }
+  await atomicWriteChunks(streamPath, gen(), undefined, { durability: 'relaxed' });
+  assert.deepEqual(JSON.parse(await readFile(streamPath, 'utf8')), { a: 1, b: '🚀ok' });
 });
 });

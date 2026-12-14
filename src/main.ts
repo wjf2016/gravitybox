@@ -1245,17 +1245,17 @@ async function run() {
     }).catch(() => {}),
   ]);
   onStatus(controller.snapshot());
+  await controller.start();
+  void syncActiveAccountToUsageManager(true).catch(() => {});
   void usageManager.getUsageSummary(false).then(summary => {
-    if (summary?.available_environments) {
+    if (summary && summary.available_environments) {
       remoteEnv.setCachedAvailableEnvironments(summary.available_environments);
     }
-    if (summary?.generated_at && summary.generated_at > 0) {
+    if (summary && summary.generated_at && summary.generated_at > 0) {
       remoteEnv.setCachedLocalUsageSyncedAtSec(summary.generated_at);
     }
     if (!stopping) onStatus(controller.snapshot());
   }).catch(() => {});
-  await controller.start();
-  void syncActiveAccountToUsageManager(true).catch(() => {});
   } catch (error) {
     stopping = true;
     pricingSyncScheduler?.dispose();

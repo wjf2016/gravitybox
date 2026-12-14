@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -14,6 +14,7 @@ import {
   ledgerEventPage,
 } from '../dist/usage-aggregate.js';
 import { parseLocalDateRange } from '../dist/usage-speed.js';
+import { USAGE_PROJECTION_VERSION } from '../dist/protobuf-projection.js';
 
 function shaKey(seed) {
   return createHash('sha256').update(String(seed)).digest('hex');
@@ -641,4 +642,68 @@ test('Phase 2 用量与计费降耗契约：loadRawPricingTable 零缓存雪崩�
   assert.equal(agg.custom?.totals.total_tokens, 210_000);
   assert.equal(agg.custom?.totals.cache_write_tokens, 40_000);
   assert.ok(Math.abs((agg.custom?.estimated_usd ?? 0) - 0.765) < 1e-6, `Claude cacheWrite 费用应精确为 0.765，实得 ${agg.custom?.estimated_usd}`);
+});
+
+test('Stage2C: savePersistentFileCache 流式写出紧凑 JSON 且启动加载自动清理 0 字节残骸 tmp', async t => {
+  const sandbox = await createSandbox(t, 'gb-perf-stream-cache-');
+  const dir = sandbox.dir;
+  const stateDir = join(dir, 'state');
+  const geminiDir = join(dir, 'gemini');
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(geminiDir, { recursive: true });
+
+  const cacheDir = join(dir, 'cache');
+  await mkdir(cacheDir, { recursive: true });
+  const persistPath = join(cacheDir, 'usage-db-cache-antigravity-v3.json');
+  const zeroTmpPath = `${persistPath}.dead-0001.tmp`;
+  await writeFile(zeroTmpPath, '');
+
+  const mgr = new UsageStatsManager({ stateDir, geminiDir });
+  mgr.persistCachePath = persistPath;
+  sandbox.defer(() => mgr.shutdown());
+
+  // 注入多条合法 fileCache 条目触发流式分块落盘（覆盖多 chunk 边界）
+  const nowSec = Math.floor(Date.now() / 1000) - 100;
+  for (let i = 0; i < 60; i++) {
+    const dbFile = join(geminiDir, `conv-${i}.db`);
+    mgr.setFileCacheEntry(dbFile, {
+      mtimeMs: 1000 + i,
+      size: 4096,
+      walMtimeMs: 0,
+      walSize: 0,
+      projectionVersion: USAGE_PROJECTION_VERSION,
+      sourceId: `src-${i}`,
+      generationsScanned: 2,
+      skippedLargeRecords: 0,
+      events: Array.from({ length: 12 }, (_, j) => ({
+        event_key: shaKey(`ev-${i}-${j}`),
+        source_id: `src-${i}`,
+        model: 'gemini-4-neon',
+        input_tokens: 1000,
+        output_tokens: 200,
+        cached_tokens: 500,
+        total_tokens: 1700,
+        timestamp_seconds: nowSec - j,
+        generation_index: j,
+        db_file: `conv-${i}.db`,
+      })),
+    });
+  }
+  mgr.fileCacheDirty = true;
+  await mgr.savePersistentFileCache();
+
+  const rawText = await readFile(persistPath, 'utf8');
+  assert.equal(rawText.includes('\n  "entries":'), false, '流式持久缓存应使用紧凑 JSON 而非美化缩进');
+  const parsed = JSON.parse(rawText);
+  assert.equal(parsed.version, 3);
+  assert.equal(Object.keys(parsed.entries).length, 60);
+
+  const mgr2 = new UsageStatsManager({ stateDir, geminiDir });
+  mgr2.persistCachePath = persistPath;
+  sandbox.defer(() => mgr2.shutdown());
+  await mgr2.loadPersistentFileCache();
+  assert.equal(mgr2.fileCache.size, 60, '流式紧凑 JSON 缓存重启后必须完整回读');
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const remaining = await readdir(cacheDir);
+  assert.equal(remaining.includes('usage-db-cache-antigravity-v3.json.dead-0001.tmp'), false, '0 字节陈旧 tmp 应被清理');
 });
