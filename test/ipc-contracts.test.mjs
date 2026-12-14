@@ -645,12 +645,21 @@ test('P0-02/P1-15/P1-17/P1-19/P1-20: 维护目录动态双语、resume切回中�
     assert.equal(initialStatus.status.locale, 'en');
     assert.equal(initialStatus.status.translationEnabled, false);
 
-    const resumed = await rpc(dir, { command: 'resume' });
-    assert.equal(resumed.ok, true);
-    assert.equal(resumed.status.locale, 'zh-Hans');
-    assert.equal(resumed.status.configuredLanguage, 'zh-Hans');
-    assert.equal(resumed.status.translationEnabled, true);
-    assert.ok(resumed.status.entries > 0, '从 en 恢复必须加载中文词典词条');
+    const resumedInEn = await rpc(dir, { command: 'resume' });
+    assert.equal(resumedInEn.ok, false);
+    assert.equal(resumedInEn.errorCode, 'translation_unavailable_in_english');
+
+    const statusAfterRejectedResume = await rpc(dir, { command: 'status' });
+    assert.equal(statusAfterRejectedResume.ok, true);
+    assert.equal(statusAfterRejectedResume.status.locale, 'en');
+    assert.equal(statusAfterRejectedResume.status.translationEnabled, false);
+
+    const switchedToZh = await rpc(dir, { command: 'language_set', language: 'zh-Hans' });
+    assert.equal(switchedToZh.ok, true);
+    assert.equal(switchedToZh.status.locale, 'zh-Hans');
+    assert.equal(switchedToZh.status.configuredLanguage, 'zh-Hans');
+    assert.equal(switchedToZh.status.translationEnabled, true);
+    assert.ok(switchedToZh.status.entries > 0, '从 en 通过 language_set 切回中文必须加载中文词典词条');
 
     const persistedConfig = JSON.parse(await readFile(join(dir, 'config.json'), 'utf8'));
     assert.equal(persistedConfig.appLanguage, 'zh-Hans');
@@ -710,6 +719,26 @@ test('P0-02/P1-15/P1-17/P1-19/P1-20: 维护目录动态双语、resume切回中�
       const exportIpcRaw = JSON.stringify(confirmedExport);
       for (const secret of ['SECRET_IPC_ACCESS_TOKEN', 'SECRET_IPC_REFRESH_TOKEN', 'SECRET_IPC_ID_TOKEN', 'access_token', 'refresh_token', 'id_token']) {
         assert.equal(exportIpcRaw.includes(secret), false, `account_export_backup 响应不得泄露 ${secret}`);
+      }
+
+      const accountsSnap = await rpc(dir, { command: 'account_list' });
+      const firstId = accountsSnap.accounts?.[0]?.id;
+      assert.ok(typeof firstId === 'string' && firstId.length > 0);
+      const subsetTargetPath = join(exportOutDir, 'ipc-exported-subset.json');
+      const emptySelectedExport = await rpc(dir, { command: 'account_export_backup', path: subsetTargetPath, confirmed: true, accountIds: [] });
+      assert.equal(emptySelectedExport.ok, false, '显式传入空 accountIds 必须拒绝导出');
+      const nullSelectedExport = await rpc(dir, { command: 'account_export_backup', path: subsetTargetPath, confirmed: true, accountIds: null });
+      assert.equal(nullSelectedExport.ok, false, '显式传入 null accountIds 必须拒绝导出');
+      const nonStringSelectedExport = await rpc(dir, { command: 'account_export_backup', path: subsetTargetPath, confirmed: true, accountIds: [123] });
+      assert.equal(nonStringSelectedExport.ok, false, '显式传入非字符串 accountIds 必须拒绝导出');
+      const missingSelectedExport = await rpc(dir, { command: 'account_export_backup', path: subsetTargetPath, confirmed: true, accountIds: ['missing-account-id'] });
+      assert.equal(missingSelectedExport.ok, false, '传入不存在的 accountIds 必须拒绝导出');
+      const subsetExport = await rpc(dir, { command: 'account_export_backup', path: subsetTargetPath, confirmed: true, accountIds: [firstId] });
+      assert.equal(subsetExport.ok, true);
+      assert.equal(subsetExport.count, 1);
+      const subsetExportRaw = JSON.stringify(subsetExport);
+      for (const secret of ['SECRET_IPC_ACCESS_TOKEN', 'SECRET_IPC_REFRESH_TOKEN', 'SECRET_IPC_ID_TOKEN', 'access_token', 'refresh_token', 'id_token']) {
+        assert.equal(subsetExportRaw.includes(secret), false, `选择性 account_export_backup 响应不得泄露 ${secret}`);
       }
     } finally {
       await rm(exportOutDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
@@ -801,8 +830,25 @@ test('D6-3: IPC 读写并发路由、未知命令兜底及子模块零反向依�
     dispatchSerializedWriteCommand,
   } = await import(new URL('../dist/ipc/router.js', import.meta.url).href);
 
-  assert.equal(CONCURRENT_ASYNC_READ_COMMANDS.size, 25, '并发只读命令集合大小须与协议一致');
-  for (const cmd of ['status', 'dashboard_summary', 'account_list', 'usage_summary', 'quota_refresh', 'release_update_check', 'workspace_prefs_get', 'workspace_projects_list', 'workspace_conversations_page', 'winc_detect_path']) {
+  assert.equal(CONCURRENT_ASYNC_READ_COMMANDS.size, 31, '并发只读命令集合大小须与协议一致');
+  for (const cmd of [
+    'status',
+    'dashboard_summary',
+    'account_list',
+    'usage_summary',
+    'insights_summary',
+    'annual_report',
+    'insights_poster_svg',
+    'quota_refresh',
+    'release_update_check',
+    'release_update_download_start',
+    'release_update_download_status',
+    'release_update_download_cancel',
+    'workspace_prefs_get',
+    'workspace_projects_list',
+    'workspace_conversations_page',
+    'winc_detect_path',
+  ]) {
     assert.equal(isConcurrentReadCommand(cmd, { command: cmd }), true, `${cmd} 必须命中并发只读通道`);
   }
   assert.equal(isConcurrentReadCommand('auto_switch_best', { command: 'auto_switch_best' }), true, 'auto_switch_best 预估模式须走并发读');
@@ -822,6 +868,7 @@ test('D6-3: IPC 读写并发路由、未知命令兜底及子模块零反向依�
 
   const extractedFiles = [
     '../src/release-update-checker.ts',
+    '../src/release-update-downloader.ts',
     '../src/ipc/utils.ts',
     '../src/ipc/client.ts',
     '../src/ipc/dashboard-aggregate.ts',
@@ -831,6 +878,7 @@ test('D6-3: IPC 读写并发路由、未知命令兜底及子模块零反向依�
     '../src/ipc/handlers/read-system.ts',
     '../src/ipc/handlers/read-accounts.ts',
     '../src/ipc/handlers/read-usage.ts',
+    '../src/ipc/handlers/read-insights.ts',
     '../src/ipc/handlers/write-accounts.ts',
     '../src/ipc/handlers/write-usage.ts',
     '../src/ipc/handlers/write-localization.ts',
@@ -848,6 +896,7 @@ test('D6-3: IPC 读写并发路由、未知命令兜底及子模块零反向依�
   for (const rel of [
     '../src/ipc/handlers/read-accounts.ts',
     '../src/ipc/handlers/read-usage.ts',
+    '../src/ipc/handlers/read-insights.ts',
     '../src/ipc/handlers/write-accounts.ts',
     '../src/ipc/handlers/write-usage.ts',
   ]) {

@@ -352,17 +352,85 @@ const REFRESH_OPTIONS = [
   { value: 60, key: 'settings.refresh.60m' },
 ];
 
+const DISALLOWED_BARE_PROXY_SCHEMES = /^(?:socks5h?|socks4a?|socks|https?|ftp|file):/i;
+
+function decodeProxyUserInfoSafe(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function hasRedactedProxyPlaceholder(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const schemeIdx = trimmed.indexOf('://');
+  const rest = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
+  const delimIdx = rest.search(/[/?#]/);
+  const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx < 0) return false;
+  const userInfo = authority.slice(0, atIdx);
+  const lower = userInfo.toLowerCase();
+  return (
+    lower.includes('[redacted]') ||
+    lower.includes('%5bredacted%5d') ||
+    decodeProxyUserInfoSafe(userInfo).toLowerCase().includes('[redacted]')
+  );
+}
+
+/**
+ * Strip embedded userinfo from a proxy URL so UI draft fields never display or resubmit redacted placeholders.
+ */
+function stripProxyCredentials(raw?: string | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const schemeIdx = trimmed.indexOf('://');
+  const schemePrefix = schemeIdx >= 0 ? `${trimmed.slice(0, schemeIdx).toLowerCase()}://` : '';
+  const rest = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
+  const delimIdx = rest.search(/[/?#]/);
+  const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx < 0) return `${schemePrefix}${authority}`;
+  return `${schemePrefix}${authority.slice(atIdx + 1)}`;
+}
+
 function validateManualProxyInput(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed || /\s/.test(trimmed)) return false;
-  const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+  let candidate: string;
+  if (trimmed.includes('://')) {
+    const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+    if (!schemeMatch || !schemeMatch[1]) return false;
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') return false;
+    candidate = trimmed;
+  } else {
+    if (DISALLOWED_BARE_PROXY_SCHEMES.test(trimmed)) return false;
+    candidate = `http://${trimmed}`;
+  }
+  if (hasRedactedProxyPlaceholder(candidate)) return false;
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     if (!parsed.hostname) return false;
-    if (parsed.pathname && parsed.pathname !== '/') return false;
-    if (parsed.search || parsed.hash) return false;
-    const port = Number(parsed.port);
+    if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) return false;
+    const decodedUser = decodeProxyUserInfoSafe(parsed.username).toLowerCase();
+    const decodedPass = decodeProxyUserInfoSafe(parsed.password).toLowerCase();
+    if (decodedUser.includes('[redacted]') || decodedPass.includes('[redacted]')) return false;
+    const afterScheme = candidate.slice(candidate.indexOf('://') + 3);
+    const authority = afterScheme.split('/')[0] ?? '';
+    const hostPort = authority.includes('@') ? authority.slice(authority.lastIndexOf('@') + 1) : authority;
+    const portMatch = hostPort.startsWith('[')
+      ? hostPort.match(/^\[[^\]]+\]:(\d+)$/)
+      : hostPort.match(/^([^:]+):(\d+)$/);
+    if (!portMatch) return false;
+    const rawHostPart = hostPort.startsWith('[') ? hostPort.slice(0, hostPort.lastIndexOf(':')) : portMatch[1];
+    const rawPortPart = hostPort.startsWith('[') ? portMatch[1] : portMatch[2];
+    if (!rawHostPart || !rawPortPart) return false;
+    const port = Number.parseInt(rawPortPart, 10);
     return Number.isInteger(port) && port >= 1 && port <= 65535;
   } catch {
     return false;
@@ -423,8 +491,14 @@ export function SettingsPage() {
     proxyInfo?.mode ?? config.antigravityProxyMode ?? 'off',
   );
   const [proxyManualInput, setProxyManualInput] = useState<string>(
-    proxyInfo?.manualUrl ?? config.antigravityProxyManualUrl ?? '',
+    stripProxyCredentials(proxyInfo?.manualUrl ?? config.antigravityProxyManualUrl ?? ''),
   );
+  const [proxyManualDirty, setProxyManualDirty] = useState(false);
+  const proxyManualDirtyRef = useRef(false);
+  const setProxyManualDirtySynced = (next: boolean) => {
+    proxyManualDirtyRef.current = next;
+    setProxyManualDirty(next);
+  };
   const [proxyBusy, setProxyBusy] = useState(false);
   const [proxyError, setProxyError] = useState('');
   const [proxyDirtyRelaunch, setProxyDirtyRelaunch] = useState(false);
@@ -597,19 +671,29 @@ export function SettingsPage() {
   useEffect(() => {
     const serverMode = proxyInfo?.mode ?? config.antigravityProxyMode ?? 'off';
     setProxyModeDraft(serverMode);
-    if (proxyInfo?.manualUrl !== undefined) {
-      setProxyManualInput(proxyInfo.manualUrl);
-    } else if (config.antigravityProxyManualUrl) {
-      setProxyManualInput(config.antigravityProxyManualUrl);
+  }, [proxyInfo?.mode, config.antigravityProxyMode]);
+
+  useEffect(() => {
+    if (!proxyManualDirtyRef.current) {
+      if (proxyInfo?.manualUrl !== undefined) {
+        setProxyManualInput(stripProxyCredentials(proxyInfo.manualUrl));
+      } else if (config.antigravityProxyManualUrl) {
+        setProxyManualInput(stripProxyCredentials(config.antigravityProxyManualUrl));
+      }
     }
-  }, [proxyInfo?.mode, proxyInfo?.manualUrl, config.antigravityProxyMode, config.antigravityProxyManualUrl]);
+  }, [proxyInfo?.manualUrl, config.antigravityProxyManualUrl]);
 
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
     return sshEnvironments
-      .map((env) => normalizeSshEnvironment(env, fallback))
+      .map((env) =>
+        normalizeSshEnvironment(env, fallback, {
+          masked: Boolean(config.privacyMaskAccounts),
+          locale,
+        }),
+      )
       .sort((a, b) => sshStateSortOrder(b.state) - sshStateSortOrder(a.state) || a.hostLabel.localeCompare(b.hostLabel));
-  }, [sshEnvironments, t]);
+  }, [config.privacyMaskAccounts, locale, sshEnvironments, t]);
 
   const onlineSshCount = useMemo(
     () => normalizedSshHosts.filter((h) => h.state === 'online' || h.state === 'auth_expired').length,
@@ -754,19 +838,34 @@ export function SettingsPage() {
   const handleProxyModeChange = async (nextMode: ProxyMode) => {
     setProxyModeDraft(nextMode);
     setProxyError('');
-    if (nextMode === 'manual') {
-      if (!proxyManualInput.trim()) {
+    const savedEndpoint = stripProxyCredentials(proxyInfo?.manualUrl || config.antigravityProxyManualUrl);
+    const trimmedInput = proxyManualInput.trim();
+    const shouldPreserveExistingManual =
+      nextMode === 'manual' &&
+      !proxyManualDirty &&
+      Boolean(savedEndpoint) &&
+      (trimmedInput === '' || trimmedInput === savedEndpoint);
+
+    if (nextMode === 'manual' && !shouldPreserveExistingManual) {
+      if (!trimmedInput) {
         // Wait for user to type URL and click Apply
         return;
       }
-      if (!validateManualProxyInput(proxyManualInput)) {
+      if (!validateManualProxyInput(trimmedInput)) {
         setProxyError(t('settings.proxy.status.invalid_manual'));
         return;
       }
     }
     setProxyBusy(true);
     try {
-      const updated = await applyProxy(nextMode, nextMode === 'manual' ? proxyManualInput.trim() : undefined);
+      const updated = await applyProxy(
+        nextMode,
+        nextMode === 'manual' && !shouldPreserveExistingManual ? trimmedInput : undefined,
+      );
+      if (nextMode === 'manual') {
+        setProxyManualDirtySynced(false);
+        setProxyManualInput(stripProxyCredentials(updated.manualUrl || savedEndpoint || trimmedInput));
+      }
       setProxyDirtyRelaunch(
         nextMode === 'off' ? antigravityRunning : updated.runningState !== 'matched',
       );
@@ -779,21 +878,29 @@ export function SettingsPage() {
 
   const handleApplyManualProxy = async () => {
     const trimmed = proxyManualInput.trim();
-    if (!validateManualProxyInput(trimmed)) {
+    const savedEndpoint = stripProxyCredentials(proxyInfo?.manualUrl || config.antigravityProxyManualUrl);
+    const shouldPreserveExistingManual =
+      !proxyManualDirty &&
+      Boolean(proxyInfo?.hasCredentials || hasRedactedProxyPlaceholder(proxyInfo?.manualUrl ?? '')) &&
+      Boolean(savedEndpoint) &&
+      trimmed === savedEndpoint;
+
+    if (!shouldPreserveExistingManual && !validateManualProxyInput(trimmed)) {
       setProxyError(t('settings.proxy.status.invalid_manual'));
       return;
     }
     setProxyError('');
     setProxyBusy(true);
     try {
-      const updated = await applyProxy('manual', trimmed);
+      const updated = await applyProxy('manual', shouldPreserveExistingManual ? undefined : trimmed);
       setProxyModeDraft(updated.mode);
-      setProxyManualInput(updated.manualUrl || trimmed);
+      setProxyManualDirtySynced(false);
+      setProxyManualInput(stripProxyCredentials(updated.manualUrl || trimmed));
       setProxyDirtyRelaunch(updated.runningState !== 'matched');
       showToast(
-        locale === 'en'
-          ? `Proxy applied (${redactProxyUrl(updated.effectiveUrl || trimmed)})`
-          : `已应用代理（${redactProxyUrl(updated.effectiveUrl || trimmed)}）`,
+        t('settings.proxy.applied_toast', {
+          url: redactProxyUrl(updated.effectiveUrl || updated.manualUrl || trimmed),
+        }),
       );
     } catch (err) {
       setProxyError(err instanceof Error ? err.message : String(err));
@@ -895,7 +1002,7 @@ export function SettingsPage() {
       };
     }
     return { text: t('settings.dictionary_sync.subtitle'), tone: 'muted' };
-  }, [dictFeedback, dictSyncStatus, t]);
+  }, [dictFeedback, dictSyncStatus, maskText, t]);
 
   const handleToggleDictionarySync = async (enabled: boolean) => {
     setDictSyncBusy(true);
@@ -975,7 +1082,7 @@ export function SettingsPage() {
   const isNativeUpstream = status.localizationState === 'native_upstream';
   const isEnglishUI = locale === 'en' || status.locale === 'en';
   const translationOn = !isNativeUpstream && !isEnglishUI && status.translationEnabled !== false && status.mode !== 'paused';
-  const hideDictionarySyncRow = !translationOn && !isNativeUpstream && !isEnglishUI;
+  const hideDictionarySyncRow = (!translationOn && !isNativeUpstream) || isEnglishUI;
   const hudOn = status.hudEnabled ?? config.hudEnabled;
 
   return (
@@ -1023,24 +1130,22 @@ export function SettingsPage() {
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontSize: 13, fontWeight: 600 }}>
-                {locale === 'en' ? 'Appearance Theme' : '外观主题'}
+                {t('settings.theme.title')}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {locale === 'en'
-                  ? 'Follow Windows 11 system appearance or switch manually'
-                  : '跟随 Windows 11 系统深浅色模式或手动切换'}
+                {t('settings.theme.subtitle_win')}
               </div>
             </div>
             <select
               className="gb-select"
               style={{ minWidth: 128 }}
-              aria-label={locale === 'en' ? 'Appearance Theme' : '外观主题'}
+              aria-label={t('settings.theme.title')}
               value={themeMode}
               onChange={(e) => void setThemeMode(e.target.value as ThemeMode)}
             >
               <option value="system">{t('language.system')}</option>
-              <option value="light">{locale === 'en' ? 'Light' : '浅色'}</option>
-              <option value="dark">{locale === 'en' ? 'Dark' : '深色'}</option>
+              <option value="light">{t('settings.theme.light')}</option>
+              <option value="dark">{t('settings.theme.dark')}</option>
             </select>
           </div>
 
@@ -1474,6 +1579,7 @@ export function SettingsPage() {
                   disabled={!reachable || proxyBusy}
                   value={proxyManualInput}
                   onChange={(e) => {
+                    setProxyManualDirtySynced(true);
                     setProxyManualInput(e.target.value);
                     if (proxyError) setProxyError('');
                   }}
@@ -1639,7 +1745,7 @@ export function SettingsPage() {
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                   <span style={{ fontSize: 13, fontWeight: 600 }}>
-                    {locale === 'en' ? 'SSH Remote Sync' : 'SSH 远端环境与同步'}
+                    {t('settings.ssh.title')}
                   </span>
                   <span className={`gb-pill ${onlineSshCount > 0 ? 'gb-pill-success' : 'gb-pill-neutral'}`}>
                     {onlineSshCount > 0
@@ -1650,9 +1756,7 @@ export function SettingsPage() {
                 <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2, lineHeight: 1.45 }}>
                   {normalizedSshHosts.length > 0
                     ? t('ssh.context.accounts_local_only_note')
-                    : locale === 'en'
-                    ? 'Automatically detects Remote-SSH Antigravity windows to aggregate remote quota & usage (read-only).'
-                    : '自动发现 Antigravity 的 Remote-SSH 窗口，只读汇总远端配额与 Token 用量。'}
+                    : t('settings.ssh.subtitle')}
                 </div>
               </div>
               <button
@@ -1662,7 +1766,7 @@ export function SettingsPage() {
                 onClick={() => void refreshRemoteEnvironments()}
               >
                 <RotateCw size={12} className={remoteSyncing ? 'gb-spin' : undefined} />
-                <span>{locale === 'en' ? 'Sync Now' : '立即同步'}</span>
+                <span>{t('settings.ssh.sync_now')}</span>
               </button>
             </div>
 

@@ -2,9 +2,9 @@ name: Windows CI
 
 on:
   push:
-    branches: [main, 'feature/**', 'release/**', '[0-9]*.[0-9]*.[0-9]*']
+    branches: [main, 'release/**']
   pull_request:
-    branches: [main, 'feature/**', 'release/**', '[0-9]*.[0-9]*.[0-9]*']
+    branches: [main, 'release/**']
     paths-ignore:
       - 'README.md'
       - 'README_ZH.md'
@@ -104,7 +104,7 @@ jobs:
 
       - name: Build Win32 helper release binary
         working-directory: windows/win-helper
-        run: cargo build --release
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Build Windows desktop frontend
         run: npm --prefix windows/app run build

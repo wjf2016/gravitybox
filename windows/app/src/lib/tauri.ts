@@ -1,13 +1,38 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
-import type { AppInfo, GracefulCloseOutcome, SafeRelaunchResult, UiConfig } from './types';
+import type {
+  AppInfo,
+  GracefulCloseOutcome,
+  PostUpdateNotice,
+  SafeRelaunchResult,
+  UiConfig,
+} from './types';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-export async function backendRequest<T = Record<string, unknown>>(
+export class BackendRequestError extends Error {
+  readonly errorCode?: string;
+  readonly payload?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    options?: { errorCode?: string; payload?: Record<string, unknown> },
+  ) {
+    super(message);
+    this.name = 'BackendRequestError';
+    this.errorCode = options?.errorCode;
+    this.payload = options?.payload;
+  }
+}
+
+export function isBackendRequestError(err: unknown): err is BackendRequestError {
+  return err instanceof BackendRequestError;
+}
+
+export async function backendRequestRaw<T = Record<string, unknown>>(
   payload: Record<string, unknown>,
 ): Promise<T> {
   if (!isTauriRuntime()) {
@@ -16,18 +41,57 @@ export async function backendRequest<T = Record<string, unknown>>(
   return invoke<T>('backend_request', { payload });
 }
 
+export async function backendRequest<T = Record<string, unknown>>(
+  payload: Record<string, unknown>,
+): Promise<T> {
+  const res = await backendRequestRaw<T>(payload);
+  if (!res || typeof res !== 'object' || Array.isArray(res)) {
+    throw new BackendRequestError('Invalid backend response');
+  }
+  const rec = res as Record<string, unknown>;
+  if (rec.ok !== true) {
+    const message =
+      (typeof rec.error === 'string' && rec.error.trim()) ||
+      (typeof rec.message === 'string' && rec.message.trim()) ||
+      'Backend request failed';
+    const errorCode =
+      typeof rec.errorCode === 'string' && rec.errorCode.trim()
+        ? rec.errorCode.trim()
+        : undefined;
+    throw new BackendRequestError(message, { errorCode, payload: rec });
+  }
+  return res;
+}
+
 export async function restartBackend(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('restart_backend');
 }
 
+export async function consumePostUpdateNotice(): Promise<PostUpdateNotice | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<PostUpdateNotice | null>('consume_post_update_notice');
+}
+
+export async function installWindowsUpdate(version: string, expectedSha256?: string | null): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error('Not running inside GravityBox desktop runtime');
+  }
+  await invoke('install_windows_update', {
+    version,
+    expectedSha256: expectedSha256 ?? null,
+  });
+}
+
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
-      version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.3.0',
+      version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.0',
       stateDir: 'C:\\Users\\demo\\AppData\\Roaming\\GravityBox',
       pipeName: '\\\\.\\pipe\\gravitybox-dev',
       osLabel: 'Windows x86_64',
+      installMode: 'portable',
+      installDir: null,
       antigravity: {
         installDir: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity',
         exePath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe',
@@ -150,6 +214,8 @@ export async function loadUiConfig(): Promise<UiConfig> {
     return {
       schema: 2,
       lastPage: 0,
+      lastPageKey: 'overview',
+      navigationVersion: 6,
       quotaRefreshMinutes: 0,
       hudEnabled: true,
       autoPricingSyncEnabled: false,
@@ -179,6 +245,11 @@ export async function saveUiConfig(config: Partial<UiConfig>): Promise<UiConfig 
   return res && typeof res === 'object' ? res : null;
 }
 
+export async function broadcastPrivacyMask(masked: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('broadcast_privacy_mask', { masked }).catch(() => {});
+}
+
 export async function showMainWindow(page?: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('show_main_window', { page: page ?? null });
@@ -187,6 +258,31 @@ export async function showMainWindow(page?: string): Promise<void> {
 export async function hideTrayWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('hide_tray_window_cmd');
+}
+
+export async function openAnnualReportWindow(options: {
+  year?: number;
+  availableYears?: number[];
+  accountId: string;
+  environmentId: string;
+  scopeLabel?: string;
+  isDark: boolean;
+}): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const res = await invoke<boolean | undefined>('open_annual_report_window', {
+    year: options.year ?? null,
+    availableYears: options.availableYears ?? [],
+    accountId: options.accountId,
+    environmentId: options.environmentId,
+    scopeLabel: options.scopeLabel ?? null,
+    isDark: options.isDark,
+  });
+  return res === true;
+}
+
+export async function closeAnnualReportWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('close_annual_report_window');
 }
 
 export async function syncTrayLanguage(isEnglish: boolean): Promise<void> {
@@ -214,6 +310,11 @@ export async function saveJsonFile(path: string, content: unknown): Promise<void
 export async function saveCsvFile(path: string, content: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('save_csv_file', { path, content });
+}
+
+export async function saveBinaryFile(path: string, bytes: Uint8Array, format: 'png' | 'pdf'): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('save_binary_file', { path, bytes: Array.from(bytes), format });
 }
 
 export async function openExportStream(path: string, format: 'json' | 'csv'): Promise<string> {
@@ -273,6 +374,37 @@ export async function pickSaveCsvPath(title: string, defaultPath: string): Promi
     filters: [{ name: 'CSV', extensions: ['csv'] }],
   });
   return result ?? null;
+}
+
+export async function pickSavePngPath(title: string, defaultPath: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const result = await dialogSave({
+    title,
+    defaultPath,
+    filters: [{ name: 'PNG', extensions: ['png'] }],
+  });
+  return result ?? null;
+}
+
+export async function pickSavePdfPath(title: string, defaultPath: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const result = await dialogSave({
+    title,
+    defaultPath,
+    filters: [{ name: 'PDF', extensions: ['pdf'] }],
+  });
+  return result ?? null;
+}
+
+export async function pickSaveFolderPath(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await dialogOpen({
+    title,
+    directory: true,
+    multiple: false,
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? (selected[0] ?? null) : selected;
 }
 
 export async function pickWincExecutable(title: string): Promise<string | null> {

@@ -1,6 +1,6 @@
 import { cleanHostLabel } from '../ssh-context.js';
 import type { RemoteRpcClientLike } from '../ssh-remote-rpc.js';
-import { buildRemoteEnvironmentId } from '../remote-usage-sync.js';
+import { resolveSessionRemoteEnvironmentId } from '../remote-usage-sync.js';
 import { mergeLiveQuotaWithSaved } from '../ipc-projections.js';
 import type { LiveLanguageServerStatus, QuotaData } from '../accounts.js';
 import type { ConnectedRemoteRpcTarget, PageSession, RemoteSessionState } from './types.js';
@@ -51,7 +51,11 @@ export class RemoteSessionRegistry {
       origin = new URL(session.url).origin;
     } catch {}
     const hostLabel = cleanHostLabel(session.hostLabel) || session.hostLabel || 'ssh-host';
-    const environmentId = session.environmentId || buildRemoteEnvironmentId(hostLabel);
+    const environmentId = session.environmentId || resolveSessionRemoteEnvironmentId({
+      hostLabel,
+      machineId: session.machineId,
+      remoteKey: session.remoteKey,
+    });
     session.hostLabel = hostLabel;
     session.environmentId = environmentId;
 
@@ -166,7 +170,13 @@ export class RemoteSessionRegistry {
       if (session.detaching) continue;
       if (session.sourceKind === 'remote') {
         const host = cleanHostLabel(session.hostLabel) || session.hostLabel || 'ssh-host';
-        const envId = session.environmentId || buildRemoteEnvironmentId(host);
+        const envId =
+          session.environmentId ||
+          resolveSessionRemoteEnvironmentId({
+            hostLabel: host,
+            remoteKey: session.remoteKey,
+            machineId: session.machineId,
+          });
         counts.set(envId, (counts.get(envId) ?? 0) + 1);
       } else {
         counts.set('local', (counts.get('local') ?? 0) + 1);
@@ -272,18 +282,23 @@ export class RemoteSessionRegistry {
       const entry = this.remoteSessions.get(session.remoteKey);
       if (entry?.state === 'disconnected') continue;
       const hostLabel = cleanHostLabel(entry?.hostLabel || session.hostLabel || 'ssh-host') || 'ssh-host';
-      const environmentId = session.environmentId || entry?.environmentId || buildRemoteEnvironmentId(hostLabel);
+      const environmentId = session.environmentId || entry?.environmentId || resolveSessionRemoteEnvironmentId({
+        hostLabel,
+        machineId: session.machineId ?? entry?.machineId,
+        remoteKey: session.remoteKey,
+      });
+      const mergeKey = environmentId;
       const hasContext = session.contextId !== undefined ? 1 : 0;
       const healthyAuth = entry?.state !== 'auth_expired' ? 1 : 0;
       const lastFocusedAt = Math.max(entry?.lastFocusedAt ?? 0, session.lastFocusedAt ?? 0);
-      const existing = bestByEnvId.get(environmentId);
+      const existing = bestByEnvId.get(mergeKey);
       const shouldReplace =
         !existing ||
         hasContext > existing.hasContext ||
         (hasContext === existing.hasContext && healthyAuth > existing.healthyAuth) ||
         (hasContext === existing.hasContext && healthyAuth === existing.healthyAuth && lastFocusedAt > existing.lastFocusedAt);
       if (shouldReplace) {
-        bestByEnvId.set(environmentId, {
+        bestByEnvId.set(mergeKey, {
           session,
           entry,
           rpcClient: session.rpcClient,
@@ -295,8 +310,14 @@ export class RemoteSessionRegistry {
     }
 
     const targets: Array<{ target: ConnectedRemoteRpcTarget; lastFocusedAt: number }> = [];
-    for (const [environmentId, picked] of bestByEnvId.entries()) {
+    for (const [, picked] of bestByEnvId.entries()) {
       const { session, entry, rpcClient, lastFocusedAt } = picked;
+      const hostLabel = cleanHostLabel(entry?.hostLabel || session.hostLabel || 'ssh-host') || 'ssh-host';
+      const environmentId = session.environmentId || entry?.environmentId || resolveSessionRemoteEnvironmentId({
+        hostLabel,
+        machineId: session.machineId ?? entry?.machineId,
+        remoteKey: session.remoteKey,
+      });
       let origin = entry?.origin ?? '';
       if (!origin) {
         try {
@@ -305,7 +326,6 @@ export class RemoteSessionRegistry {
           origin = '';
         }
       }
-      const hostLabel = cleanHostLabel(entry?.hostLabel || session.hostLabel || 'ssh-host') || 'ssh-host';
       targets.push({
         lastFocusedAt,
         target: {
@@ -355,19 +375,33 @@ export class RemoteSessionRegistry {
       const prevAccountType = entry.accountType;
       const prevLastError = entry.lastError;
       const prevMatchedLocal = entry.matchedLocalAccountId;
-      const prevQuotaSig = quotaIncluded ? JSON.stringify(entry.quota ?? null) : '';
+      const nextEmail = params.live.email || '';
+      const identityChanged = Boolean(
+        prevEmail && nextEmail && prevEmail.trim().toLowerCase() !== nextEmail.trim().toLowerCase()
+      );
+      const prevQuotaSig = quotaIncluded || identityChanged ? JSON.stringify(entry.quota ?? null) : '';
+
+      if (identityChanged) {
+        // H-55: Clear previous account's quota state immediately on remote identity switch so
+        // account A's quota can never bleed into account B's session, account file, or SQLite cycle ledger.
+        entry.quota = null;
+        entry.quotaOverview = null;
+        entry.observedAt = null;
+        entry.matchedLocalAccountId = null;
+      }
 
       entry.state = 'connected';
       entry.probing = false;
       entry.disconnectedAt = null;
       entry.lastError = '';
-      entry.email = params.live.email;
+      entry.email = nextEmail;
       entry.name = params.live.name ?? null;
       entry.tier = params.live.tier || '';
       entry.accountType = params.live.accountType ?? 'unknown';
       if (quotaIncluded) {
-        entry.quota = mergeLiveQuotaWithSaved(entry.quota, params.live.quota, observedAtMs) ?? params.live.quota ?? entry.quota;
-        entry.observedAt = observedAtMs;
+        const baseQuota = identityChanged ? null : entry.quota;
+        entry.quota = mergeLiveQuotaWithSaved(baseQuota, params.live.quota, observedAtMs) ?? params.live.quota ?? baseQuota;
+        entry.observedAt = entry.quota ? observedAtMs : null;
       }
       entry.lastIdentityVerifiedAt = observedAtMs;
       entry.needsIdentityVerify = false;
@@ -378,7 +412,7 @@ export class RemoteSessionRegistry {
         entry.quotaOverview = params.getQuotaOverview(entry.quota, observedAtMs);
       }
       updated = true;
-      const nextQuotaSig = quotaIncluded ? JSON.stringify(entry.quota ?? null) : '';
+      const nextQuotaSig = quotaIncluded || identityChanged ? JSON.stringify(entry.quota ?? null) : '';
       if (
         prevState !== entry.state ||
         prevEmail !== entry.email ||
@@ -507,27 +541,41 @@ export class RemoteSessionRegistry {
             if (!current) return;
             if (res.ok || res.reason !== 'context_unavailable') current.initialProbeAttempted = true;
             if (res.ok) {
+              const prevEmail = current.email;
+              const nextEmail = res.data.email || '';
+              const identityChanged = Boolean(
+                prevEmail && nextEmail && prevEmail.trim().toLowerCase() !== nextEmail.trim().toLowerCase()
+              );
+              if (identityChanged) {
+                current.quota = null;
+                current.quotaOverview = null;
+                current.observedAt = null;
+                current.matchedLocalAccountId = null;
+              }
               current.state = 'connected';
               current.probing = false;
               current.disconnectedAt = null;
               current.lastError = '';
-              current.email = res.data.email;
+              current.email = nextEmail;
               current.name = res.data.name ?? null;
-              current.tier = res.data.tier || current.tier || '';
-              current.accountType = res.data.accountType ?? current.accountType ?? 'unknown';
+              current.tier = identityChanged ? (res.data.tier || '') : (res.data.tier || current.tier || '');
+              current.accountType = identityChanged
+                ? (res.data.accountType ?? 'unknown')
+                : (res.data.accountType ?? current.accountType ?? 'unknown');
               if (includeQuota) {
-                current.quota = mergeLiveQuotaWithSaved(current.quota, res.data.quota, probeNowMs) ?? res.data.quota ?? current.quota;
+                const baseQuota = identityChanged ? null : current.quota;
+                current.quota = mergeLiveQuotaWithSaved(baseQuota, res.data.quota, probeNowMs) ?? res.data.quota ?? baseQuota;
                 current.observedAt = probeNowMs;
               }
               current.lastIdentityVerifiedAt = probeNowMs;
               current.needsIdentityVerify = false;
               current.matchedLocalAccountId = options?.matchAccountId
                 ? options.matchAccountId(current.email)
-                : current.matchedLocalAccountId;
+                : (identityChanged ? null : current.matchedLocalAccountId);
               if (includeQuota) {
                 current.quotaOverview = current.quota && options?.getQuotaOverview
                   ? options.getQuotaOverview(current.quota, probeNowMs)
-                  : current.quotaOverview;
+                  : (identityChanged ? null : current.quotaOverview);
               }
               this.remoteObservedVersion++;
               inFlightEntry.completed = true;

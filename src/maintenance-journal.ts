@@ -3,14 +3,16 @@ import { lstat, mkdir, readFile, readdir, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicJson } from './files.js';
 import { bt } from './i18n.js';
-import { atomicRenameWithRetry, isOwnedByCurrentUser } from './platform/index.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, pathsEqual } from './platform/index.js';
 export interface JournalMove {
     from: string;
     to: string;
     identity?: string;
     destIdentity?: string;
+    initialDestIdentity?: string;
     size?: number;
     digest?: string;
+    digestPrecision?: 'full' | 'partial';
 }
 interface MoveTransaction {
     phase: 'prepared' | 'committed' | 'rolled-back' | 'recovery-required';
@@ -23,13 +25,14 @@ export type MaintenanceManifest = Record<string, any> & {
 export type JournalMoveFn = (from: string, to: string) => Promise<void>;
 
 const MAX_FULL_HASH_BYTES = 4 * 1024 * 1024;
-const SAMPLE_CHUNK_BYTES = 64 * 1024;
+const STREAM_HASH_CHUNK_BYTES = 256 * 1024;
 const MAX_DIR_FINGERPRINT_ENTRIES = 5000;
 
 async function defaultMovePath(from: string, to: string): Promise<void> {
     await atomicRenameWithRetry(from, to, { allowCrossDevice: true });
 }
 
+/** Stream full SHA-256 over the entire file in bounded chunks so large files never suffer blind spots outside sample windows. */
 async function hashFileContent(filePath: string, size: number): Promise<string> {
     const hash = createHash('sha256');
     hash.update(`file:${size}:`);
@@ -42,24 +45,25 @@ async function hashFileContent(filePath: string, size: number): Promise<string> 
     }
     const fh = await open(filePath, 'r');
     try {
-        const headBuf = Buffer.allocUnsafe(SAMPLE_CHUNK_BYTES);
-        const headRead = await fh.read(headBuf, 0, SAMPLE_CHUNK_BYTES, 0);
-        hash.update(headBuf.subarray(0, headRead.bytesRead));
-        const midOffset = Math.max(0, Math.floor((size - SAMPLE_CHUNK_BYTES) / 2));
-        const midBuf = Buffer.allocUnsafe(SAMPLE_CHUNK_BYTES);
-        const midRead = await fh.read(midBuf, 0, SAMPLE_CHUNK_BYTES, midOffset);
-        hash.update(midBuf.subarray(0, midRead.bytesRead));
-        const tailOffset = Math.max(0, size - SAMPLE_CHUNK_BYTES);
-        const tailBuf = Buffer.allocUnsafe(SAMPLE_CHUNK_BYTES);
-        const tailRead = await fh.read(tailBuf, 0, SAMPLE_CHUNK_BYTES, tailOffset);
-        hash.update(tailBuf.subarray(0, tailRead.bytesRead));
+        const chunkBuf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
+        let offset = 0;
+        while (offset < size) {
+            const toRead = Math.min(STREAM_HASH_CHUNK_BYTES, size - offset);
+            const { bytesRead } = await fh.read(chunkBuf, 0, toRead, offset);
+            if (bytesRead <= 0) break;
+            hash.update(chunkBuf.subarray(0, bytesRead));
+            offset += bytesRead;
+        }
+        if (offset !== size) {
+            throw Error(bt('maintenance.journal.err.path_changed_during'));
+        }
     } finally {
         await fh.close().catch(() => {});
     }
     return hash.digest('hex');
 }
 
-async function computePathFingerprint(targetPath: string): Promise<{ size: number; digest: string } | null> {
+async function computePathFingerprint(targetPath: string): Promise<{ size: number; digest: string; precision: 'full' | 'partial' } | null> {
     let rootStat;
     try {
         rootStat = await lstat(targetPath);
@@ -74,6 +78,7 @@ async function computePathFingerprint(targetPath: string): Promise<{ size: numbe
         return {
             size: rootStat.size,
             digest: await hashFileContent(targetPath, rootStat.size),
+            precision: 'full',
         };
     }
     if (!rootStat.isDirectory()) {
@@ -82,6 +87,7 @@ async function computePathFingerprint(targetPath: string): Promise<{ size: numbe
     let totalBytes = 0;
     let hashedBytes = 0;
     let count = 0;
+    let isPartial = false;
     const entries: string[] = [];
     const walk = async (dir: string, relPrefix: string): Promise<boolean> => {
         const names = (await readdir(dir)).sort();
@@ -103,6 +109,8 @@ async function computePathFingerprint(targetPath: string): Promise<{ size: numbe
                 if (hashedBytes + st.size <= MAX_FULL_HASH_BYTES) {
                     hashedBytes += st.size;
                     filePart = `:${await hashFileContent(full, st.size)}`;
+                } else {
+                    isPartial = true;
                 }
                 entries.push(`f:${rel}:${st.size}${filePart}`);
             } else {
@@ -118,7 +126,7 @@ async function computePathFingerprint(targetPath: string): Promise<{ size: numbe
     for (const line of entries) {
         hash.update(line).update('\n');
     }
-    return { size: totalBytes, digest: hash.digest('hex') };
+    return { size: totalBytes, digest: hash.digest('hex'), precision: isPartial ? 'partial' : 'full' };
 }
 
 async function identity(path: string): Promise<string | null> {
@@ -157,18 +165,36 @@ export async function reconcileMoves(
     manifest: MaintenanceManifest,
     guard: (move: JournalMove) => Promise<void>,
     moveImpl: JournalMoveFn = defaultMovePath
-): Promise<void> {
+): Promise<boolean> {
     const transaction = manifest.transaction;
     if (!transaction || ['committed', 'rolled-back'].includes(transaction.phase))
-        return;
+        return false;
     let complete = true;
-    for (const move of [...transaction.moves].reverse()) {
+    const moves = transaction.moves;
+    for (let idx = moves.length - 1; idx >= 0; idx -= 1) {
+        const move = moves[idx]!;
         try {
             await guard(move);
             const [from, to] = await Promise.all([identity(move.from), identity(move.to)]);
             if (from === move.identity && to === null)
                 continue;
             if (from !== null && to !== null) {
+                // If move.to still holds the exact pre-transaction object scheduled to be displaced
+                // by an earlier move (whose displacement destination does not yet exist), this move
+                // could never have started — safe to skip even for large directories or identical files.
+                const priorDisplace = moves.slice(0, idx).find(prev =>
+                    pathsEqual(prev.from, move.to) && prev.identity === to
+                );
+                if (
+                    from === move.identity &&
+                    move.destIdentity === undefined &&
+                    typeof move.initialDestIdentity === 'string' &&
+                    to === move.initialDestIdentity &&
+                    priorDisplace !== undefined &&
+                    (await identity(priorDisplace.to)) === null
+                ) {
+                    continue;
+                }
                 // 7-02: 跨盘移动已落盘目的副本但删源中途失败时，源目录根 inode 可能未变但内部已残缺。
                 // 仅当源对象 identity 未变、完整内容指纹严格匹配且目的端不是本次移动副本（如移动前已有外部占位文件）时，
                 // 才说明源端从未受损可安全跳过；否则必须标记 recovery-required 并保留副本。
@@ -177,7 +203,9 @@ export async function reconcileMoves(
                     : null;
                 const sourceIntact = Boolean(
                     from === move.identity &&
+                    move.digestPrecision !== 'partial' &&
                     fromFp &&
+                    fromFp.precision === 'full' &&
                     fromFp.size === move.size &&
                     fromFp.digest === move.digest
                 );
@@ -199,11 +227,12 @@ export async function reconcileMoves(
             if (
                 from !== null &&
                 to === null &&
+                move.digestPrecision !== 'partial' &&
                 typeof move.size === 'number' &&
                 typeof move.digest === 'string'
             ) {
                 const fromFp = await computePathFingerprint(move.from);
-                if (fromFp && fromFp.size === move.size && fromFp.digest === move.digest) {
+                if (fromFp && fromFp.precision === 'full' && fromFp.size === move.size && fromFp.digest === move.digest) {
                     move.identity = from;
                     continue;
                 }
@@ -217,11 +246,12 @@ export async function reconcileMoves(
                 from === null &&
                 to !== null &&
                 move.destIdentity === undefined &&
+                move.digestPrecision !== 'partial' &&
                 typeof move.size === 'number' &&
                 typeof move.digest === 'string'
             ) {
                 const toFp = await computePathFingerprint(move.to);
-                if (toFp && toFp.size === move.size && toFp.digest === move.digest) {
+                if (toFp && toFp.precision === 'full' && toFp.size === move.size && toFp.digest === move.digest) {
                     move.destIdentity = to;
                     matchesDest = true;
                 }
@@ -246,6 +276,7 @@ export async function reconcileMoves(
     await atomicJson(path, manifest);
     if (!complete)
         throw Error(bt('maintenance.journal.err.reconcile_blocked'));
+    return true;
 }
 export async function executeMoves(
     path: string,
@@ -262,16 +293,22 @@ export async function executeMoves(
             if (!simulated.has(targetPath))
                 simulated.set(targetPath, await identity(targetPath));
         }
+    const initialDiskIds = new Map(simulated);
     for (const move of moves) {
         await guard(move);
         const source = simulated.get(move.from);
         if (!source || simulated.get(move.to) !== null)
             throw Error(bt('maintenance.journal.err.path_changed_before'));
         move.identity = source;
+        const initialDest = initialDiskIds.get(move.to);
+        if (initialDest) {
+            move.initialDestIdentity = initialDest;
+        }
         const fp = await computePathFingerprint(move.from);
         if (fp) {
             move.size = fp.size;
             move.digest = fp.digest;
+            move.digestPrecision = fp.precision;
         }
         simulated.set(move.from, null);
         simulated.set(move.to, source);
@@ -316,6 +353,7 @@ export async function readMaintenanceManifest(path: string): Promise<Maintenance
             || typeof move.to !== 'string'
             || !/^\d+:\d+$/.test(move.identity ?? '')
             || (move.destIdentity !== undefined && (typeof move.destIdentity !== 'string' || !/^\d+:\d+$/.test(move.destIdentity)))
+            || (move.initialDestIdentity !== undefined && (typeof move.initialDestIdentity !== 'string' || !/^\d+:\d+$/.test(move.initialDestIdentity)))
             || (move.size !== undefined && (typeof move.size !== 'number' || !Number.isSafeInteger(move.size) || move.size < 0))
             || (move.digest !== undefined && (typeof move.digest !== 'string' || !/^[a-f0-9]{64}$/.test(move.digest)))
         )))

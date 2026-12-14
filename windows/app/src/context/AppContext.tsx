@@ -21,9 +21,20 @@ import {
 } from '../lib/i18n';
 import { UsageCacheCoordinator } from '../lib/usage-cache-state';
 import {
+  NAVIGATION_VERSION,
+  PAGE_INDEX_MAP,
+  pageKeyToIndex,
+  resolveMigratedNavigation,
+} from '../lib/navigation';
+import { pollBackendTaskUntilDone, type BackendTaskItem } from '../lib/task-polling';
+import {
   backendRequest,
+  backendRequestRaw,
+  broadcastPrivacyMask,
+  consumePostUpdateNotice,
   getAppInfo,
   getAntigravityRunning,
+  installWindowsUpdate,
   launchAntigravity,
   listenEvent,
   loadUiConfig,
@@ -48,9 +59,12 @@ import type {
   LiveStatus,
   MaintenanceScanReply,
   PageKey,
+  PostUpdateNotice,
   ProxyInfo,
   ProxyMode,
   ReleaseUpdateCheckReply,
+  ReleaseUpdateDownloadReply,
+  ReleaseUpdateDownloadStatus,
   SwitchPreflightReply,
   ThemeMode,
   UiConfig,
@@ -105,6 +119,8 @@ export {
 const DEFAULT_CONFIG: UiConfig = {
   schema: 2,
   lastPage: 0,
+  lastPageKey: 'overview',
+  navigationVersion: NAVIGATION_VERSION,
   quotaRefreshMinutes: 0,
   hudEnabled: true,
   translationEnabled: true,
@@ -135,8 +151,6 @@ const DEFAULT_CONFIG: UiConfig = {
   workspaceWincOpenEnabled: false,
   workspaceWincExePath: '',
 };
-
-const PAGE_INDEX_MAP: PageKey[] = ['overview', 'accounts', 'usage', 'settings', 'about'];
 
 function readInitialThemeMode(): ThemeMode {
   try {
@@ -183,11 +197,18 @@ export function AppProvider({
   const [proxyInfo, setProxyInfo] = useState<ProxyInfo | null>(null);
   const [remoteSyncing, setRemoteSyncing] = useState(false);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({ status: 'idle' });
+  const updateCheckRef = useRef<UpdateCheckState>(updateCheck);
+  updateCheckRef.current = updateCheck;
+  const appInfoRef = useRef<AppInfo | null>(appInfo);
+  appInfoRef.current = appInfo;
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [starPromptDismissed, setStarPromptDismissed] = useState<boolean>(() => readStarPromptDismissed());
 
   const openUpdateModal = useCallback(() => setUpdateModalOpen(true), []);
-  const closeUpdateModal = useCallback(() => setUpdateModalOpen(false), []);
+  const closeUpdateModal = useCallback(() => {
+    if (updateCheckRef.current.status === 'installing') return;
+    setUpdateModalOpen(false);
+  }, []);
   const markStarClicked = useCallback(() => {
     writeStarPromptDismissed();
     setStarPromptDismissed(true);
@@ -206,8 +227,14 @@ export function AppProvider({
   const configRef = useRef<UiConfig>(config);
   const configRevisionRef = useRef(0);
   const statusFingerprintRef = useRef('');
+  const statusReqSeqRef = useRef(0);
+  const dashboardReqSeqRef = useRef(0);
+  const accountsReqSeqRef = useRef(0);
+  const autoSwitchReqSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const updateCheckInFlightRef = useRef(false);
+  const readyExpectedShaRef = useRef<string | null>(null);
+  const postUpdateHandledRef = useRef(false);
   const quotaRefreshLockRef = useRef(false);
   const remoteSyncRevisionRef = useRef<string | number>(0);
   remoteSyncRevisionRef.current = status.remoteSyncRevision ?? 0;
@@ -393,12 +420,44 @@ export function AppProvider({
     }
   }, [locale, configLoaded, windowRole]);
 
-  // VC-P1-30: Send only the changed Partial<UiConfig> patch for Rust field-level merge
+  // VC-P1-30 & B06-05: Send only the changed Partial<UiConfig> patch for Rust field-level merge,
+  // with fail-closed persistence semantics for privacyMaskAccounts.
   const updateConfig = useCallback(async (patch: Partial<UiConfig>) => {
     const rev = ++configRevisionRef.current;
+    const hasPrivacyPatch = typeof patch.privacyMaskAccounts === 'boolean';
+    const targetMasked = patch.privacyMaskAccounts;
+
+    if (hasPrivacyPatch && targetMasked === false) {
+      // Turning off privacy mask must wait for confirmed disk persistence before revealing identities.
+      try {
+        const merged = await saveUiConfig(patch);
+        if (configRevisionRef.current === rev && mountedRef.current) {
+          const applied: UiConfig =
+            merged && typeof merged.schema === 'number'
+              ? merged
+              : { ...configRef.current, ...patch };
+          configRef.current = applied;
+          setConfig(applied);
+        }
+        void broadcastPrivacyMask(false);
+        void backendRequest({ command: 'privacy_mask_set', enabled: false }).catch(() => {});
+      } catch {
+        const loc = resolveLocale(normalizeLanguageSetting(configRef.current.appLanguage));
+        showToastRef.current(translate(loc, 'accounts.privacy.save_failed_disable'), true);
+      }
+      return;
+    }
+
     const next: UiConfig = { ...configRef.current, ...patch };
     configRef.current = next;
     setConfig(next);
+
+    if (hasPrivacyPatch && targetMasked === true) {
+      // Enabling privacy mask protects current and sibling windows immediately even if disk write fails.
+      void broadcastPrivacyMask(true);
+      void backendRequest({ command: 'privacy_mask_set', enabled: true }).catch(() => {});
+    }
+
     try {
       const merged = await saveUiConfig(patch);
       if (
@@ -411,16 +470,24 @@ export function AppProvider({
         setConfig(merged);
       }
     } catch {
-      // Ignore transient disk write failure
+      if (hasPrivacyPatch && targetMasked === true) {
+        const loc = resolveLocale(normalizeLanguageSetting(configRef.current.appLanguage));
+        showToastRef.current(translate(loc, 'accounts.privacy.save_failed_enabled'), true);
+      }
+      // Ignore transient disk write failure for non-privacy UI preferences
     }
   }, []);
 
   const setActivePage = useCallback(
     (page: PageKey) => {
       setActivePageState(page);
-      const idx = PAGE_INDEX_MAP.indexOf(page);
-      if (idx >= 0 && windowRole === 'main') {
-        void updateConfig({ lastPage: idx });
+      const idx = pageKeyToIndex(page);
+      if (windowRole === 'main') {
+        void updateConfig({
+          lastPage: idx,
+          lastPageKey: page,
+          navigationVersion: NAVIGATION_VERSION,
+        });
       }
     },
     [updateConfig, windowRole],
@@ -437,13 +504,36 @@ export function AppProvider({
     environments?: LiveStatus['environments'];
     remoteSessions?: LiveStatus['remoteSessions'];
   }>({});
+  const lastStatusAccountRef = useRef<{
+    activeAccountEmail?: LiveStatus['activeAccountEmail'];
+    activeFiveHourQuota?: LiveStatus['activeFiveHourQuota'];
+    activeSubscriptionTier?: LiveStatus['activeSubscriptionTier'];
+    liveAccountEmail?: LiveStatus['liveAccountEmail'];
+    accountsRevision?: LiveStatus['accountsRevision'];
+  }>({});
+  const wakeTrayPollingRef = useRef<(() => void) | null>(null);
   const hiddenDirtyRef = useRef<{
     needsRefreshAll: boolean;
     needsUsageToday: boolean;
     needsMaintenance: boolean;
   }>({ needsRefreshAll: false, needsUsageToday: false, needsMaintenance: false });
 
+  const reachabilityEpochRef = useRef(0);
+  const lastReachabilityCommittedRef = useRef(0);
+  const commitReachability = useCallback((token: number, next: boolean) => {
+    if (!mountedRef.current || token < lastReachabilityCommittedRef.current) return;
+    lastReachabilityCommittedRef.current = token;
+    setReachable(next);
+  }, []);
+
+  const mergePartialStatus = useCallback((patch: Partial<LiveStatus>) => {
+    statusFingerprintRef.current = '';
+    setStatus((prev) => ({ ...prev, ...patch }));
+  }, []);
+
   const fetchStatus = useCallback(async (opts?: { includeAccounts?: boolean }): Promise<boolean> => {
+    const reqSeq = ++statusReqSeqRef.current;
+    const reachToken = ++reachabilityEpochRef.current;
     try {
       const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
       const includeAccounts = opts?.includeAccounts ?? visible;
@@ -460,12 +550,13 @@ export function AppProvider({
             }
           : {}),
       });
-      if (!mountedRef.current) return true;
-      setReachable(true);
+      if (!mountedRef.current || reqSeq !== statusReqSeqRef.current) return true;
+      commitReachability(reachToken, true);
       if (res?.status) {
         const incoming = res.status;
-        const nextEnvs = incoming.environments ?? envMeta.environments;
-        const nextRemotes = incoming.remoteSessions ?? envMeta.remoteSessions;
+        const latestEnvMeta = lastStatusEnvRef.current;
+        const nextEnvs = incoming.environments ?? latestEnvMeta.environments;
+        const nextRemotes = incoming.remoteSessions ?? latestEnvMeta.remoteSessions;
         if (incoming.environmentsRevision !== undefined && incoming.environmentsInstanceId) {
           lastStatusEnvRef.current = {
             revision: incoming.environmentsRevision,
@@ -474,8 +565,27 @@ export function AppProvider({
             remoteSessions: nextRemotes,
           };
         }
+        const prevAcc = lastStatusAccountRef.current;
+        if (includeAccounts) {
+          lastStatusAccountRef.current = {
+            activeAccountEmail: incoming.activeAccountEmail,
+            activeFiveHourQuota: incoming.activeFiveHourQuota,
+            activeSubscriptionTier: incoming.activeSubscriptionTier,
+            liveAccountEmail: incoming.liveAccountEmail,
+            accountsRevision: incoming.accountsRevision,
+          };
+        }
         const mergedStatus: LiveStatus = {
           ...incoming,
+          ...(!includeAccounts
+            ? {
+                ...(incoming.activeAccountEmail === undefined && prevAcc.activeAccountEmail !== undefined ? { activeAccountEmail: prevAcc.activeAccountEmail } : {}),
+                ...(incoming.activeFiveHourQuota === undefined && prevAcc.activeFiveHourQuota !== undefined ? { activeFiveHourQuota: prevAcc.activeFiveHourQuota } : {}),
+                ...(incoming.activeSubscriptionTier === undefined && prevAcc.activeSubscriptionTier !== undefined ? { activeSubscriptionTier: prevAcc.activeSubscriptionTier } : {}),
+                ...(incoming.liveAccountEmail === undefined && prevAcc.liveAccountEmail !== undefined ? { liveAccountEmail: prevAcc.liveAccountEmail } : {}),
+                ...(incoming.accountsRevision === undefined && prevAcc.accountsRevision !== undefined ? { accountsRevision: prevAcc.accountsRevision } : {}),
+              }
+            : {}),
           ...(nextEnvs !== undefined ? { environments: nextEnvs } : {}),
           ...(nextRemotes !== undefined ? { remoteSessions: nextRemotes } : {}),
         };
@@ -527,15 +637,17 @@ export function AppProvider({
       }
       return true;
     } catch {
-      if (mountedRef.current) setReachable(false);
+      if (mountedRef.current && reqSeq === statusReqSeqRef.current) commitReachability(reachToken, false);
       return false;
     }
-  }, []);
+  }, [commitReachability]);
 
   const fetchDashboard = useCallback(
     async (_force = false, environmentId?: string): Promise<DashboardSummaryReply | null> => {
+      const scoped = Boolean(environmentId && environmentId !== 'all');
+      const reqSeq = scoped ? 0 : ++dashboardReqSeqRef.current;
+      const reachToken = ++reachabilityEpochRef.current;
       try {
-        const scoped = Boolean(environmentId && environmentId !== 'all');
         const coordinator = usageCacheCoordinatorRef.current;
         const usageToken = scoped ? null : coordinator.beginDashboardRequest();
         const payload: Record<string, unknown> = {
@@ -547,14 +659,17 @@ export function AppProvider({
         }
         const res = await backendRequest<DashboardSummaryReply>(payload);
         if (!mountedRef.current) return res;
-        setReachable(true);
         if (!scoped) {
+          if (reqSeq !== dashboardReqSeqRef.current) return res;
+          commitReachability(reachToken, true);
           setDashboard(res);
           if (usageToken && res?.usage?.periods) {
             const revision = res.usage.remoteSyncRevision ?? res.remoteSyncRevision ?? remoteSyncRevisionRef.current;
             const acceptedPeriods = coordinator.commitDashboardPeriods(usageToken, res.usage.periods, revision);
             if (Object.keys(acceptedPeriods).length) setUsageByPeriod(prev => ({ ...prev, ...acceptedPeriods }));
           }
+        } else {
+          commitReachability(reachToken, true);
         }
         return res;
       } catch {
@@ -562,22 +677,27 @@ export function AppProvider({
         return null;
       }
     },
-    [],
+    [commitReachability],
   );
 
   const fetchAccounts = useCallback(async () => {
+    const reqSeq = ++accountsReqSeqRef.current;
+    const reachToken = ++reachabilityEpochRef.current;
     try {
       const res = await backendRequest<AccountsListReply>({ command: 'account_list' });
-      setReachable(true);
+      if (!mountedRef.current || reqSeq !== accountsReqSeqRef.current) return;
+      commitReachability(reachToken, true);
       setAccountsPayload(res);
     } catch {
       // Keep last known list
     }
-  }, []);
+  }, [commitReachability]);
 
   const fetchAutoSwitch = useCallback(async () => {
+    const reqSeq = ++autoSwitchReqSeqRef.current;
     try {
       const res = await backendRequest<{ config?: AutoSwitchConfig }>({ command: 'auto_switch_get' });
+      if (!mountedRef.current || reqSeq !== autoSwitchReqSeqRef.current) return;
       if (res?.config) {
         setAutoSwitchConfig(res.config);
         if (res.config.enabled) {
@@ -585,6 +705,7 @@ export function AppProvider({
             command: 'auto_switch_best',
             preview: true,
           }).catch(() => null);
+          if (!mountedRef.current || reqSeq !== autoSwitchReqSeqRef.current) return;
           setAutoSwitchPreview(preview);
         } else {
           setAutoSwitchPreview(null);
@@ -645,6 +766,7 @@ export function AppProvider({
       }
 
       const token = coord.beginRequest(cacheKey, period, force);
+      const reachToken = ++reachabilityEpochRef.current;
       setUsageLoading((prev) => ({ ...prev, [period]: true }));
       let run!: Promise<UsageSummaryReply | null>;
       run = (async (): Promise<UsageSummaryReply | null> => {
@@ -668,7 +790,7 @@ export function AppProvider({
             ...(!isAllEnv ? { environmentId } : {}),
             ...(!isAllAcc ? { accountId } : {}),
           });
-          setReachable(true);
+          commitReachability(reachToken, true);
           const revAfter = res?.remoteSyncRevision ?? res?.remote_sync_revision ?? remoteSyncRevisionRef.current;
           const commit = coord.commitSuccess(token, res, {
             isAllEnv,
@@ -697,19 +819,240 @@ export function AppProvider({
       coord.inFlight.set(cacheKey, run);
       return run;
     },
-    [],
+    [commitReachability],
   );
+
+  const applyDownloadStatusSnapshot = useCallback((dl: ReleaseUpdateDownloadStatus) => {
+    setUpdateCheck((prev) => {
+      if (prev.status === 'installing') return prev;
+      if (dl.phase === 'downloading' || dl.phase === 'verifying') {
+        readyExpectedShaRef.current = null;
+        return {
+          ...prev,
+          status: dl.phase,
+          latestVersion: dl.version ?? prev.latestVersion ?? null,
+          tagName: dl.tagName ?? prev.tagName ?? null,
+          downloadedBytes: dl.downloadedBytes,
+          totalBytes: dl.totalBytes,
+          downloadProgressPercent: dl.percent,
+          downloadSilent: dl.silent,
+          error: undefined,
+          errorCode: undefined,
+        };
+      }
+      if (dl.phase === 'ready') {
+        readyExpectedShaRef.current =
+          typeof dl.expectedSha256 === 'string' && /^[0-9a-f]{64}$/i.test(dl.expectedSha256.trim())
+            ? dl.expectedSha256.trim().toLowerCase()
+            : null;
+        return {
+          ...prev,
+          status: 'readyToInstall',
+          latestVersion: dl.version ?? prev.latestVersion ?? null,
+          tagName: dl.tagName ?? prev.tagName ?? null,
+          downloadedBytes: dl.downloadedBytes,
+          totalBytes: dl.totalBytes,
+          downloadProgressPercent: 100,
+          downloadSilent: false,
+          error: undefined,
+          errorCode: undefined,
+        };
+      }
+      if (dl.phase === 'cancelled') {
+        readyExpectedShaRef.current = null;
+        return {
+          ...prev,
+          status: prev.latestVersion ? 'available' : 'idle',
+          downloadProgressPercent: null,
+          downloadedBytes: 0,
+          totalBytes: null,
+          downloadSilent: false,
+          error: undefined,
+          errorCode: undefined,
+        };
+      }
+      if (dl.phase === 'failed') {
+        readyExpectedShaRef.current = null;
+        // 后台静默预下载瞬时失败不打扰用户、保留可用版本状态；显式下载失败才展示错误与重试按钮。
+        if (prev.downloadSilent) {
+          return {
+            ...prev,
+            status: prev.latestVersion ? 'available' : 'idle',
+            downloadProgressPercent: null,
+            downloadedBytes: 0,
+            totalBytes: null,
+            downloadSilent: false,
+          };
+        }
+        return {
+          ...prev,
+          status: 'failed',
+          downloadProgressPercent: null,
+          downloadSilent: false,
+          error: dl.error || t('update.error.save_failed'),
+          errorCode: dl.errorCode ?? undefined,
+        };
+      }
+      return prev;
+    });
+  }, [t]);
+
+  const startUpdateDownload = useCallback(
+    async (opts?: { silent?: boolean; releaseOverride?: Partial<UpdateCheckState> }): Promise<void> => {
+      const current = { ...updateCheckRef.current, ...(opts?.releaseOverride ?? {}) };
+      const version = (current.latestVersion ?? '').trim().replace(/^v/i, '');
+      if (!version) return;
+      const silent = opts?.silent === true;
+      setUpdateCheck((prev) => ({
+        ...prev,
+        ...(opts?.releaseOverride ?? {}),
+        status: 'downloading',
+        downloadSilent: silent,
+        downloadProgressPercent: prev.status === 'downloading' ? prev.downloadProgressPercent ?? null : null,
+        downloadedBytes: prev.status === 'downloading' ? prev.downloadedBytes ?? 0 : 0,
+        error: undefined,
+        errorCode: undefined,
+      }));
+      try {
+        const res = await backendRequestRaw<ReleaseUpdateDownloadReply>({
+          command: 'release_update_download_start',
+          version,
+          tagName: current.tagName ?? `v${version}`,
+          installerUrl: current.installerUrl ?? undefined,
+          sha256Url: current.sha256Url ?? undefined,
+          silent,
+        });
+        if (!mountedRef.current) return;
+        if (res?.ok && res.state) {
+          applyDownloadStatusSnapshot(res.state);
+        } else if (!silent) {
+          setUpdateCheck((prev) => ({
+            ...prev,
+            status: 'failed',
+            downloadSilent: false,
+            error: res?.error || t('update.error.save_failed'),
+          }));
+        } else {
+          setUpdateCheck((prev) => ({
+            ...prev,
+            status: prev.latestVersion ? 'available' : 'idle',
+            downloadSilent: false,
+          }));
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (!silent) {
+          setUpdateCheck((prev) => ({
+            ...prev,
+            status: 'failed',
+            downloadSilent: false,
+            error: err instanceof Error ? err.message : String(err),
+          }));
+        } else {
+          setUpdateCheck((prev) => ({
+            ...prev,
+            status: prev.latestVersion ? 'available' : 'idle',
+            downloadSilent: false,
+          }));
+        }
+      }
+    },
+    [applyDownloadStatusSnapshot, t],
+  );
+
+  const cancelUpdateDownload = useCallback(async (): Promise<void> => {
+    try {
+      const res = await backendRequest<ReleaseUpdateDownloadReply>({
+        command: 'release_update_download_cancel',
+      });
+      if (!mountedRef.current) return;
+      if (res?.state) {
+        applyDownloadStatusSnapshot(res.state);
+        return;
+      }
+    } catch {
+      // Fall through to local reset
+    }
+    if (mountedRef.current) {
+      setUpdateCheck((prev) => ({
+        ...prev,
+        status: prev.latestVersion ? 'available' : 'idle',
+        downloadProgressPercent: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        downloadSilent: false,
+      }));
+    }
+  }, [applyDownloadStatusSnapshot]);
+
+  const demoteUpdateDownloadToBackground = useCallback(() => {
+    setUpdateCheck((prev) =>
+      prev.status === 'downloading' || prev.status === 'verifying'
+        ? { ...prev, downloadSilent: true }
+        : prev,
+    );
+    setUpdateModalOpen(false);
+  }, []);
+
+  const installDownloadedUpdate = useCallback(async (): Promise<void> => {
+    const version = (updateCheckRef.current.latestVersion ?? '').trim().replace(/^v/i, '');
+    if (!version || updateCheckRef.current.status === 'installing') return;
+    setUpdateCheck((prev) => ({ ...prev, status: 'installing', error: undefined, errorCode: undefined }));
+    try {
+      await installWindowsUpdate(version, readyExpectedShaRef.current);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setUpdateCheck((prev) => ({
+        ...prev,
+        status: 'failed',
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }, []);
+
+  // 仅在下载/校验活跃期每 300ms 轮询状态，进入就绪/失败/空闲后立即停表（零后台空转）
+  useEffect(() => {
+    if (updateCheck.status !== 'downloading' && updateCheck.status !== 'verifying') return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await backendRequestRaw<ReleaseUpdateDownloadReply>({
+          command: 'release_update_download_status',
+        });
+        if (!active || !mountedRef.current || !res?.ok || !res.state) return;
+        applyDownloadStatusSnapshot(res.state);
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 300);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [updateCheck.status, applyDownloadStatusSnapshot]);
 
   // VC-P1-29: Controlled read-only release update check via backend proxy-aware IPC
   const checkForUpdates = useCallback(
     async (opts?: { silent?: boolean }): Promise<ReleaseUpdateCheckReply | null> => {
       if (updateCheckInFlightRef.current) return null;
+      const curStatus = updateCheckRef.current.status;
+      if (curStatus === 'downloading' || curStatus === 'verifying' || curStatus === 'installing') {
+        if (!opts?.silent && updateCheckRef.current.latestVersion) {
+          setUpdateModalOpen(true);
+        }
+        return null;
+      }
       updateCheckInFlightRef.current = true;
-      if (!opts?.silent) {
+      const preservedReady =
+        curStatus === 'readyToInstall' && updateCheckRef.current.latestVersion
+          ? { ...updateCheckRef.current }
+          : null;
+      if (!opts?.silent && !preservedReady) {
         setUpdateCheck((prev) => ({ ...prev, status: 'checking', error: undefined }));
       }
       try {
-        const res = await backendRequest<ReleaseUpdateCheckReply>({
+        const res = await backendRequestRaw<ReleaseUpdateCheckReply>({
           command: 'release_update_check',
         });
         if (!mountedRef.current) return res;
@@ -717,27 +1060,72 @@ export function AppProvider({
           const checkedAt = Date.now();
           try {
             localStorage.setItem('gb.lastUpdateCheckAt', String(checkedAt));
+            localStorage.removeItem('gb.updateCheckRetryAt');
           } catch {
             // Ignore storage unavailable
           }
           const hasApplicableWindowsUpdate = Boolean(res.hasUpdate) && res.windowsAssetAvailable !== false;
-          setUpdateCheck({
-            status: hasApplicableWindowsUpdate ? 'available' : 'upToDate',
+          const nextVersion = res.latestVersion ?? null;
+          const nextTag = res.tagName ?? (nextVersion ? `v${nextVersion}` : null);
+          const alreadyReadyForSame =
+            hasApplicableWindowsUpdate &&
+            preservedReady &&
+            preservedReady.latestVersion === nextVersion;
+          const nextState: UpdateCheckState = {
+            status: hasApplicableWindowsUpdate
+              ? alreadyReadyForSame
+                ? 'readyToInstall'
+                : 'available'
+              : 'upToDate',
             currentVersion: res.currentVersion,
-            latestVersion: res.latestVersion ?? null,
+            latestVersion: nextVersion,
+            tagName: nextTag,
             releaseUrl: res.releaseUrl ?? null,
             publishedAt: res.publishedAt ?? null,
             changelog: res.changelog ?? null,
+            windowsInstallerAvailable: res.windowsInstallerAvailable,
+            installerUrl: res.windowsInstallerUrl ?? null,
+            sha256Url: res.windowsInstallerSha256Url ?? null,
+            downloadProgressPercent: alreadyReadyForSame ? 100 : null,
+            downloadedBytes: alreadyReadyForSame ? preservedReady?.downloadedBytes ?? 0 : 0,
+            totalBytes: alreadyReadyForSame ? preservedReady?.totalBytes ?? null : null,
+            downloadSilent: false,
             checkedAt,
-          });
+          };
+          setUpdateCheck(nextState);
+          if (!opts?.silent && hasApplicableWindowsUpdate) {
+            setUpdateModalOpen(true);
+          }
+          // 与 macOS 对齐：NSIS 安装版发现新版本后在后台静默预下载，绝不顶走更新要点视图。
+          const canSilentPreDownload =
+            hasApplicableWindowsUpdate &&
+            !alreadyReadyForSame &&
+            appInfoRef.current?.installMode === 'nsis' &&
+            res.windowsInstallerAvailable !== false;
+          if (canSilentPreDownload) {
+            void startUpdateDownload({ silent: true, releaseOverride: nextState });
+          }
         } else {
           const errMsg = res?.error || t('about.status.failed', { message: t('common.unknown') });
+          const retryAt = typeof res?.retryAt === 'number' && Number.isFinite(res.retryAt) ? res.retryAt : null;
+          if (res?.errorCode === 'rate_limited') {
+            // 限流期间暂停后台自动检查，避免越查越触发限流；未知解除时间时保守顺延 1 小时。
+            try {
+              localStorage.setItem('gb.updateCheckRetryAt', String(retryAt ?? Date.now() + 60 * 60 * 1000));
+            } catch {
+              // Ignore storage unavailable
+            }
+          }
           if (!opts?.silent) {
             setUpdateCheck({
               status: 'failed',
               error: errMsg,
+              errorCode: res?.errorCode,
+              retryAt,
               checkedAt: Date.now(),
             });
+          } else if (preservedReady) {
+            setUpdateCheck(preservedReady);
           }
         }
         return res;
@@ -749,13 +1137,15 @@ export function AppProvider({
             error: errMsg,
             checkedAt: Date.now(),
           });
+        } else if (mountedRef.current && preservedReady) {
+          setUpdateCheck(preservedReady);
         }
         return null;
       } finally {
         updateCheckInFlightRef.current = false;
       }
     },
-    [t],
+    [startUpdateDownload, t],
   );
 
   const fetchMaintenanceScan = useCallback(
@@ -804,6 +1194,7 @@ export function AppProvider({
         source: mode,
       };
       setProxyInfo(nextProxy);
+      // 仅当调用方显式提供新 manualUrl 时才落盘，避免模式切换或保留凭据时覆写已有配置中的真实认证信息
       await updateConfig({
         antigravityProxyMode: nextProxy.mode,
         ...(manualUrl !== undefined ? { antigravityProxyManualUrl: manualUrl.trim() } : {}),
@@ -851,7 +1242,7 @@ export function AppProvider({
             : {}),
         });
         await Promise.all([fetchStatus(), fetchDashboard(true), fetchAccounts()]);
-        showToast(locale === 'en' ? 'Remote SSH environments synced' : '已同步 SSH 远端配额与用量');
+        showToast(t('ssh.sync.synced_toast'));
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
         if (opts?.rethrow) throw err;
@@ -871,14 +1262,16 @@ export function AppProvider({
           language: lang,
           systemLocales: getSystemLocales(),
         });
-        if (res?.status) setStatus(res.status);
+        if (res?.status) mergePartialStatus(res.status);
         void fetchDashboard(true);
         void fetchAccounts();
       } catch (err) {
+        statusFingerprintRef.current = '';
         showToast(err instanceof Error ? err.message : String(err), true);
+        void fetchStatus({ includeAccounts: true });
       }
     },
-    [fetchAccounts, fetchDashboard, showToast, updateConfig],
+    [fetchAccounts, fetchDashboard, fetchStatus, mergePartialStatus, showToast, updateConfig],
   );
 
   const setThemeMode = useCallback(
@@ -890,28 +1283,40 @@ export function AppProvider({
 
   const toggleLocalization = useCallback(
     async (enable: boolean) => {
+      const prevConfigTranslation = config.translationEnabled;
+      statusFingerprintRef.current = '';
       setStatus((prev) => ({
         ...prev,
         translationEnabled: enable,
-        ...(enable ? {} : prev.localizationState !== 'native_upstream' ? { localizationState: 'paused' } : {}),
+        ...(enable
+          ? prev.mode === 'paused'
+            ? { mode: 'waiting' }
+            : {}
+          : prev.localizationState !== 'native_upstream'
+          ? { localizationState: 'paused', mode: 'paused' }
+          : {}),
       }));
       void updateConfig({ translationEnabled: enable });
       try {
         const res = await backendRequest<{ status?: LiveStatus }>({
           command: enable ? 'resume' : 'pause',
         });
-        if (res?.status) setStatus(res.status);
-        void fetchStatus();
+        if (res?.status) mergePartialStatus(res.status);
+        void fetchStatus({ includeAccounts: true });
       } catch (err) {
+        statusFingerprintRef.current = '';
+        void updateConfig({ translationEnabled: prevConfigTranslation ?? !enable });
         showToast(err instanceof Error ? err.message : String(err), true);
-        void fetchStatus();
+        void fetchStatus({ includeAccounts: true });
       }
     },
-    [fetchStatus, showToast, updateConfig],
+    [config.translationEnabled, fetchStatus, mergePartialStatus, showToast, updateConfig],
   );
 
   const toggleHud = useCallback(
     async (enable: boolean) => {
+      const prevHudEnabled = config.hudEnabled;
+      statusFingerprintRef.current = '';
       setStatus((prev) => ({ ...prev, hudEnabled: enable }));
       await updateConfig({ hudEnabled: enable });
       try {
@@ -919,13 +1324,15 @@ export function AppProvider({
           command: 'hud_set',
           enabled: enable,
         });
-        if (res?.status) setStatus(res.status);
+        if (res?.status) mergePartialStatus(res.status);
       } catch (err) {
+        statusFingerprintRef.current = '';
+        void updateConfig({ hudEnabled: prevHudEnabled });
         showToast(err instanceof Error ? err.message : String(err), true);
-        void fetchStatus();
+        void fetchStatus({ includeAccounts: true });
       }
     },
-    [fetchStatus, showToast, updateConfig],
+    [config.hudEnabled, fetchStatus, mergePartialStatus, showToast, updateConfig],
   );
 
   const updateWorkspacePrefs = useCallback(
@@ -1005,27 +1412,14 @@ export function AppProvider({
   const askBackgroundExitConfirmation = useCallback(
     async (message: string, purpose: 'relaunch' | 'switch' | 'maintenance' = 'relaunch'): Promise<boolean> => {
       const confirmLabel =
-        locale === 'en'
-          ? purpose === 'switch'
-            ? 'End Background & Switch'
-            : purpose === 'maintenance'
-            ? 'End Background & Continue'
-            : 'End Background & Relaunch'
-          : purpose === 'switch'
-          ? '确认结束并切号'
+        purpose === 'switch'
+          ? t('assistant.win_close.bg_confirm_switch')
           : purpose === 'maintenance'
-          ? '确认结束并继续'
-          : '确认结束并重启';
+          ? t('assistant.win_close.bg_confirm_continue')
+          : t('assistant.win_close.bg_confirm_relaunch');
       return askConfirm({
-        title:
-          locale === 'en'
-            ? 'Close Windowless Background Processes?'
-            : '确认结束无界面后台进程？',
-        body:
-          message ||
-          (locale === 'en'
-            ? 'All visible Antigravity windows are closed, but windowless background/tray processes are still running. End them to continue, or click Cancel to quit manually from the system tray.'
-            : 'Antigravity 的可见窗口已全部关闭，但仍有无界面后台/托盘进程驻留。是否确认结束这些无界面后台进程以继续？（也可点「取消」自行从系统托盘退出）'),
+        title: t('assistant.win_close.bg_confirm_title'),
+        body: message || t('assistant.win_close.bg_confirm_body'),
         confirmLabel,
         cancelLabel: t('common.cancel'),
         danger: true,
@@ -1076,11 +1470,7 @@ export function AppProvider({
       if (first.needsBackgroundExitConfirmation) {
         const bgConfirmed = await askBackgroundExitConfirmation(first.message, 'relaunch');
         if (!bgConfirmed) {
-          showToast(
-            locale === 'en'
-              ? 'Cancelled. You can quit Antigravity manually from the system tray.'
-              : '已取消。您可自行从系统托盘退出 Antigravity 后重试。',
-          );
+          showToast(t('assistant.win_close.cancelled_toast'));
           return;
         }
         const second = await safeRelaunchAntigravity(true);
@@ -1146,34 +1536,28 @@ export function AppProvider({
     let taskFailureMessage = '';
     try {
       const start = await backendRequest<{ taskId?: string }>({ command: 'quota_refresh_start' });
-      const taskId = start?.taskId;
+      const taskId = typeof start?.taskId === 'string' ? start.taskId.trim() : '';
       if (taskId) {
-        // Poll task completion up to 60s
-        let completed = false;
-        const deadline = Date.now() + 60_000;
-        while (Date.now() < deadline) {
-          if (!mountedRef.current) break;
-          await new Promise((r) => setTimeout(r, 450));
-          if (!mountedRef.current) break;
-          const list = await backendRequest<{ tasks?: Array<{ id: string; state: string; message?: string; error?: string }> }>({
-            command: 'task_list',
-          }).catch(() => null);
-          if (!mountedRef.current) break;
-          if (!list) continue;
-          const task = list.tasks?.find((item) => item.id === taskId);
-          if (!task || task.state !== 'running') {
-            if (task?.state === 'failed' || task?.state === 'cancelled' || task?.state === 'error') {
-              taskFailureMessage = task.error || task.message || t('assistant.quota_refresh_incomplete');
-              if (!silent) showToast(taskFailureMessage, true);
-            } else if (!silent && task?.message) {
-              showToast(task.message);
-            }
-            completed = true;
-            break;
-          }
-        }
-        if (!completed && mountedRef.current) {
-          taskFailureMessage = t('assistant.quota_refresh_timeout');
+        const outcome = await pollBackendTaskUntilDone({
+          taskId,
+          fetchTaskList: () =>
+            backendRequest<{ tasks?: BackendTaskItem[] }>({ command: 'task_list' }).catch(() => null),
+          isActive: () => mountedRef.current,
+          timeoutMs: 60_000,
+          pollIntervalMs: 450,
+          maxMissingPolls: 5,
+          messages: {
+            incomplete: t('assistant.quota_refresh_incomplete'),
+            partialFallback: t('assistant.quota_refresh_incomplete'),
+            interruptedFallback: t('assistant.quota_refresh_incomplete'),
+            missing: t('assistant.quota_refresh_incomplete'),
+            timeout: t('assistant.quota_refresh_timeout'),
+          },
+        });
+        if (outcome.status === 'succeeded') {
+          if (!silent && outcome.message) showToast(outcome.message);
+        } else if (outcome.status === 'partial' || outcome.status === 'failed' || outcome.status === 'missing' || outcome.status === 'timeout') {
+          taskFailureMessage = outcome.message;
           if (!silent) showToast(taskFailureMessage, true);
         }
       } else {
@@ -1315,22 +1699,14 @@ export function AppProvider({
           const outcome = await closeAntigravitySafely(18_000, 'switch', detachedOnly);
           if (!outcome.closed) {
             if (outcome.reason === 'user_cancelled') {
-              showToast(
-                locale === 'en'
-                  ? 'Cancelled. You can quit Antigravity manually from the system tray.'
-                  : '已取消。您可自行从系统托盘退出 Antigravity 后重试。',
-              );
+              showToast(t('assistant.win_close.cancelled_toast'));
               return;
             }
             showToast(
               outcome.reason === 'visible_window_open'
-                ? locale === 'en'
-                  ? 'Visible Antigravity windows are still open. Save and close them before switching accounts.'
-                  : '检测到 Antigravity 仍有未关闭的可见窗口，请先保存并关闭后再切换账号。'
+                ? t('assistant.win_close.visible_switch')
                 : outcome.reason === 'uipi_access_denied'
-                ? locale === 'en'
-                  ? 'Antigravity is running elevated (administrator). Close it manually before switching accounts.'
-                  : '检测到 Antigravity 以管理员权限运行，无法直接关闭。请先手动退出后再切换账号。'
+                ? t('assistant.win_close.uipi_switch')
                 : detachedOnly
                 ? t('assistant_account.detached_daemons_remaining', {
                     kinds: kindsLabel,
@@ -1349,6 +1725,7 @@ export function AppProvider({
             id: acc.id,
             target: 'all',
             autoRefreshToken: true,
+            ...(preflight?.preflightToken ? { preflightToken: preflight.preflightToken } : {}),
           });
           const maskedNow = Boolean(configRef.current.privacyMaskAccounts);
           const switchedMsg = switchRes?.message
@@ -1423,23 +1800,114 @@ export function AppProvider({
       setConfigLoaded(true);
       setAppInfo(info);
       const effectiveCfg = configRef.current;
-      if (windowRole === 'main' && effectiveCfg.lastPage >= 0 && effectiveCfg.lastPage < PAGE_INDEX_MAP.length) {
-        setActivePageState(PAGE_INDEX_MAP[effectiveCfg.lastPage]);
+      if (windowRole === 'main') {
+        const nav = resolveMigratedNavigation(effectiveCfg);
+        setActivePageState(nav.page);
+        if (nav.migrated) {
+          void updateConfig({
+            lastPage: nav.lastPage,
+            lastPageKey: nav.lastPageKey,
+            navigationVersion: nav.navigationVersion,
+          });
+        }
       }
       await refreshAllRef.current(false, { includeProxy: windowRole === 'main', includeAppInfo: false });
+      if (mounted && windowRole === 'main') {
+        if (configRef.current.privacyMaskAccounts) {
+          void backendRequest({ command: 'privacy_mask_set', enabled: true }).catch(() => {});
+        }
+        const langSetting = normalizeLanguageSetting(configRef.current.appLanguage);
+        const expectedLocale = resolveLocale(langSetting);
+        if (langSetting === 'system') {
+          try {
+            const st = await backendRequest<{ status?: LiveStatus }>({
+              command: 'status',
+              includeTasks: false,
+              includeAccounts: false,
+            });
+            const backendLocale = (st?.status?.locale || '').trim();
+            if (mounted && backendLocale && backendLocale !== expectedLocale) {
+              const syncRes = await backendRequest<{ status?: LiveStatus }>({
+                command: 'language_set',
+                language: 'system',
+                systemLocales: getSystemLocales(),
+              });
+              if (mounted && syncRes?.status) {
+                setStatus((prev) => ({ ...prev, ...syncRes.status }));
+              }
+            }
+          } catch {
+            // Non-fatal: backend may still be starting or offline
+          }
+        }
+      }
       // dashboard_summary.usage.periods 已回填今日用量，避免冷启动冗余二次拉取；
       // 维护磁盘扫描仅在主窗口按需执行（总览/设置页需要展示可清理容量），托盘窗口跳过以防双窗并发扫盘。
+      const handlePostUpdateNotice = (notice: PostUpdateNotice | null | undefined) => {
+        if (!mounted || !notice || postUpdateHandledRef.current) return;
+        postUpdateHandledRef.current = true;
+        const loc = resolveLocale(normalizeLanguageSetting(configRef.current.appLanguage));
+        const tag = notice.version.startsWith('v') ? notice.version : `v${notice.version}`;
+        if (notice.status === 'succeeded') {
+          showToastRef.current(translate(loc, 'update.notice.succeeded', { tag }));
+        } else if (notice.status === 'locked') {
+          const msg = translate(loc, 'update.notice.locked', { tag });
+          setActivePageState('about');
+          setUpdateCheck({ status: 'failed', error: msg, checkedAt: Date.now() });
+          showToastRef.current(msg, true);
+        } else {
+          const msg = translate(loc, 'update.notice.rolled_back', { tag });
+          setActivePageState('about');
+          setUpdateCheck({ status: 'failed', error: msg, checkedAt: Date.now() });
+          showToastRef.current(msg, true);
+        }
+      };
+
       if (windowRole === 'main') {
         void fetchMaintenanceScanRef.current(7, false);
+        void consumePostUpdateNotice()
+          .then(handlePostUpdateNotice)
+          .catch(() => {});
       }
     })();
 
     const unlisteners: Array<Promise<() => void>> = [
+      listenEvent<PostUpdateNotice>('post-update-notice', (notice) => {
+        if (!mounted || windowRole !== 'main' || !notice || postUpdateHandledRef.current) return;
+        postUpdateHandledRef.current = true;
+        const loc = resolveLocale(normalizeLanguageSetting(configRef.current.appLanguage));
+        const tag = notice.version.startsWith('v') ? notice.version : `v${notice.version}`;
+        if (notice.status === 'succeeded') {
+          showToastRef.current(translate(loc, 'update.notice.succeeded', { tag }));
+        } else if (notice.status === 'locked') {
+          const msg = translate(loc, 'update.notice.locked', { tag });
+          setActivePageState('about');
+          setUpdateCheck({ status: 'failed', error: msg, checkedAt: Date.now() });
+          showToastRef.current(msg, true);
+        } else {
+          const msg = translate(loc, 'update.notice.rolled_back', { tag });
+          setActivePageState('about');
+          setUpdateCheck({ status: 'failed', error: msg, checkedAt: Date.now() });
+          showToastRef.current(msg, true);
+        }
+      }),
       listenEvent<UiConfig>('ui-config-changed', (nextCfg) => {
         if (!nextCfg || typeof nextCfg !== 'object' || typeof nextCfg.schema !== 'number') {
           return;
         }
         configRevisionRef.current += 1;
+        configRef.current = nextCfg;
+        setConfig(nextCfg);
+      }),
+      listenEvent<{ privacyMaskAccounts?: boolean }>('ui-privacy-mask-session', (payload) => {
+        if (!payload || typeof payload.privacyMaskAccounts !== 'boolean') {
+          return;
+        }
+        configRevisionRef.current += 1;
+        const nextCfg: UiConfig = {
+          ...configRef.current,
+          privacyMaskAccounts: payload.privacyMaskAccounts,
+        };
         configRef.current = nextCfg;
         setConfig(nextCfg);
       }),
@@ -1450,6 +1918,15 @@ export function AppProvider({
       }),
       listenEvent<{ command?: string } | string | null>('backend-data-changed', (payload) => {
         const cmd = typeof payload === 'string' ? payload : payload?.command ?? '';
+        if (cmd === 'pause' || cmd === 'resume') {
+          void loadUiConfig()
+            .then((nextCfg) => {
+              if (!mounted) return;
+              configRef.current = nextCfg;
+              setConfig(nextCfg);
+            })
+            .catch(() => {});
+        }
         const invalidateUsage =
           !cmd ||
           cmd.startsWith('pricing_sync') ||
@@ -1502,9 +1979,15 @@ export function AppProvider({
       }),
       listenEvent<void>('tray-opened', () => {
         if (windowRole === 'tray') {
-          hiddenDirtyRef.current.needsRefreshAll = false;
-          hiddenDirtyRef.current.needsUsageToday = false;
-          void refreshAllRef.current(false, { includeProxy: false, includeAppInfo: false });
+          if (wakeTrayPollingRef.current) {
+            wakeTrayPollingRef.current();
+          } else {
+            const runUsage = hiddenDirtyRef.current.needsUsageToday;
+            hiddenDirtyRef.current.needsRefreshAll = false;
+            hiddenDirtyRef.current.needsUsageToday = false;
+            void refreshAllRef.current(false, { includeProxy: false, includeAppInfo: false });
+            if (runUsage) void fetchUsageRef.current('today', false);
+          }
         }
       }),
     ];
@@ -1517,11 +2000,21 @@ export function AppProvider({
     };
   }, [windowRole]);
 
-  // VC-P1-31: Visibility-aware status & data polling (visible 4s, hidden main 15s, hidden tray paused)
+  // VC-P1-31 & P1-10: Visibility-aware single-flight status & data polling (visible 4s, hidden main 15s, hidden tray paused)
   useEffect(() => {
     let statusTimer = 0;
     let dataTimer = 0;
     let active = true;
+    let pollGeneration = 0;
+    let pollInFlight = false;
+    let pendingTrailingWake: null | 'status' | 'refreshAll' = null;
+
+    const clearStatusTimer = () => {
+      if (statusTimer) {
+        window.clearTimeout(statusTimer);
+        statusTimer = 0;
+      }
+    };
 
     const clearDataTimer = () => {
       if (dataTimer) {
@@ -1545,27 +2038,62 @@ export function AppProvider({
       }, 20_000);
     };
 
-    const scheduleNextStatus = () => {
-      if (!active) return;
+    const runSingleFlightPoll = (gen: number, kind: 'status' | 'refreshAll', includeAccounts: boolean) => {
+      if (!active || gen !== pollGeneration) return;
+      if (pollInFlight) {
+        // Coalesce concurrent visibility / tray-open wakes into one trailing refresh.
+        if (pendingTrailingWake !== 'refreshAll') {
+          pendingTrailingWake = kind;
+        }
+        return;
+      }
+      pollInFlight = true;
+      const task =
+        kind === 'refreshAll'
+          ? refreshAllRef.current(false, { includeProxy: false, includeAppInfo: false })
+          : fetchStatus({ includeAccounts });
+      void task.finally(() => {
+        pollInFlight = false;
+        if (!active) return;
+        const trailing = pendingTrailingWake;
+        pendingTrailingWake = null;
+        if (trailing) {
+          const nextGen = pollGeneration;
+          const stillVisible = document.visibilityState === 'visible';
+          if (!stillVisible && trailing === 'refreshAll') {
+            scheduleNextStatus(nextGen);
+            return;
+          }
+          runSingleFlightPoll(nextGen, trailing, stillVisible);
+          return;
+        }
+        scheduleNextStatus(gen);
+      });
+    };
+
+    const scheduleNextStatus = (gen: number) => {
+      if (!active || gen !== pollGeneration) return;
+      clearStatusTimer();
       const visible = document.visibilityState === 'visible';
       if (!visible && windowRole === 'tray') {
         return; // Hidden tray pauses polling; wakes via visibilitychange / tray-opened
       }
       const delay = visible ? 4000 : 15_000;
       statusTimer = window.setTimeout(() => {
-        if (!active) return;
+        statusTimer = 0;
+        if (!active || gen !== pollGeneration) return;
         const stillVisible = document.visibilityState === 'visible';
         if (stillVisible || windowRole === 'main') {
-          void fetchStatus({ includeAccounts: stillVisible }).finally(() => scheduleNextStatus());
+          runSingleFlightPoll(gen, 'status', stillVisible);
         } else {
-          scheduleNextStatus();
+          scheduleNextStatus(gen);
         }
       }, delay);
     };
 
     const onVisibilityChange = () => {
-      window.clearTimeout(statusTimer);
-      statusTimer = 0;
+      const gen = ++pollGeneration;
+      clearStatusTimer();
       if (document.visibilityState === 'visible') {
         startDataTimerIfVisible();
         const dirty = hiddenDirtyRef.current;
@@ -1575,25 +2103,44 @@ export function AppProvider({
           dirty.needsRefreshAll = false;
           dirty.needsUsageToday = false;
           dirty.needsMaintenance = false;
-          void refreshAllRef.current(false, { includeProxy: false, includeAppInfo: false }).finally(() => scheduleNextStatus());
+          runSingleFlightPoll(gen, 'refreshAll', true);
           if (runUsage) void fetchUsageRef.current('today', false);
           if (runMaint) void fetchMaintenanceScanRef.current(7, false);
         } else {
-          void fetchStatus({ includeAccounts: true }).finally(() => scheduleNextStatus());
+          runSingleFlightPoll(gen, 'status', true);
         }
       } else {
         clearDataTimer();
-        scheduleNextStatus();
+        scheduleNextStatus(gen);
       }
     };
 
-    scheduleNextStatus();
+    wakeTrayPollingRef.current = () => {
+      if (!active) return;
+      const gen = ++pollGeneration;
+      clearStatusTimer();
+      startDataTimerIfVisible();
+      const dirty = hiddenDirtyRef.current;
+      const runUsage = dirty.needsUsageToday;
+      const runMaint = dirty.needsMaintenance;
+      dirty.needsRefreshAll = false;
+      dirty.needsUsageToday = false;
+      dirty.needsMaintenance = false;
+      runSingleFlightPoll(gen, 'refreshAll', true);
+      if (runUsage) void fetchUsageRef.current('today', false);
+      if (runMaint) void fetchMaintenanceScanRef.current(7, false);
+    };
+
+    const initialGen = ++pollGeneration;
+    scheduleNextStatus(initialGen);
     startDataTimerIfVisible();
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       active = false;
-      window.clearTimeout(statusTimer);
+      pollGeneration += 1;
+      wakeTrayPollingRef.current = null;
+      clearStatusTimer();
       clearDataTimer();
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
@@ -1684,6 +2231,11 @@ export function AppProvider({
         const lastRaw = localStorage.getItem('gb.lastUpdateCheckAt');
         const last = lastRaw ? Number(lastRaw) : 0;
         if (Number.isFinite(last) && last > 0 && Date.now() - last < DAY_MS) {
+          return;
+        }
+        const retryAtRaw = localStorage.getItem('gb.updateCheckRetryAt');
+        const retryAt = retryAtRaw ? Number(retryAtRaw) : 0;
+        if (Number.isFinite(retryAt) && retryAt > Date.now()) {
           return;
         }
       } catch {
@@ -1824,6 +2376,10 @@ export function AppProvider({
       closeUpdateModal,
       markStarClicked,
       checkForUpdates,
+      startUpdateDownload,
+      cancelUpdateDownload,
+      demoteUpdateDownloadToBackground,
+      installDownloadedUpdate,
       refreshAll,
       fetchDashboard,
       fetchAccounts,
@@ -1856,6 +2412,10 @@ export function AppProvider({
       closeUpdateModal,
       markStarClicked,
       checkForUpdates,
+      startUpdateDownload,
+      cancelUpdateDownload,
+      demoteUpdateDownloadToBackground,
+      installDownloadedUpdate,
       refreshAll,
       fetchDashboard,
       fetchAccounts,

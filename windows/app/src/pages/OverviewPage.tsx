@@ -82,9 +82,14 @@ export function OverviewPage() {
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
     return sshEnvironments
-      .map((env) => normalizeSshEnvironment(env, fallback))
+      .map((env) =>
+        normalizeSshEnvironment(env, fallback, {
+          masked: Boolean(config.privacyMaskAccounts),
+          locale,
+        }),
+      )
       .sort((a, b) => sshStateSortOrder(b.state) - sshStateSortOrder(a.state) || a.hostLabel.localeCompare(b.hostLabel));
-  }, [sshEnvironments, t]);
+  }, [config.privacyMaskAccounts, locale, sshEnvironments, t]);
   const onlineSshHosts = useMemo(
     () => normalizedSshHosts.filter((h) => h.state === 'online' || h.state === 'auth_expired'),
     [normalizedSshHosts],
@@ -183,8 +188,8 @@ export function OverviewPage() {
     locale,
   );
   const privacyActionTitle = masked
-    ? t('accounts.privacy.show', undefined, locale === 'en' ? 'Show Account Info' : '显示账号信息')
-    : t('accounts.privacy.hide', undefined, locale === 'en' ? 'Hide Account Info' : '隐藏账号信息');
+    ? t('accounts.privacy.show')
+    : t('accounts.privacy.hide');
   const privacyLabel = `${privacyActionTitle} (Ctrl+Shift+M)`;
 
   const contract = useMemo(
@@ -280,7 +285,7 @@ export function OverviewPage() {
   const isNativeUpstream = status.localizationState === 'native_upstream';
   const translationOn = !isNativeUpstream && status.translationEnabled !== false && status.mode !== 'paused';
   const hudOn = status.hudEnabled !== false;
-  const showQuickLocalizationToggle = !isNativeUpstream && locale !== 'en' && status.locale !== 'en' && (translationOn || config.translationEnabled !== false);
+  const showQuickLocalizationToggle = !isNativeUpstream && locale !== 'en' && status.locale !== 'en';
 
   const reclaimableBytes =
     (maintenanceScan?.buckets?.runtimeCache?.clearableBytes ?? maintenanceScan?.safeBytes ?? 0);
@@ -293,10 +298,6 @@ export function OverviewPage() {
     status.mode === 'paused' &&
     isConnectedByState &&
     (status.hudState === 'active' || (!status.hudState && hudOn));
-  const isConnectedEnglish =
-    status.mode === 'paused' &&
-    isConnectedByState &&
-    status.localizationState === 'disabled_by_locale';
 
   const statusPill = (() => {
     if (!reachable) return { label: t('status.disconnected'), cls: 'gb-pill-danger' };
@@ -317,8 +318,10 @@ export function OverviewPage() {
       case 'legacy-blocked':
         return { label: t('status.legacy_blocked'), cls: 'gb-pill-danger' };
       case 'paused':
-        if (isConnectedEnglish) {
-          return { label: t('status.connected_english'), cls: 'gb-pill-blue' };
+        if (status.localizationState === 'disabled_by_locale') {
+          return isConnectedByState
+            ? { label: t('status.connected_english'), cls: 'gb-pill-blue' }
+            : { label: t('status.english_mode'), cls: 'gb-pill-neutral' };
         }
         if (isConnectedHudOnly) {
           return { label: t('status.connected_hud_only'), cls: 'gb-pill-blue' };
@@ -343,7 +346,7 @@ export function OverviewPage() {
           {!reachable && (
             <button type="button" className="gb-btn gb-btn-sm" onClick={() => void reconnectBackend()}>
               <WifiOff size={12} />
-              <span>{locale === 'en' ? 'Reconnect' : '重新连接'}</span>
+              <span>{t('common.reconnect')}</span>
             </button>
           )}
         </div>
@@ -752,16 +755,18 @@ export function OverviewPage() {
 
           <div className="gb-divider" />
 
-          <div className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)', minHeight: 16 }}>
-            {activeTrendPoint
-              ? activeTrendPoint.isFuture
-                ? t('menu_panel.hover.future', { label: activeTrendPoint.tooltipLabel })
-                : t('menu_panel.hover.tokens', {
-                    label: activeTrendPoint.tooltipLabel,
-                    tokens: formatCompactTokens(activeTrendPoint.value, locale, true),
-                  })
-              : ''}
-          </div>
+          {peakPoint && peakPoint.value > 0 && (
+            <div className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)', minHeight: 16 }}>
+              {activeTrendPoint
+                ? activeTrendPoint.isFuture
+                  ? t('menu_panel.hover.future', { label: activeTrendPoint.tooltipLabel })
+                  : t('menu_panel.hover.tokens', {
+                      label: activeTrendPoint.tooltipLabel,
+                      tokens: formatCompactTokens(activeTrendPoint.value, locale, true),
+                    })
+                : ''}
+            </div>
+          )}
 
           <TrendChart
             points={hourlyPoints}
@@ -787,33 +792,34 @@ export function OverviewPage() {
 
           <div className="gb-divider" />
 
-          <div style={{ display: 'flex', flexDirection: 'column', flex: 1, justifyContent: 'center' }}>
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              flex: 1,
+              justifyContent: activeModels.length === 0 ? 'center' : 'flex-start',
+            }}
+          >
             {activeModels.length === 0 ? (
-              <>
-                <div style={{ padding: '10px 2px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>{t('overview.bento.empty_title')}</span>
-                    <span className="gb-pill gb-pill-neutral">{t('overview.bento.empty_badge')}</span>
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
-                    {t('overview.bento.empty_sub')}
-                  </div>
-                </div>
-                <div className="gb-divider" />
-                <div
-                  className="gb-bento-row-hover"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => setActivePage('usage')}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>{t('overview.bento.detail_title')}</span>
-                    <span className="gb-pill gb-pill-neutral">{t('overview.bento.detail_badge')}</span>
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
-                    {t('overview.bento.detail_sub')}
-                  </div>
-                </div>
-              </>
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  textAlign: 'center',
+                  gap: 4,
+                  padding: '14px 12px',
+                  minHeight: 112,
+                }}
+              >
+                <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
+                  {t('overview.bento.empty_title')}
+                </span>
+                <span style={{ fontSize: 11, color: 'var(--text-secondary)', opacity: 0.85 }}>
+                  {t('overview.bento.empty_sub')}
+                </span>
+              </div>
             ) : (
               activeModels.slice(0, 2).map((item, idx) => {
                 const share = totalModelTokens > 0 ? item.totalTokens / totalModelTokens : 1;

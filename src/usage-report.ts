@@ -3,7 +3,9 @@ import {
   buildAvailableEnvironments,
   buildPeriodEnvironmentBreakdown,
   calculateLockedEventUsd,
+  collectConflictingEmailsFromEvents,
   formatLocalDate,
+  matchesUsageAccountFilter,
   type EnvAggregateCounters,
 } from './usage-aggregate.js';
 import { matchPricingKeys, priceStatus, type ApiPricing, type ApiPricingEntry } from './pricing.js';
@@ -14,7 +16,14 @@ import {
   normalizeThinkingEffort,
   type ThinkingEffortLevel,
 } from './model-identity.js';
-import { WeightedSpeedTracker } from './usage-speed.js';
+import {
+  WeightedSpeedTracker,
+  finalizeHourlyTrendBuckets,
+  formatCustomRangeCacheKey,
+  resolveLocalHourBucket,
+  resolveLocalPeriodBounds,
+  startOfLocalDayOffset,
+} from './usage-speed.js';
 import {
   normalizeEventEnvironment,
   resolveDatabaseModelFullName,
@@ -127,17 +136,21 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
 
   const selectedEnvId = environmentId && environmentId.trim() ? environmentId.trim() : 'all';
   const selectedAccountId = accountId && accountId.trim() ? accountId.trim() : 'all';
+  const selectedIsEmailForm = selectedAccountId !== 'all' && selectedAccountId !== 'unattributed' && selectedAccountId.includes('@');
+  const knownFromMap = [...accountMap.values()].filter(a => a.type === 'account');
+  const conflictingEmails = collectConflictingEmailsFromEvents(allEvents, knownFromMap);
   const targetAccountOpt = selectedAccountId !== 'all' ? accountMap.get(selectedAccountId) : undefined;
-  const targetEmail =
+  const rawTargetEmail =
     targetAccountOpt?.email?.toLowerCase() ??
-    (selectedAccountId.includes('@') ? selectedAccountId.toLowerCase() : '');
-  const matchesAccount = (ev: GenerationEvent): boolean => {
-    if (selectedAccountId === 'all') return true;
-    if (selectedAccountId === 'unattributed') return !ev.account_id && !ev.account_email;
-    if (ev.account_id && ev.account_id === selectedAccountId) return true;
-    if (targetEmail && ev.account_email && ev.account_email.toLowerCase() === targetEmail) return true;
-    return false;
-  };
+    (selectedIsEmailForm ? selectedAccountId.toLowerCase() : '');
+  const targetEmail = !selectedIsEmailForm && rawTargetEmail && conflictingEmails.has(rawTargetEmail) ? '' : rawTargetEmail;
+  const matchesAccount = (ev: GenerationEvent): boolean =>
+    matchesUsageAccountFilter(
+      ev.account_id,
+      typeof ev.account_email === 'string' ? ev.account_email.trim().toLowerCase() : '',
+      selectedAccountId,
+      targetEmail,
+    );
   const matchesEnv = (ev: GenerationEvent): boolean =>
     selectedEnvId === 'all' || normalizeEventEnvironment(ev).id === selectedEnvId;
 
@@ -163,20 +176,14 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
         (a, b) => a.timestamp_seconds - b.timestamp_seconds || compareAscii(a.event_key ?? '', b.event_key ?? '')
       );
   const anchorMs = Number.isFinite(now) && now > 0 ? now * 1000 : Date.now();
-  const todayDate = new Date(anchorMs);
-  todayDate.setHours(0, 0, 0, 0);
-  const todayStart = Math.floor(todayDate.getTime() / 1000);
-  const tomorrowDate = new Date(todayDate); tomorrowDate.setDate(tomorrowDate.getDate() + 1);
-  const tomorrowStart = Math.floor(tomorrowDate.getTime() / 1000);
-
-  // 7天与30天采用本地自然日零点边界，确保总量与每日趋势 100% 对账
-  const sevenDaysDate = new Date(todayDate);
-  sevenDaysDate.setDate(sevenDaysDate.getDate() - 6);
-  const sevenDaysStart = Math.floor(sevenDaysDate.getTime() / 1000);
-
-  const thirtyDaysDate = new Date(todayDate);
-  thirtyDaysDate.setDate(thirtyDaysDate.getDate() - 29);
-  const thirtyDaysStart = Math.floor(thirtyDaysDate.getTime() / 1000);
+  const {
+    todayDate,
+    todayStart,
+    tomorrowStart,
+    sevenDaysStart,
+    thirtyDaysDate,
+    thirtyDaysStart,
+  } = resolveLocalPeriodBounds(anchorMs);
 
   type ModelStatsBucket = {
     model: string;
@@ -309,14 +316,15 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
   const thirtyDaysBucket = makePeriodBucket();
   const customBucket = customRange ? makePeriodBucket() : null;
 
-  const hourlyMap = new Map<string, HourlyTokenUsage>();
+  const hourlyMap = new Map<number, { hourStartSec: number; baseHourStr: string; offsetSuffix: string; bucket: HourlyTokenUsage }>();
   const dailyMap = new Map<string, DailyTokenUsage>();
   const customDailyMap = customRange ? new Map<string, DailyTokenUsage>() : null;
   const customHourlyEnabled = Boolean(customRange && (customRange.isSingleDay || customRange.useHourly));
-  const customHourlyMap = customHourlyEnabled ? new Map<string, HourlyTokenUsage>() : null;
+  const customHourlyMap = customHourlyEnabled
+    ? new Map<number, { hourStartSec: number; baseHourStr: string; offsetSuffix: string; bucket: HourlyTokenUsage }>()
+    : null;
   let earliestStartDate = new Date(thirtyDaysDate);
-  const maxBackfillDate = new Date(todayDate);
-  maxBackfillDate.setDate(maxBackfillDate.getDate() - 365);
+  const maxBackfillDate = startOfLocalDayOffset(anchorMs, -365);
   let capturedEarliestPositive = false;
   let unknownTimeRecords = 0;
   let unknownTimeTokens = 0;
@@ -359,8 +367,9 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
     emailToAccountKey = new Map<string, string>();
     for (const [k, opt] of accountMap.entries()) {
       effectiveAccountMap.set(k, { ...opt, total_tokens: 0, request_count: 0 });
-      if (k !== 'all' && opt.email) {
-        emailToAccountKey.set(opt.email.toLowerCase(), k);
+      const em = typeof opt.email === 'string' ? opt.email.trim().toLowerCase() : '';
+      if (k !== 'all' && em && !conflictingEmails.has(em)) {
+        emailToAccountKey.set(em, k);
       }
     }
     if (!effectiveAccountMap.has('all')) {
@@ -388,30 +397,53 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
         effectiveUnattributedRequests++;
         effectiveUnattributedTokens += ev.total_tokens;
       } else {
+        const evAccId = typeof ev.account_id === 'string' && ev.account_id.trim() ? ev.account_id.trim() : '';
+        const evEmailLower = typeof ev.account_email === 'string' && ev.account_email.trim() ? ev.account_email.trim().toLowerCase() : '';
         let targetKey: string | null = null;
-        if (ev.account_id && effectiveAccountMap.has(ev.account_id)) {
-          targetKey = ev.account_id;
-        } else if (ev.account_email && emailToAccountKey) {
-          targetKey = emailToAccountKey.get(ev.account_email.toLowerCase()) ?? null;
-        }
-        if (!targetKey) {
-          const newKey = ev.account_id || ev.account_email!;
-          effectiveAccountMap.set(newKey, {
-            id: newKey,
-            label: ev.account_email || ev.account_id!,
-            email: ev.account_email,
-            type: 'account',
-            total_tokens: 0,
-            request_count: 0,
-          });
-          if (ev.account_email && emailToAccountKey) {
-            emailToAccountKey.set(ev.account_email.toLowerCase(), newKey);
+        if (evAccId) {
+          if (effectiveAccountMap.has(evAccId)) {
+            targetKey = evAccId;
+          } else {
+            effectiveAccountMap.set(evAccId, {
+              id: evAccId,
+              label: ev.account_email || evAccId,
+              email: ev.account_email,
+              type: 'account',
+              total_tokens: 0,
+              request_count: 0,
+            });
+            if (evEmailLower && emailToAccountKey && !conflictingEmails.has(evEmailLower)) {
+              emailToAccountKey.set(evEmailLower, evAccId);
+            }
+            targetKey = evAccId;
           }
-          targetKey = newKey;
+        } else if (evEmailLower) {
+          if (emailToAccountKey && !conflictingEmails.has(evEmailLower)) {
+            targetKey = emailToAccountKey.get(evEmailLower) ?? null;
+          }
+          if (!targetKey) {
+            const newKey = ev.account_email!;
+            if (!effectiveAccountMap.has(newKey)) {
+              effectiveAccountMap.set(newKey, {
+                id: newKey,
+                label: ev.account_email!,
+                email: ev.account_email,
+                type: 'account',
+                total_tokens: 0,
+                request_count: 0,
+              });
+            }
+            if (emailToAccountKey && !conflictingEmails.has(evEmailLower)) {
+              emailToAccountKey.set(evEmailLower, newKey);
+            }
+            targetKey = newKey;
+          }
         }
-        const item = effectiveAccountMap.get(targetKey)!;
-        item.total_tokens = (item.total_tokens ?? 0) + ev.total_tokens;
-        item.request_count = (item.request_count ?? 0) + 1;
+        if (targetKey) {
+          const item = effectiveAccountMap.get(targetKey)!;
+          item.total_tokens = (item.total_tokens ?? 0) + ev.total_tokens;
+          item.request_count = (item.request_count ?? 0) + 1;
+        }
       }
     }
     // 非当前选定环境（被 environmentId 筛选排除）且符合当前账号的事件：只读补齐环境分布计数，不触发 rateLocks 写副作用
@@ -422,15 +454,18 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
 
   const modelNameCache = new Map<string, string>();
   const modelEffortCache = new Map<string, ThinkingEffortLevel | undefined>();
-  const quarterDateCache = new Map<number, { dateStr: string; hourStr: string }>();
-  const resolveLocalDateParts = (tsSec: number): { dateStr: string; hourStr: string } => {
+  const quarterDateCache = new Map<number, { dateStr: string; hourStr: string; hourStartSec: number; offsetSuffix: string }>();
+  const resolveLocalDateParts = (tsSec: number): { dateStr: string; hourStr: string; hourStartSec: number; offsetSuffix: string } => {
     const bucket = Math.floor(tsSec / 900);
     const hit = quarterDateCache.get(bucket);
     if (hit) return hit;
-    const d = new Date(tsSec * 1000);
-    const dateStr = formatLocalDate(d);
-    const hourStr = `${dateStr} ${String(d.getHours()).padStart(2, '0')}:00`;
-    const next = { dateStr, hourStr };
+    const parts = resolveLocalHourBucket(tsSec);
+    const next = {
+      dateStr: parts.dateStr,
+      hourStr: parts.baseHourStr,
+      hourStartSec: parts.hourStartSec,
+      offsetSuffix: parts.offsetSuffix,
+    };
     if (quarterDateCache.size >= 32_768) {
       const oldest = quarterDateCache.keys().next().value;
       if (oldest !== undefined) quarterDateCache.delete(oldest);
@@ -477,7 +512,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       continue;
     }
 
-    const { dateStr, hourStr } = resolveLocalDateParts(ts);
+    const { dateStr, hourStr, hourStartSec, offsetSuffix } = resolveLocalDateParts(ts);
     const addDailyTrend = (map: Map<string, DailyTokenUsage>) => {
       let dEntry = map.get(dateStr);
       if (!dEntry) {
@@ -498,19 +533,25 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       dEntry.total_tokens += ev.total_tokens;
       dEntry.request_count++;
     };
-    const addHourlyTrend = (map: Map<string, HourlyTokenUsage>) => {
-      let hEntry = map.get(hourStr);
-      if (!hEntry) {
-        hEntry = {
-          hour: hourStr,
-          input_tokens: 0,
-          output_tokens: 0,
-          cached_tokens: 0,
-          total_tokens: 0,
-          request_count: 0,
+    const addHourlyTrend = (map: Map<number, { hourStartSec: number; baseHourStr: string; offsetSuffix: string; bucket: HourlyTokenUsage }>) => {
+      let entry = map.get(hourStartSec);
+      if (!entry) {
+        entry = {
+          hourStartSec,
+          baseHourStr: hourStr,
+          offsetSuffix,
+          bucket: {
+            hour: hourStr,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            total_tokens: 0,
+            request_count: 0,
+          },
         };
-        map.set(hourStr, hEntry);
+        map.set(hourStartSec, entry);
       }
+      const hEntry = entry.bucket;
       hEntry.input_tokens += ev.input_tokens;
       hEntry.output_tokens += ev.output_tokens;
       hEntry.cached_tokens += ev.cached_tokens;
@@ -528,8 +569,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
     if (ts < tomorrowStart) {
       if (!capturedEarliestPositive) {
         capturedEarliestPositive = true;
-        const evDay = new Date(ts * 1000);
-        evDay.setHours(0, 0, 0, 0);
+        const evDay = startOfLocalDayOffset(ts * 1000, 0);
         const clamped = evDay < maxBackfillDate ? maxBackfillDate : evDay;
         if (clamped < earliestStartDate) earliestStartDate = clamped;
       }
@@ -549,7 +589,11 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
   }
 
   // 连续自然日零值补齐（至少覆盖近 30 天，至多回溯 365 天）
-  for (let cur = new Date(earliestStartDate); cur <= todayDate; cur.setDate(cur.getDate() + 1)) {
+  for (
+    let cur = new Date(earliestStartDate.getFullYear(), earliestStartDate.getMonth(), earliestStartDate.getDate(), 0, 0, 0, 0);
+    cur <= todayDate;
+    cur = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1, 0, 0, 0, 0)
+  ) {
     const curStr = formatLocalDate(cur);
     if (!dailyMap.has(curStr)) {
       dailyMap.set(curStr, {
@@ -564,8 +608,8 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
   }
   if (customRange && customDailyMap && customRange.dayCount <= 366) {
     const [sy, sm, sd] = customRange.startDate.split('-').map(Number);
-    const cur = new Date(sy!, sm! - 1, sd!, 0, 0, 0, 0);
     for (let i = 0; i < customRange.dayCount; i++) {
+      const cur = new Date(sy!, sm! - 1, sd! + i, 0, 0, 0, 0);
       const curStr = formatLocalDate(cur);
       if (!customDailyMap.has(curStr)) {
         customDailyMap.set(curStr, {
@@ -577,7 +621,6 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
           request_count: 0,
         });
       }
-      cur.setDate(cur.getDate() + 1);
     }
   }
   if (customRange?.isExactTimestamp && customRange.useHourly && customHourlyMap) {
@@ -587,16 +630,20 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
     const maxSlots = 48;
     const maxSteps = maxSlots * 4 + 4;
     for (let ts = firstBucketSec, step = 0; ts <= lastAllowedSec && customHourlyMap.size < maxSlots && step < maxSteps; ts += 900, step++) {
-      const d = new Date(ts * 1000);
-      const key = `${formatLocalDate(d)} ${String(d.getHours()).padStart(2, '0')}:00`;
-      if (!customHourlyMap.has(key)) {
-        customHourlyMap.set(key, {
-          hour: key,
-          input_tokens: 0,
-          output_tokens: 0,
-          cached_tokens: 0,
-          total_tokens: 0,
-          request_count: 0,
+      const { hourStr, hourStartSec, offsetSuffix } = resolveLocalDateParts(ts);
+      if (!customHourlyMap.has(hourStartSec)) {
+        customHourlyMap.set(hourStartSec, {
+          hourStartSec,
+          baseHourStr: hourStr,
+          offsetSuffix,
+          bucket: {
+            hour: hourStr,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            total_tokens: 0,
+            request_count: 0,
+          },
         });
       }
     }
@@ -763,13 +810,13 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       custom: customPeriod,
       custom_range: customRange,
       custom_daily_trends: customDailyMap ? [...customDailyMap.values()].sort((a, b) => compareAscii(a.date, b.date)) : [],
-      ...(customHourlyEnabled && customHourlyMap ? { custom_hourly: [...customHourlyMap.values()].sort((a, b) => compareAscii(a.hour, b.hour)) } : {}),
+      ...(customHourlyEnabled && customHourlyMap ? { custom_hourly: finalizeHourlyTrendBuckets(customHourlyMap.values()) } : {}),
     } : {}),
     unattributed_requests: effectiveUnattributedRequests,
     unattributed_tokens: effectiveUnattributedTokens,
     historical_amount_receipts: { unmatchedCount: unmatchedReceiptCount, unmatchedUsd: unmatchedReceiptUsd },
     daily_trends: [...dailyMap.values()].sort((a, b) => compareAscii(a.date, b.date)),
-    today_hourly: [...hourlyMap.values()].sort((a, b) => compareAscii(a.hour, b.hour)),
+    today_hourly: finalizeHourlyTrendBuckets(hourlyMap.values()),
     available_accounts: [...effectiveAccountMap.values()],
     selected_account_id: selectedAccountId,
     available_environments: availableEnvironments,
@@ -800,7 +847,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       const hash = createHash('sha256');
       hash.update(`account:${accKey}\n`);
       if (selectedEnvId !== 'all') hash.update(`env:${selectedEnvId}\n`);
-      if (customRange) hash.update(`custom:${customRange.startDate}:${customRange.endDate}\n`);
+      if (customRange) hash.update(`${formatCustomRangeCacheKey(customRange)}\n`);
       if (precomputedEventsDigest) {
         hash.update(`events-digest:${precomputedEventsDigest}\n`);
       } else {

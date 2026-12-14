@@ -40,18 +40,23 @@ export async function handleAccountsWriteCommand(
     return 'replied';
   }
 
-  if (command === 'account_import_cockpit') {
-    const res = await ctx.accountsManager.importAccountsFromCockpit(
-      ctx.homeDir,
-      parsed.paths ?? parsed.files
-    );
-    if (res.imported + res.updated > 0) {
+  if (command === 'account_import_local_scan' || command === 'account_import_cockpit') {
+    const dryRun = parsed.dryRun === true;
+    const customPaths = parsed.paths !== undefined ? parsed.paths : parsed.files;
+    const scanToken = parsed.scanToken !== undefined ? String(parsed.scanToken ?? '') : undefined;
+    const res = await ctx.accountsManager.importAccountsFromLocalScan(ctx.homeDir, {
+      customPaths,
+      dryRun,
+      ...(scanToken !== undefined ? { scanToken } : {}),
+    });
+    if (!dryRun && res.imported + res.updated > 0) {
       await ctx.syncActiveAccountToUsageManager(true).catch(() => {});
     }
     reply({
       ok: true,
       found: res.found,
-      searchedPaths: res.searchedPaths,
+      displayPaths: res.displayPaths,
+      ...(res.scanToken ? { scanToken: res.scanToken } : {}),
       imported: res.imported,
       updated: res.updated,
       skipped: res.skipped,
@@ -61,13 +66,29 @@ export async function handleAccountsWriteCommand(
   }
 
   if (command === 'account_export_backup') {
-    const res = await ctx.accountsManager.exportAccountsBackup(String(parsed.path ?? ''), parsed.confirmed === true);
+    let accountIds: string[] | undefined;
+    if (parsed.accountIds !== undefined) {
+      if (!Array.isArray(parsed.accountIds) || parsed.accountIds.some((id: unknown) => typeof id !== 'string')) {
+        throw new Error(bt('accounts.export.err.no_accounts'));
+      }
+      accountIds = parsed.accountIds;
+    }
+    const res = await ctx.accountsManager.exportAccountsBackup(
+      String(parsed.path ?? ''),
+      parsed.confirmed === true,
+      accountIds
+    );
     reply({ ok: true, path: res.path, count: res.count });
     return 'replied';
   }
 
   if (command === 'account_upsert') {
-    const acc = await ctx.accountsManager.upsertAccount(parsed.data ?? parsed.account ?? parsed);
+    let payload: unknown = parsed.data ?? parsed.account;
+    if (payload === undefined) {
+      const { command: _cmd, id: _rpcId, requestId: _reqId, idempotencyKey: _ik, authToken: _at, ...rest } = parsed;
+      payload = rest;
+    }
+    const acc = await ctx.accountsManager.upsertAccount(payload);
     const identity = await ctx.resolveActiveIdentityForIpc();
     const isActive = ctx.isIdentityActiveAccount(identity, acc);
     reply({
@@ -107,9 +128,31 @@ export async function handleAccountsWriteCommand(
       ? (await ctx.accountsManager.loadIndex().catch(() => null))?.accounts.find(item => item.id === deleteId)
       : undefined;
     const deletedEmail = existingAccount?.email ?? indexSummary?.email ?? null;
+    // H-34: Ensure any pending rollback referencing this account is safely converged (or block deletion).
+    await ctx.switchService.guardAccountDeletion(deleteId);
+    // 03: Persist recovery-purge intent durably BEFORE deleting the account so a crash immediately
+    // after deletion still replays cleanup on restart; abort deletion if intent cannot be persisted.
+    await ctx.switchService.preparePendingRecoveryPurge({ id: deleteId, email: deletedEmail });
     await ctx.accountsManager.deleteAccount(deleteId);
-    await ctx.switchService.purgeRecoveryForDeletedAccount({ id: deleteId, email: deletedEmail }).catch(() => {});
-    reply({ ok: true });
+    const purgeResult = await ctx.switchService
+      .purgeRecoveryForDeletedAccount({ id: deleteId, email: deletedEmail })
+      .catch(() => ({ cleared: false, pending: true, reason: 'write_failed' as const }));
+    const purgeStatus = purgeResult.pending
+      ? 'pending'
+      : purgeResult.cleared
+        ? 'cleared'
+        : 'not_needed';
+    reply({
+      ok: true,
+      accountDeleted: true,
+      recoveryPurge: {
+        status: purgeStatus,
+        cleared: purgeResult.cleared,
+        pending: purgeResult.pending,
+        reason: purgeResult.reason,
+        ...(purgeResult.pending ? { message: bt('accounts.delete.recovery_purge_pending') } : {}),
+      },
+    });
     return 'replied';
   }
 
@@ -134,6 +177,9 @@ export async function handleAccountsWriteCommand(
 
   if (command === 'account_switch') {
     const targetId = String(parsed.id || '');
+    if (parsed.preflightToken !== undefined) {
+      await ctx.switchService.consumeAndVerifyPreflightToken(String(parsed.preflightToken ?? ''), targetId);
+    }
     if (parsed.autoRefreshToken === true && targetId) {
       const existing = await ctx.accountsManager.getAccount(targetId);
       if (existing && !existing.disabled && !existing.validation_blocked && existing.token?.refresh_token) {
@@ -186,9 +232,12 @@ export async function handleAccountsWriteCommand(
 
   if (command === 'account_add_token_start') {
     const refreshToken = String(parsed.refreshToken || '');
-    const taskId = ctx.tasks.begin('account-add', bt('main.task.account_add_title'), async (signal, _progress, _commit) => {
+    const taskId = ctx.tasks.begin('account-add', bt('main.task.account_add_title'), async (signal, _progress, commit) => {
       signal.throwIfAborted();
-      const acc = await ctx.accountsManager.addAccountWithRefreshToken(refreshToken);
+      const acc = await ctx.accountsManager.addAccountWithRefreshToken(refreshToken, undefined, {
+        signal,
+        beforeCommit: commit,
+      });
       return { ok: true, message: bt('main.task.account_add_done', { email: acc.email }) };
     });
     reply({ ok: true, taskId });

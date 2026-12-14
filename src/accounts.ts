@@ -28,18 +28,22 @@ import {
 } from './account-keychain.js';
 import {
   defaultGravityBoxStateDir,
+  isOwnedByCurrentUser,
   pathsEqual,
   unlinkWithRetry,
 } from './platform/index.js';
 import {
-  parseExplicitExpiryTimestamp,
   readLocalSessionCredentialsFromHost,
+  type LocalSessionIdentityConflict,
 } from './account-session-reader.js';
 import {
   importAccountsFromJsonWithHost,
   importAccountsFromCockpitWithHost,
+  importAccountsFromLocalScanWithHost,
   exportAccountsBackupWithHost,
+  readSafeLocalFile,
   type AccountBackupHost,
+  type LocalAccountScanImportResult,
 } from './account-backup.js';
 import {
   CloudQuotaAuthorityError,
@@ -73,8 +77,6 @@ import {
   computeAccountRemaining,
   computeAccountRevision,
   computeStandbyRefreshStatus,
-  endpointHost,
-  endpointPriority,
   evaluateStandbyCandidate,
   familyLabel,
   formatResetCountdown,
@@ -85,6 +87,7 @@ import {
   localizeStoredQuotaError,
   modelQuotaFromNormalized,
   normalizedModelFromStored,
+  parseExplicitExpiryTimestamp,
   pickNextReset,
   projectAccountForIpc,
   quotaSnapshotForRevision,
@@ -142,8 +145,6 @@ export {
   CodedAccountError,
   computeAccountRevision,
   computeStandbyRefreshStatus,
-  endpointHost,
-  endpointPriority,
   evaluateStandbyCandidate,
   familyLabel,
   formatResetCountdown,
@@ -218,9 +219,9 @@ export class AccountsManager {
   private inFlightIdentityProbe: Promise<LiveLanguageServerStatus | null> | null = null;
   private inFlightForceProbe: Promise<LiveLanguageServerStatus | null> | null = null;
   private probeLiveOnceOverride?: typeof probeLiveLanguageServerOnce;
-  private indexCache: { mtimeMs: number; size: number; index: AccountIndex } | null = null;
+  private indexCache: { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; index: AccountIndex } | null = null;
   private configStaleCache: { raw: string; refreshMinutes: number; staleSeconds: number } | null = null;
-  private accountCache = new Map<string, { mtimeMs: number; size: number; account: Account; digest: string; revision: string }>();
+  private accountCache = new Map<string, { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; account: Account; digest: string; revision: string }>();
   private accountFileDigests = new WeakMap<Account, string>();
   private refreshSaveMeta = new WeakMap<Account, { expectedRefreshToken: string; isRefreshUpdate: boolean }>();
   private onLiveQuotaObserved?: (event: LiveQuotaObservedEvent) => void;
@@ -312,26 +313,21 @@ export class AccountsManager {
   /**
    * 删除标记（tombstone）：账号删除成功后记录 id+email。
    * 作用：崩溃/外部同步/异常残留把账号文件写回目录时，reconcile 不得把它当成“孤儿文件自愈”复活。
-   * 用户显式重新添加/保存同一账号时清除标记。
+   * 仅在文件确实不存在（ENOENT）时返回空数组；任何 I/O 或解析错误均上抛以阻止复活已删账号。
    */
   private async loadTombstones(): Promise<{ id: string; email: string; at: number }[]> {
+    let raw: string;
     try {
-      const parsed = JSON.parse(await readFile(this.tombstonesPath, 'utf8'));
-      return Array.isArray(parsed)
-        ? parsed.filter((item: any) => item && typeof item.id === 'string' && typeof item.email === 'string')
-        : [];
-    } catch {
-      return [];
+      raw = await readFile(this.tombstonesPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
     }
-  }
-
-  private async clearTombstones(id?: string | null, email?: string | null): Promise<void> {
-    if (!id && !email) return;
-    const list = await this.loadTombstones();
-    if (list.length === 0) return;
-    const key = (email || '').toLowerCase();
-    const next = list.filter(item => item.id !== id && (!key || item.email.toLowerCase() !== key));
-    if (next.length !== list.length) await atomicJson(this.tombstonesPath, next);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      throw new Error('Invalid accounts-deleted.json format');
+    }
+    return parsed.filter((item: any) => item && typeof item.id === 'string' && typeof item.email === 'string');
   }
 
   async init(): Promise<void> {
@@ -342,50 +338,82 @@ export class AccountsManager {
       });
     }
     await this.dirReadyPromise;
-    const journal = join(this.stateDir, 'account-delete-commit.json');
-    let hasJournal = false;
-    try {
-      await lstat(journal);
-      hasJournal = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-    if (hasJournal) {
-      await this.withWriteLock(async () => {
-        let changes: { path: string }[];
-        try { changes = JSON.parse(await readFile(journal, 'utf8')).changes; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
-        const accountPaths = (await readdir(this.accountsDir)).filter(name => /^[a-zA-Z0-9_-]+\.json$/.test(name)).map(name => join(this.accountsDir, name));
-        for (const change of changes ?? []) {
-          if (typeof change.path !== 'string') continue;
-          const base = basename(change.path.replaceAll('\\', '/'));
-          if (/^[a-zA-Z0-9_-]+\.json$/.test(base) && pathsEqual(change.path, join(this.accountsDir, base))) {
-            accountPaths.push(change.path);
+    for (const journalName of ['account-delete-commit.json', 'account-import-commit.json']) {
+      const journal = join(this.stateDir, journalName);
+      let hasJournal = false;
+      try {
+        await lstat(journal);
+        hasJournal = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      if (hasJournal) {
+        await this.withWriteLock(async () => {
+          let changes: { path: string }[];
+          try { changes = JSON.parse(await readFile(journal, 'utf8')).changes; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+          const accountPaths = (await readdir(this.accountsDir)).filter(name => /^[a-zA-Z0-9_-]+\.json$/.test(name)).map(name => join(this.accountsDir, name));
+          for (const change of changes ?? []) {
+            if (typeof change.path !== 'string') continue;
+            const base = basename(change.path.replaceAll('\\', '/'));
+            if (/^[a-zA-Z0-9_-]+\.json$/.test(base) && pathsEqual(change.path, join(this.accountsDir, base))) {
+              accountPaths.push(change.path);
+            }
           }
-        }
-        await recoverFileSet(journal, [this.indexPath, this.tombstonesPath, ...accountPaths]);
-        this.indexCache = null;
-        this.accountCache.clear();
-        this.reconciled = false;
-      });
+          await recoverFileSet(journal, [this.indexPath, this.tombstonesPath, ...accountPaths]);
+          this.indexCache = null;
+          this.accountCache.clear();
+          this.reconciled = false;
+        });
+      }
     }
     if (!this.reconciled) {
-      this.reconciled = true;
-      await this.reconcileIndex().catch(() => {});
+      // H-31: Only mark reconciled = true after reconcileIndex actually completes cleanly;
+      // use a re-entrancy guard while running so recursive loadIndex() calls don't loop.
+      if (!this.reconciling) {
+        this.reconciling = true;
+        try {
+          const ok = await this.reconcileIndex();
+          if (ok) this.reconciled = true;
+        } catch {
+          // Keep reconciled = false so next init() retries once I/O recovers.
+        } finally {
+          this.reconciling = false;
+        }
+      }
     }
   }
+
+  private reconciling = false;
 
   /**
    * accounts/ 是事实来源，accounts.json 只是可重建的索引：进程可能在"账号文件已写、
    * 索引未写"之间崩溃，而 loadIndex() 对语法合法的旧索引不会自动 rebuild，
    * 该账号就会永久不出现在列表里。启动时对齐一次目录与索引即可自愈。
    */
-  private async reconcileIndex(): Promise<void> {
+  private async reconcileIndex(): Promise<boolean> {
     const index = await this.loadIndex();
-    const names = (await readdir(this.accountsDir).catch(() => [] as string[])).filter(name => name.endsWith('.json'));
+    let rawNames: string[];
+    try {
+      rawNames = await readdir(this.accountsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        rawNames = [];
+      } else {
+        // H-31: Directory unreadable (EACCES/EIO) — never rewrite a healthy index to empty.
+        return false;
+      }
+    }
+    const names = rawNames.filter(name => name.endsWith('.json'));
     const files = new Set(names.map(name => name.slice(0, -5)));
     const ids = new Set(index.accounts.map(account => account.id));
-    const tombstones = await this.loadTombstones();
+    let tombstones: { id: string; email: string; at: number }[];
+    try {
+      tombstones = await this.loadTombstones();
+    } catch {
+      // H-28: Tombstones unreadable — skip reconciliation so deleted accounts cannot be resurrected.
+      return false;
+    }
     const tombIds = new Set(tombstones.map(item => item.id));
     const tombEmails = new Set(tombstones.map(item => item.email.toLowerCase()));
     let dirty = files.size !== ids.size;
@@ -398,7 +426,13 @@ export class AccountsManager {
     }
     if (!dirty) {
       for (const summary of index.accounts) {
-        const entry = await this.peekAccountEntry(summary.id);
+        let entry;
+        try {
+          entry = await this.peekAccountEntry(summary.id);
+        } catch {
+          // Transient single-file read error — do not treat as missing/dirty.
+          return false;
+        }
         if (!entry) {
           dirty = true;
           break;
@@ -415,6 +449,7 @@ export class AccountsManager {
       }
     }
     if (dirty) await this.rebuildIndex();
+    return true;
   }
 
   async loadIndex(): Promise<AccountIndex> {
@@ -431,10 +466,25 @@ export class AccountsManager {
     }
     try {
       const st = await lstat(this.indexPath);
-      if (this.indexCache && this.indexCache.mtimeMs === st.mtimeMs && this.indexCache.size === st.size) {
+      if (!st.isFile() || st.isSymbolicLink() || !isOwnedByCurrentUser(st)) {
+        throw new Error('unsafe_index_file');
+      }
+      if (
+        this.indexCache &&
+        this.indexCache.dev === st.dev &&
+        this.indexCache.ino === st.ino &&
+        this.indexCache.mtimeMs === st.mtimeMs &&
+        this.indexCache.ctimeMs === st.ctimeMs &&
+        this.indexCache.size === st.size
+      ) {
         return structuredClone(this.indexCache.index);
       }
-      const raw = await readFile(this.indexPath);
+      const raw = await readSafeLocalFile(
+        this.indexPath,
+        10 * 1024 * 1024,
+        { dev: st.dev, ino: st.ino },
+        { allowFallbackWhenHelperMissing: true }
+      );
       const sanitized = sanitizeJsonString(raw);
       if (sanitized.trim()) {
         const parsed = JSON.parse(sanitized);
@@ -455,7 +505,7 @@ export class AccountsManager {
             current_ide_account_id: parsed.current_ide_account_id ?? null,
             current_vscode_account_id: parsed.current_vscode_account_id ?? null,
           };
-          this.indexCache = { mtimeMs: st.mtimeMs, size: st.size, index: structuredClone(result) };
+          this.indexCache = { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, index: structuredClone(result) };
           return result;
         }
       }
@@ -479,7 +529,22 @@ export class AccountsManager {
     return this.withWriteLock(async () => {
       let previous: Partial<AccountIndex> = {};
       try { previous = JSON.parse(await readFile(this.indexPath, 'utf8')); } catch {}
-      const files = await readdir(this.accountsDir).catch(() => []);
+      const previousById = new Map<string, AccountSummary>(
+        (Array.isArray(previous.accounts) ? previous.accounts : [])
+          .filter((a): a is AccountSummary => Boolean(a && typeof a.id === 'string'))
+          .map(a => [a.id, a])
+      );
+      let files: string[];
+      try {
+        files = await readdir(this.accountsDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          files = [];
+        } else {
+          // H-31: Refuse to overwrite accounts.json when accounts/ cannot be enumerated.
+          throw error;
+        }
+      }
       const summaries: AccountSummary[] = [];
       const tombstones = await this.loadTombstones();
       const tombIds = new Set(tombstones.map(item => item.id));
@@ -487,8 +552,14 @@ export class AccountsManager {
 
       for (const file of files) {
         if (!file.endsWith('.json')) continue;
+        const idFromFile = file.slice(0, -5);
         try {
-          const raw = await readFile(join(this.accountsDir, file));
+          const raw = await readSafeLocalFile(
+            join(this.accountsDir, file),
+            2 * 1024 * 1024,
+            undefined,
+            { allowFallbackWhenHelperMissing: true }
+          );
           const acc = JSON.parse(sanitizeJsonString(raw)) as Account;
           if (acc && acc.id && (tombIds.has(acc.id) || tombEmails.has(String(acc.email || '').toLowerCase()))) {
             // 已删除账号的残留文件：清理而不是复活。
@@ -514,19 +585,34 @@ export class AccountsManager {
               quota_last_updated: acc.quota?.last_updated ?? 0,
             });
           }
-        } catch {
-          // ignore corrupted single account file
+        } catch (err) {
+          // H-31: If a single file suffered a transient read failure (not corrupt JSON), retain its prior summary.
+          const isParseError = err instanceof SyntaxError;
+          if (!isParseError && previousById.has(idFromFile) && !tombIds.has(idFromFile)) {
+            const prevSummary = previousById.get(idFromFile)!;
+            if (!tombEmails.has(String(prevSummary.email || '').toLowerCase())) {
+              summaries.push(prevSummary);
+            }
+          }
         }
       }
 
-      // Sort by last_used desc
+      // Sort by existing order first, then last_used desc; deduplicate by normalized email (keeping existing index ID first).
       const order = new Map((Array.isArray(previous.accounts) ? previous.accounts : []).map((a, i) => [a.id, i]));
       summaries.sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity) || (b.last_used ?? 0) - (a.last_used ?? 0));
+      const seenEmails = new Set<string>();
+      const dedupedSummaries: AccountSummary[] = [];
+      for (const s of summaries) {
+        const emailKey = String(s.email || '').trim().toLowerCase();
+        if (emailKey && seenEmails.has(emailKey)) continue;
+        if (emailKey) seenEmails.add(emailKey);
+        dedupedSummaries.push(s);
+      }
       const index: AccountIndex = {
         ...previous,
         version: '2.0',
-        accounts: summaries,
-        current_account_id: summaries.some(a => a.id === previous.current_account_id) ? previous.current_account_id! : summaries[0]?.id ?? null,
+        accounts: dedupedSummaries,
+        current_account_id: dedupedSummaries.some(a => a.id === previous.current_account_id) ? previous.current_account_id! : dedupedSummaries[0]?.id ?? null,
       };
       await atomicJson(this.indexPath, index);
       this.indexCache = null;
@@ -534,17 +620,35 @@ export class AccountsManager {
     });
   }
 
-  private async peekAccountEntry(id: string): Promise<{ account: Account; digest: string; revision: string } | null> {
+  private async peekAccountEntry(
+    id: string,
+    options?: { bypassCache?: boolean },
+  ): Promise<{ account: Account; digest: string; revision: string } | null> {
     await this.init();
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
     const filePath = join(this.accountsDir, `${id}.json`);
     try {
       const st = await lstat(filePath);
-      const cached = this.accountCache.get(id);
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      if (!st.isFile() || st.isSymbolicLink() || !isOwnedByCurrentUser(st)) {
+        throw new Error(bt('accounts.err.corrupt_file'));
+      }
+      const cached = options?.bypassCache ? undefined : this.accountCache.get(id);
+      if (
+        cached &&
+        cached.dev === st.dev &&
+        cached.ino === st.ino &&
+        cached.mtimeMs === st.mtimeMs &&
+        cached.ctimeMs === st.ctimeMs &&
+        cached.size === st.size
+      ) {
         return cached;
       }
-      const raw = await readFile(filePath);
+      const raw = await readSafeLocalFile(
+        filePath,
+        2 * 1024 * 1024,
+        { dev: st.dev, ino: st.ino },
+        { allowFallbackWhenHelperMissing: true }
+      );
       const acc = JSON.parse(sanitizeJsonString(raw)) as Account;
       if (!acc) return null;
       if (acc.quota_refresh_error && /双周期|dual window/i.test(acc.quota_refresh_error)) {
@@ -552,7 +656,7 @@ export class AccountsManager {
       }
       const digest = createHash('sha256').update(raw).digest('hex');
       const revision = computeAccountRevision(acc);
-      const entry = { mtimeMs: st.mtimeMs, size: st.size, account: acc, digest, revision };
+      const entry = { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, account: acc, digest, revision };
       this.accountCache.set(id, entry);
       return entry;
     } catch (error) {
@@ -562,8 +666,8 @@ export class AccountsManager {
     }
   }
 
-  async getAccount(id: string): Promise<Account | null> {
-    const entry = await this.peekAccountEntry(id);
+  async getAccount(id: string, options?: { bypassCache?: boolean }): Promise<Account | null> {
+    const entry = await this.peekAccountEntry(id, options);
     if (!entry) return null;
     const clone = structuredClone(entry.account);
     this.accountFileDigests.set(clone, entry.digest);
@@ -572,7 +676,12 @@ export class AccountsManager {
 
   async saveAccount(
     account: Account,
-    options?: { expectedRefreshToken?: string; expectedFileDigest?: string; isRefreshUpdate?: boolean }
+    options?: {
+      expectedRefreshToken?: string;
+      expectedFileDigest?: string;
+      isRefreshUpdate?: boolean;
+      outResult?: { savedAccount?: Account; quotaPreservedFromDisk?: boolean };
+    }
   ): Promise<void> {
     if (typeof account?.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(account.id)) throw new CodedAccountError('invalid_id', bt('accounts.err.invalid_id'));
     await this.init();
@@ -583,7 +692,8 @@ export class AccountsManager {
       const isRefreshUpdate = options?.isRefreshUpdate ?? meta?.isRefreshUpdate ?? false;
 
       const accountPath = join(this.accountsDir, `${account.id}.json`);
-      const diskAccount = await this.getAccount(account.id);
+      // H-29: Always read directly from disk inside write lock for authoritative conflict & digest checks.
+      const diskAccount = await this.getAccount(account.id, { bypassCache: true });
       const expectedFileDigest = options?.expectedFileDigest ?? this.accountFileDigests.get(account);
       const diskDigest = diskAccount ? this.accountFileDigests.get(diskAccount) : undefined;
       if (!isRefreshUpdate && expectedFileDigest && (!diskAccount || expectedFileDigest !== diskDigest)) throw new CodedAccountError('conflict_modified', bt('accounts.err.conflict_modified'));
@@ -599,7 +709,21 @@ export class AccountsManager {
       }
 
       let toSave: Account = account;
+      let quotaPreservedFromDisk = false;
       if (isRefreshUpdate && diskAccount) {
+        // H-37: Never let an older local refresh overwrite a newer already-persisted quota snapshot (e.g. from SSH).
+        const diskStamp = Number(diskAccount.quota?.last_updated ?? 0);
+        const incomingStamp = Number(account.quota?.last_updated ?? 0);
+        const diskHasModels = Boolean(diskAccount.quota && Array.isArray(diskAccount.quota.models) && diskAccount.quota.models.length > 0);
+        const incomingHasModels = Boolean(account.quota && Array.isArray(account.quota.models) && account.quota.models.length > 0);
+        const preserveNewerDiskQuota = Boolean(
+          diskHasModels &&
+          incomingHasModels &&
+          diskStamp > 0 &&
+          incomingStamp > 0 &&
+          incomingStamp < diskStamp
+        );
+        quotaPreservedFromDisk = preserveNewerDiskQuota;
         toSave = {
           ...diskAccount,
           name: diskAccount.name || account.name,
@@ -613,9 +737,11 @@ export class AccountsManager {
           disabled_at: diskAccount.disabled_at,
           protected_models: diskAccount.protected_models,
           created_at: diskAccount.created_at,
-          quota: account.quota,
-          quota_refresh_error: account.quota_refresh_error,
-          quota_refresh_error_code: account.quota_refresh_error_code ?? null,
+          quota: preserveNewerDiskQuota ? diskAccount.quota : account.quota,
+          quota_refresh_error: preserveNewerDiskQuota ? diskAccount.quota_refresh_error : account.quota_refresh_error,
+          quota_refresh_error_code: preserveNewerDiskQuota
+            ? (diskAccount.quota_refresh_error_code ?? null)
+            : (account.quota_refresh_error_code ?? null),
         };
       }
 
@@ -624,8 +750,18 @@ export class AccountsManager {
           insiders_quota_refresh_error: diskAccount.insiders_quota_refresh_error };
       }
 
-      // 显式保存/重新添加同一账号时撤销删除标记；刷新写入不得复活已删除账号。
-      if (!isRefreshUpdate) await this.clearTombstones(toSave.id, toSave.email);
+      // H-28: Check tombstones before committing; if clearing is needed, include tombstonesPath in the same atomic commitFileSet.
+      let nextTombstonesPayload: string | null = null;
+      if (!isRefreshUpdate) {
+        const tombList = await this.loadTombstones();
+        if (tombList.length > 0) {
+          const emailKey = (toSave.email || '').toLowerCase();
+          const filtered = tombList.filter(item => item.id !== toSave.id && (!emailKey || item.email.toLowerCase() !== emailKey));
+          if (filtered.length !== tombList.length) {
+            nextTombstonesPayload = JSON.stringify(filtered, null, 2) + '\n';
+          }
+        }
+      }
 
       // Update index summary
       const index = await this.loadIndex();
@@ -657,13 +793,31 @@ export class AccountsManager {
       if (!index.current_account_id) {
         index.current_account_id = toSave.id;
       }
-      // 成对原子写入账号文件与索引文件，杜绝两次独立落盘中间崩溃引起的索引不一致
-      await commitAccountAndIndex(accountPath, toSave, this.indexPath, index);
+      const serializedAccount = JSON.stringify(toSave, null, 2) + '\n';
+      if (nextTombstonesPayload !== null) {
+        await commitFileSet(
+          join(this.stateDir, 'account-import-commit.json'),
+          [
+            { path: accountPath, after: serializedAccount },
+            { path: this.tombstonesPath, after: nextTombstonesPayload },
+            { path: this.indexPath, after: JSON.stringify(index, null, 2) + '\n' },
+          ],
+          { rollbackOnFailure: true },
+        );
+      } else {
+        // 成对原子写入账号文件与索引文件，杜绝两次独立落盘中间崩溃引起的索引不一致
+        await commitAccountAndIndex(accountPath, toSave, this.indexPath, index);
+      }
       this.indexCache = null;
       this.accountCache.delete(toSave.id);
-      const nextDigest = createHash('sha256').update(await readFile(accountPath)).digest('hex');
+      // H-40: Compute digest directly from the committed payload instead of re-reading from disk.
+      const nextDigest = createHash('sha256').update(serializedAccount, 'utf8').digest('hex');
       this.accountFileDigests.set(account, nextDigest);
       this.accountFileDigests.set(toSave, nextDigest);
+      if (options?.outResult) {
+        options.outResult.savedAccount = structuredClone(toSave);
+        options.outResult.quotaPreservedFromDisk = quotaPreservedFromDisk;
+      }
     });
   }
 
@@ -788,7 +942,7 @@ export class AccountsManager {
       await commitAccountAndIndex(accountPath, toSave, this.indexPath, index);
       this.indexCache = null;
       this.accountCache.delete(id);
-      const nextDigest = createHash('sha256').update(await readFile(accountPath)).digest('hex');
+      const nextDigest = createHash('sha256').update(JSON.stringify(toSave, null, 2) + '\n', 'utf8').digest('hex');
       this.accountFileDigests.set(toSave, nextDigest);
       this.emitLiveQuotaObserved({
         accountId: toSave.id,
@@ -831,33 +985,52 @@ export class AccountsManager {
     await this.init();
     return this.withWriteLock(async () => {
       const index = await this.loadIndex();
+      const assertSafeString = (val: unknown, maxLen: number): string | null | undefined => {
+        if (val === undefined) return undefined;
+        if (val === null) return null;
+        if (typeof val !== 'string') throw new Error(bt('accounts.err.invalid_id'));
+        if (val.length > maxLen || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(val)) {
+          throw new Error(bt('accounts.err.invalid_id'));
+        }
+        return val;
+      };
       const email = String(data.email ?? data.token?.email ?? data.id_token_email ?? '').trim();
+      if (email.length > 320 || /[\r\n\x00-\x1f\x7f]/.test(email)) {
+        throw new Error(bt('accounts.err.invalid_id'));
+      }
       const emailLower = email.toLowerCase();
       const byEmail = emailLower ? index.accounts.find(a => a.email.toLowerCase() === emailLower) : undefined;
       const byId = data.id ? index.accounts.find(a => a.id === data.id) : undefined;
       const existingSummary = byEmail ?? (!emailLower ? byId : undefined);
 
       let account: Account;
-      if (data.id && !/^[a-zA-Z0-9_-]+$/.test(String(data.id))) throw new Error(bt('accounts.err.invalid_id'));
+      if (data.id !== undefined && data.id !== null) {
+        if (typeof data.id !== 'string' || data.id.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(data.id)) {
+          throw new Error(bt('accounts.err.invalid_id'));
+        }
+      }
       const now = Math.floor(Date.now() / 1000);
-      const refreshToken = data.refreshToken ?? data.refresh_token ?? data.token?.refresh_token ?? data.token?.refreshToken;
-      const accessToken = data.accessToken ?? data.access_token ?? data.token?.access_token ?? data.token?.accessToken;
+      const refreshToken = assertSafeString(data.refreshToken ?? data.refresh_token ?? data.token?.refresh_token ?? data.token?.refreshToken, 16384) ?? undefined;
+      const accessToken = assertSafeString(data.accessToken ?? data.access_token ?? data.token?.access_token ?? data.token?.accessToken, 16384) ?? undefined;
       const rawExpiresIn = data.expiresIn ?? data.expires_in ?? data.token?.expires_in ?? data.token?.expiresIn;
       const expiresIn = typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) ? Math.floor(rawExpiresIn) : undefined;
       const explicitExpiryTs = AccountsManager.parseExplicitExpiryTimestamp(
         data.expiryTimestamp ?? data.expiry_timestamp ?? data.token?.expiry_timestamp ?? data.token?.expiryTimestamp,
         data.expiry ?? data.token?.expiry
       );
-      const customLabel = data.custom_label !== undefined ? data.custom_label : data.customLabel;
-      const name = data.name;
-      const projectId = data.projectId !== undefined ? data.projectId : (data.project_id !== undefined ? data.project_id : (data.token?.project_id !== undefined ? data.token.project_id : data.token?.projectId));
-      const oauthClientKey = data.oauthClientKey !== undefined ? data.oauthClientKey : (data.oauth_client_key !== undefined ? data.oauth_client_key : (data.token?.oauth_client_key !== undefined ? data.token.oauth_client_key : data.token?.oauthClientKey));
+      const customLabel = assertSafeString(data.custom_label !== undefined ? data.custom_label : data.customLabel, 160);
+      const name = assertSafeString(data.name, 160);
+      const projectId = assertSafeString(data.projectId !== undefined ? data.projectId : (data.project_id !== undefined ? data.project_id : (data.token?.project_id !== undefined ? data.token.project_id : data.token?.projectId)), 256);
+      const oauthClientKey = assertSafeString(data.oauthClientKey !== undefined ? data.oauthClientKey : (data.oauth_client_key !== undefined ? data.oauth_client_key : (data.token?.oauth_client_key !== undefined ? data.token.oauth_client_key : data.token?.oauthClientKey)), 256);
       const isGcpTos = data.isGcpTos !== undefined ? data.isGcpTos : (data.is_gcp_tos !== undefined ? data.is_gcp_tos : (data.token?.is_gcp_tos !== undefined ? data.token.is_gcp_tos : data.token?.isGcpTos));
-      const idToken = data.idToken !== undefined ? data.idToken : (data.id_token !== undefined ? data.id_token : (data.token?.id_token !== undefined ? data.token.id_token : data.token?.idToken));
-      const tokenType = data.token_type ?? data.tokenType ?? data.token?.token_type ?? data.token?.tokenType;
+      const idToken = assertSafeString(data.idToken !== undefined ? data.idToken : (data.id_token !== undefined ? data.id_token : (data.token?.id_token !== undefined ? data.token.id_token : data.token?.idToken)), 32768);
+      const tokenType = assertSafeString(data.token_type ?? data.tokenType ?? data.token?.token_type ?? data.token?.tokenType, 64) ?? undefined;
 
       if (existingSummary) {
-        const existing = (await this.getAccount(existingSummary.id))!;
+        const existing = await this.getAccount(existingSummary.id, { bypassCache: true });
+        if (!existing) {
+          throw new Error(bt('accounts.err.not_found_by_id', { id: existingSummary.id }));
+        }
         const hasNewCreds = Boolean(refreshToken || (accessToken && accessToken !== 'pending_refresh'));
         const resolvedExpiryTs = explicitExpiryTs !== undefined
           ? explicitExpiryTs
@@ -994,29 +1167,38 @@ export class AccountsManager {
     return importAccountsFromJsonWithHost(this.createBackupHost(), rawPaths);
   }
 
-  /**
-   * 自动探测或从指定路径批量导入 antigravity-cockpit 账号凭据
-   */
-  async importAccountsFromCockpit(homeDir: string, customPaths?: unknown): Promise<{
-    found: boolean;
-    searchedPaths: string[];
-    resolvedPaths: string[];
-    imported: number;
-    updated: number;
-    skipped: Array<{ source: string; reason: string }>;
-    expiredWithoutRefreshConfig: number;
-  }> {
+  async importAccountsFromCockpit(homeDir: string, customPaths?: unknown): Promise<LocalAccountScanImportResult> {
     return importAccountsFromCockpitWithHost(this.createBackupHost(), homeDir, customPaths);
   }
 
   /**
-   * 导出全量账号备份 JSON（强制 confirmed === true，由后端直接以 0600 权限原子落盘，IPC 零凭据返回）
+   * 自动探测或从指定路径批量导入本机常见兼容工具的账号 JSON 凭据（支持 dryRun 仅探测不写入）
    */
-  async exportAccountsBackup(targetPath: string, confirmed: boolean): Promise<{ path: string; count: number }> {
-    return exportAccountsBackupWithHost(this.createBackupHost(), targetPath, confirmed);
+  async importAccountsFromLocalScan(
+    homeDir: string,
+    options: { customPaths?: unknown; env?: NodeJS.ProcessEnv; dryRun?: boolean; scanToken?: string } = {}
+  ): Promise<LocalAccountScanImportResult> {
+    return importAccountsFromLocalScanWithHost(this.createBackupHost(), homeDir, options);
   }
 
-  async addAccountWithRefreshToken(raw: string, fetchImpl: typeof fetch = globalThis.fetch): Promise<Account> {
+  /**
+   * 导出账号备份 JSON（支持全量或按 accountIds 选择导出；强制 confirmed === true，由后端直接以 0600 权限原子落盘，IPC 零凭据返回）
+   */
+  async exportAccountsBackup(
+    targetPath: string,
+    confirmed: boolean,
+    accountIds?: string[]
+  ): Promise<{ path: string; count: number }> {
+    return exportAccountsBackupWithHost(this.createBackupHost(), targetPath, confirmed, accountIds);
+  }
+
+  async addAccountWithRefreshToken(
+    raw: string,
+    fetchImpl: typeof fetch = globalThis.fetch,
+    options?: { signal?: AbortSignal; beforeCommit?: () => void }
+  ): Promise<Account> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     const refreshToken = String(raw).trim();
     if (!refreshToken || refreshToken.length > 8192 || /[\r\n\x00]/.test(refreshToken)) throw new CodedAccountError('invalid_refresh_token', bt('accounts.err.invalid_refresh_token'));
     const clientId = getGoogleClientId(), clientSecret = getGoogleClientSecret();
@@ -1024,24 +1206,51 @@ export class AccountsManager {
       throw new CodedAccountError('missing_oauth_client', bt('oauth.err.missing_client'));
     }
     const outboundFetch = resolveOutboundFetch(fetchImpl);
+    const makeTimeoutSignal = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000));
     const tokenReply = await outboundFetch('https://oauth2.googleapis.com/token', {
-      method: 'POST', signal: AbortSignal.timeout(6000), headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      method: 'POST', signal: makeTimeoutSignal(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken, grant_type: 'refresh_token' }).toString(),
-    }).catch(() => { throw new CodedAccountError('token_network', bt('accounts.err.token_network')); });
+    }).catch((err) => {
+      if (signal?.aborted) throw err;
+      throw new CodedAccountError('token_network', bt('accounts.err.token_network'));
+    });
+    signal?.throwIfAborted();
     if (!tokenReply.ok) throw new CodedAccountError('token_invalid', bt('accounts.err.token_invalid'));
     const token: any = await tokenReply.json();
+    signal?.throwIfAborted();
     if (typeof token.access_token !== 'string' || !token.access_token) throw new CodedAccountError('token_no_access', bt('accounts.err.token_no_access'));
     const identityReply = await outboundFetch('https://www.googleapis.com/oauth2/v2/userinfo', {
-      headers: { Authorization: `Bearer ${token.access_token}` }, signal: AbortSignal.timeout(6000),
-    }).catch(() => { throw new CodedAccountError('identity_verify_failed', bt('accounts.err.identity_verify_failed')); });
+      headers: { Authorization: `Bearer ${token.access_token}` }, signal: makeTimeoutSignal(),
+    }).catch((err) => {
+      if (signal?.aborted) throw err;
+      throw new CodedAccountError('identity_verify_failed', bt('accounts.err.identity_verify_failed'));
+    });
+    signal?.throwIfAborted();
     if (!identityReply.ok) throw new CodedAccountError('identity_verify_failed', bt('accounts.err.identity_verify_failed'));
     const identity: any = await identityReply.json();
+    signal?.throwIfAborted();
     if (typeof identity.email !== 'string' || !/^[^\s@]+@[^\s@]+$/.test(identity.email) || identity.verified_email === false) throw new CodedAccountError('email_unverified', bt('accounts.err.email_unverified'));
-    return this.upsertAccount({ email: identity.email, name: identity.name, accessToken: token.access_token,
-      refreshToken: token.refresh_token || refreshToken, expiresIn: Number(token.expires_in) || 3600, idToken: token.id_token });
+    // P1-07: 在账号写锁内先校验取消并进入不可取消 commit 阶段，防止取消后仍落盘账号。
+    return this.withWriteLock(async () => {
+      signal?.throwIfAborted();
+      options?.beforeCommit?.();
+      return this.upsertAccount({
+        email: identity.email,
+        name: identity.name,
+        accessToken: token.access_token,
+        refreshToken: token.refresh_token || refreshToken,
+        expiresIn: Number(token.expires_in) || 3600,
+        idToken: token.id_token,
+      });
+    });
   }
 
-  async addAccountFromOAuth(token: { access_token: string; refresh_token: string; expires_in?: number; id_token?: string }, signal: AbortSignal, fetchImpl: typeof fetch = globalThis.fetch): Promise<void> {
+  async addAccountFromOAuth(
+    token: { access_token: string; refresh_token: string; expires_in?: number; id_token?: string },
+    signal: AbortSignal,
+    fetchImpl: typeof fetch = globalThis.fetch,
+    options?: { beforeCommit?: () => void },
+  ): Promise<void> {
     const outboundFetch = resolveOutboundFetch(fetchImpl);
     const reply = await outboundFetch('https://www.googleapis.com/oauth2/v2/userinfo', {
       headers: { Authorization: `Bearer ${token.access_token}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
@@ -1049,9 +1258,12 @@ export class AccountsManager {
     if (!reply.ok) throw new CodedAccountError('oauth_verify_failed', bt('accounts.err.oauth_verify_failed'));
     const identity: any = await reply.json();
     if (typeof identity.email !== 'string' || !/^[^\s@]+@[^\s@]+$/.test(identity.email) || identity.verified_email !== true) throw new CodedAccountError('oauth_unverified_email', bt('accounts.err.oauth_unverified_email'));
-    signal.throwIfAborted();
-    await this.upsertAccount({ email: identity.email, name: identity.name, accessToken: token.access_token,
-      refreshToken: token.refresh_token, expiresIn: Number(token.expires_in) || 3600, idToken: token.id_token });
+    await this.withWriteLock(async () => {
+      signal.throwIfAborted();
+      options?.beforeCommit?.();
+      await this.upsertAccount({ email: identity.email, name: identity.name, accessToken: token.access_token,
+        refreshToken: token.refresh_token, expiresIn: Number(token.expires_in) || 3600, idToken: token.id_token });
+    });
   }
 
   async deleteAccount(id: string): Promise<boolean> {
@@ -1084,18 +1296,31 @@ export class AccountsManager {
     const entries = await readdir(removedDir).catch(() => null);
     if (!entries) return;
     const emailLower = email.trim().toLowerCase();
+    const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exactLegacyFilenameRe = new RegExp(`^${escapedId}-\\d+(?:-[a-z0-9]+)?\\.json$`, 'i');
     for (const entry of entries) {
       if (!entry.endsWith('.json')) continue;
       const entryPath = join(removedDir, entry);
-      let matched = entry.startsWith(`${id}-`);
-      if (!matched && emailLower) {
-        try {
-          const parsed = JSON.parse(sanitizeJsonString(await readFile(entryPath)));
-          const archivedEmail = typeof parsed?.account?.email === 'string'
-            ? parsed.account.email.trim().toLowerCase()
-            : '';
-          matched = parsed?.account?.id === id || (archivedEmail !== '' && archivedEmail === emailLower);
-        } catch {}
+      let matched = false;
+      let parsedRecord: Record<string, any> | null = null;
+      try {
+        const parsed = JSON.parse(sanitizeJsonString(await readFile(entryPath)));
+        if (parsed && typeof parsed === 'object' && parsed.account && typeof parsed.account === 'object') {
+          parsedRecord = parsed;
+        }
+      } catch {
+        parsedRecord = null;
+      }
+      if (parsedRecord) {
+        // H-30: When snapshot JSON is readable, determine ownership strictly by exact account.id or email.
+        const archivedId = typeof parsedRecord.account.id === 'string' ? parsedRecord.account.id : '';
+        const archivedEmail = typeof parsedRecord.account.email === 'string'
+          ? parsedRecord.account.email.trim().toLowerCase()
+          : '';
+        matched = archivedId === id || (emailLower !== '' && archivedEmail !== '' && archivedEmail === emailLower);
+      } else {
+        // Unparseable legacy file: only match strict `${id}-${timestamp}.json`, never broad `${id}-` prefix.
+        matched = exactLegacyFilenameRe.test(entry);
       }
       if (matched) {
         await unlinkWithRetry(entryPath).catch(() => unlink(entryPath).catch(() => {}));
@@ -1424,7 +1649,10 @@ export class AccountsManager {
   /**
    * 探测运行中的 Antigravity language_server 本地 RPC 端口与 CSRF Token (双接口免密联动)
    */
-  async probeLiveLanguageServer(fetchImpl: typeof fetch = globalThis.fetch, options: { forceRefresh?: boolean; identityOnly?: boolean } = {}): Promise<LiveLanguageServerStatus | null> {
+  async probeLiveLanguageServer(
+    fetchImpl: typeof fetch = globalThis.fetch,
+    options: { forceRefresh?: boolean; identityOnly?: boolean; skipObserveEmit?: boolean } = {},
+  ): Promise<LiveLanguageServerStatus | null> {
     if (process.env.GRAVITYBOX_PROBE_LS === 'false') return null;
     const now = Date.now();
     const forceRefresh = options.forceRefresh === true;
@@ -1470,7 +1698,7 @@ export class AccountsManager {
         } else {
           this.liveProbeCache = entry;
           this.identityProbeCache = entry;
-          if (res?.quota && (res.quota.models?.length || res.quota.quota_groups?.length)) {
+          if (!options.skipObserveEmit && res?.quota && (res.quota.models?.length || res.quota.quota_groups?.length)) {
             this.emitLiveQuotaObserved({
               accountEmail: res.email ?? null,
               subscriptionTier: res.quota.subscription_tier ?? null,
@@ -1500,7 +1728,7 @@ export class AccountsManager {
     profileDir?: string;
     expectedEmail?: string;
     strictSandboxGuard?: boolean;
-  }): Promise<{ token: TokenData | null; email: string | null }> {
+  }): Promise<{ token: TokenData | null; email: string | null; conflict?: LocalSessionIdentityConflict }> {
     return readLocalSessionCredentialsFromHost(
       { stateDir: this.stateDir, target: this.target },
       options
@@ -1595,21 +1823,44 @@ export class AccountsManager {
     keychain?: KeychainAdapter;
     homeDir?: string;
     appSupportDir?: string;
+    profileDir?: string;
   }): Promise<Account> {
     const homeDir = options?.homeDir ?? homedir();
     const isSandboxHome = homeDir !== homedir();
-    let { token: extractedToken, email: extractedEmail } = await this.readLocalSessionCredentials(options);
+    let { token: extractedToken, email: extractedEmail, conflict } = await this.readLocalSessionCredentials(options);
     let extractedName: string | null = null;
     let liveQuota: QuotaData | null = null;
 
-    // A live identity may enrich the same account, or provide the email for the active local session when state.vscdb is absent.
-    if (!isSandboxHome && (extractedEmail || extractedToken)) {
-      const lsStatus = await this.probeLiveLanguageServer(globalThis.fetch, { forceRefresh: true });
-      if (lsStatus?.email && (!extractedEmail || lsStatus.email.trim().toLowerCase() === extractedEmail.trim().toLowerCase())) {
-        extractedEmail = extractedEmail || lsStatus.email;
-        extractedName = lsStatus.name || null;
-        liveQuota = { ...lsStatus.quota, source: 'live' };
+    // A live identity may disambiguate a keychain vs state.vscdb conflict, enrich the same account,
+    // or provide the email for the active local session when state.vscdb is absent.
+    const lsStatus = (!isSandboxHome && (extractedEmail || extractedToken || conflict))
+      ? await this.probeLiveLanguageServer(globalThis.fetch, { forceRefresh: true })
+      : null;
+
+    if (conflict) {
+      const liveLower = lsStatus?.email?.trim().toLowerCase() ?? '';
+      const primaryLower = conflict.primaryEmail.trim().toLowerCase();
+      const vscdbLower = conflict.vscdbEmail.trim().toLowerCase();
+      if (liveLower && liveLower === primaryLower) {
+        // Live language_server confirms the primary keychain credential belongs to the active session.
+      } else if (liveLower && liveLower === vscdbLower && conflict.vscdbToken) {
+        extractedToken = conflict.vscdbToken;
+        extractedEmail = conflict.vscdbEmail;
+      } else {
+        throw new CodedAccountError(
+          'session_identity_conflict',
+          bt('accounts.err.session_identity_conflict', {
+            keychainEmail: conflict.primaryEmail,
+            vscdbEmail: conflict.vscdbEmail,
+          })
+        );
       }
+    }
+
+    if (lsStatus?.email && (!extractedEmail || lsStatus.email.trim().toLowerCase() === extractedEmail.trim().toLowerCase())) {
+      extractedEmail = extractedEmail || lsStatus.email;
+      extractedName = lsStatus.name || null;
+      liveQuota = { ...lsStatus.quota, source: 'live' };
     }
 
     if (!extractedToken || !extractedToken.refresh_token) {
@@ -1722,7 +1973,11 @@ export class AccountsManager {
   /**
    * 刷新指定账号的 OAuth Token 与配额数据 (支持三级端点容灾与双窗口熔合)
    */
-  private async saveRefreshedAccount(account: Account, expectedRefresh = account.token.refresh_token, signal?: AbortSignal): Promise<void> {
+  private async saveRefreshedAccount(
+    account: Account,
+    expectedRefresh = account.token.refresh_token,
+    signal?: AbortSignal,
+  ): Promise<{ account: Account; quotaPreservedFromDisk: boolean }> {
     signal?.throwIfAborted();
     const latest = await this.getAccount(account.id);
     if (!latest) throw new CodedAccountError('removed_stop_refresh', bt('accounts.err.removed_stop_refresh'));
@@ -1738,13 +1993,22 @@ export class AccountsManager {
     };
     this.refreshSaveMeta.set(toSave, { expectedRefreshToken: expectedRefresh, isRefreshUpdate: true });
     signal?.throwIfAborted();
-    await this.saveAccount(toSave, { expectedRefreshToken: expectedRefresh, isRefreshUpdate: true });
+    const outResult: { savedAccount?: Account; quotaPreservedFromDisk?: boolean } = {};
+    await this.saveAccount(toSave, { expectedRefreshToken: expectedRefresh, isRefreshUpdate: true, outResult });
+    return {
+      account: outResult.savedAccount ?? toSave,
+      quotaPreservedFromDisk: outResult.quotaPreservedFromDisk === true,
+    };
   }
 
   async refreshQuota(
     id?: string,
     fetchImpl: typeof globalThis.fetch = globalThis.fetch,
-    options?: { signal?: AbortSignal; shouldContinue?: () => boolean }
+    options?: {
+      signal?: AbortSignal;
+      shouldContinue?: () => boolean;
+      prefetchedLiveStatus?: LiveLanguageServerStatus | null;
+    }
   ): Promise<Account> {
     const checkContinue = () => {
       if (options?.shouldContinue && !options.shouldContinue()) {
@@ -1753,10 +2017,10 @@ export class AccountsManager {
     };
     options?.signal?.throwIfAborted();
     checkContinue();
-    const index = await this.loadIndex();
+    const index = id ? null : await this.loadIndex();
     options?.signal?.throwIfAborted();
     checkContinue();
-    const targetId = id || index.current_account_id;
+    const targetId = id || index?.current_account_id;
     if (!targetId) {
       throw new Error(bt('accounts.err.no_target_id'));
     }
@@ -1830,6 +2094,7 @@ export class AccountsManager {
           options?.signal,
           refreshTracker,
           options?.shouldContinue,
+          options?.prefetchedLiveStatus,
         );
         options?.signal?.throwIfAborted();
         return account;
@@ -1925,7 +2190,8 @@ export class AccountsManager {
     fetchImpl: typeof globalThis.fetch,
     signal?: AbortSignal,
     refreshTracker?: { expectedRefresh?: string },
-    shouldContinue?: () => boolean
+    shouldContinue?: () => boolean,
+    prefetchedLiveStatus?: LiveLanguageServerStatus | null,
   ): Promise<Account> {
     const checkContinue = () => {
       if (shouldContinue && !shouldContinue()) {
@@ -1948,7 +2214,9 @@ export class AccountsManager {
     // 纯本地官方进程路径：仅读取当前运行中 Antigravity language_server（严格校验邮箱匹配，不回退云端私有接口）。
     signal?.throwIfAborted();
     checkContinue();
-    const lsStatus = await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true });
+    const lsStatus = prefetchedLiveStatus !== undefined
+      ? prefetchedLiveStatus
+      : await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true, skipObserveEmit: true });
     signal?.throwIfAborted();
     checkContinue();
     const liveSummaryFailed = lsStatus?.quota?.refresh_state?.endpointsAttempted?.includes('live:RetrieveUserQuotaSummary') === true
@@ -2024,19 +2292,21 @@ export class AccountsManager {
       } catch {}
       signal?.throwIfAborted();
       checkContinue();
-      await this.saveRefreshedAccount(account, expectedRefresh, signal);
-      if (refreshTracker) refreshTracker.expectedRefresh = account.token.refresh_token;
-      if (account.quota) {
+      const saveOutcome = await this.saveRefreshedAccount(account, expectedRefresh, signal);
+      const finalAccount = saveOutcome.account;
+      if (refreshTracker) refreshTracker.expectedRefresh = finalAccount.token.refresh_token;
+      // H-37: Do not re-emit or return rejected stale local quota when disk already held a newer snapshot.
+      if (!saveOutcome.quotaPreservedFromDisk && finalAccount.quota) {
         this.emitLiveQuotaObserved({
-          accountId: account.id,
-          accountEmail: account.email,
-          subscriptionTier: account.quota.subscription_tier ?? resolvedTier ?? null,
+          accountId: finalAccount.id,
+          accountEmail: finalAccount.email,
+          subscriptionTier: finalAccount.quota.subscription_tier ?? resolvedTier ?? null,
           environmentKind: 'local',
           environmentId: 'local',
-          quota: account.quota,
+          quota: finalAccount.quota,
         });
       }
-      return account;
+      return finalAccount;
     }
 
     if (!account.token?.refresh_token) {
@@ -2076,10 +2346,11 @@ export class AccountsManager {
       const bActive = b.id === activeId ? 1 : 0;
       return bActive - aActive;
     });
+    let liveStatus: LiveLanguageServerStatus | null = null;
     let liveEmailLower: string | null = null;
     if (enabledAccounts.length > 0) {
       if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
-      const liveStatus = await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true }).catch(() => null);
+      liveStatus = await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true, skipObserveEmit: true }).catch(() => null);
       options?.signal?.throwIfAborted();
       if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
       liveEmailLower = liveStatus?.email?.trim().toLowerCase() ?? null;
@@ -2087,47 +2358,52 @@ export class AccountsManager {
     const resultsByIndex: Array<Account | undefined> = new Array(enabledAccounts.length);
     const failures: { id: string; message: string }[] = [];
     let skippedStandby = 0;
+    let matchedAndRefreshedLive = false;
     const concurrency = fetchImpl === globalThis.fetch ? Math.min(5, Math.max(1, enabledAccounts.length)) : 1;
     let cursor = 0;
     let completed = 0;
-    await Promise.all(Array.from({ length: concurrency }, async () => {
+    // H-39: Isolate per-account read/refresh errors inside try/catch and await all workers via Promise.allSettled.
+    await Promise.allSettled(Array.from({ length: concurrency }, async () => {
       while (cursor < enabledAccounts.length) {
-        options?.signal?.throwIfAborted();
-        if (!canContinue()) break;
+        if (options?.signal?.aborted || !canContinue()) break;
         const slot = cursor++;
         const accMeta = enabledAccounts[slot]!;
-        const saved = await this.getAccount(accMeta.id);
-        if (!canContinue()) break;
-        if (saved) {
-          const matchesLive = Boolean(liveEmailLower && saved.email?.trim().toLowerCase() === liveEmailLower);
-          const isActiveByFallback = !liveEmailLower && accMeta.id === activeId;
-          if (!matchesLive && !isActiveByFallback) {
-            const hadMissingOAuthErr =
-              saved.quota_refresh_error_code === 'missing_oauth_client'
-              || (typeof saved.quota_refresh_error === 'string'
-                && MISSING_OAUTH_CLIENT_PATTERN.test(saved.quota_refresh_error.trim()));
-            if (hadMissingOAuthErr) {
-              saved.quota_refresh_error = null;
-              saved.quota_refresh_error_code = null;
-              await this.saveRefreshedAccount(saved, saved.token.refresh_token, options?.signal).catch(() => {});
-            }
-            skippedStandby += 1;
-            completed += 1;
-            options?.onAccountUpdated?.(saved, completed, enabledAccounts.length);
-            continue;
-          }
-        }
-        if (!canContinue()) break;
         try {
+          const saved = await this.getAccount(accMeta.id);
+          if (options?.signal?.aborted || !canContinue()) break;
+          if (saved) {
+            const matchesLive = Boolean(liveEmailLower && saved.email?.trim().toLowerCase() === liveEmailLower);
+            const isActiveByFallback = !liveEmailLower && accMeta.id === activeId;
+            if (!matchesLive && !isActiveByFallback) {
+              const hadMissingOAuthErr =
+                saved.quota_refresh_error_code === 'missing_oauth_client'
+                || (typeof saved.quota_refresh_error === 'string'
+                  && MISSING_OAUTH_CLIENT_PATTERN.test(saved.quota_refresh_error.trim()));
+              if (hadMissingOAuthErr) {
+                saved.quota_refresh_error = null;
+                saved.quota_refresh_error_code = null;
+                await this.saveRefreshedAccount(saved, saved.token.refresh_token, options?.signal).catch(() => {});
+              }
+              skippedStandby += 1;
+              completed += 1;
+              options?.onAccountUpdated?.(saved, completed, enabledAccounts.length);
+              continue;
+            }
+            if (matchesLive) {
+              matchedAndRefreshedLive = true;
+            }
+          }
+          if (options?.signal?.aborted || !canContinue()) break;
           const updated = await this.refreshQuota(accMeta.id, fetchImpl, {
             signal: options?.signal,
             ...(options?.shouldContinue ? { shouldContinue: options.shouldContinue } : {}),
+            prefetchedLiveStatus: liveStatus,
           });
           resultsByIndex[slot] = updated;
           completed += 1;
           options?.onAccountUpdated?.(updated, completed, enabledAccounts.length);
         } catch (error) {
-          if (options?.signal?.aborted) throw error;
+          if (options?.signal?.aborted) break;
           if (error instanceof AutoRefreshCancelledError || !canContinue()) break;
           completed += 1;
           failures.push({ id: accMeta.id, message: error instanceof Error ? error.message : bt('accounts.err.refresh_failed') });
@@ -2135,6 +2411,15 @@ export class AccountsManager {
       }
     }));
     options?.signal?.throwIfAborted();
+    if (!matchedAndRefreshedLive && liveStatus?.quota && (liveStatus.quota.models?.length || liveStatus.quota.quota_groups?.length)) {
+      this.emitLiveQuotaObserved({
+        accountEmail: liveStatus.email ?? null,
+        subscriptionTier: liveStatus.quota.subscription_tier ?? null,
+        environmentKind: 'local',
+        environmentId: 'local',
+        quota: liveStatus.quota,
+      });
+    }
     return { accounts: resultsByIndex.filter((a): a is Account => Boolean(a)), failures, skippedStandby };
   }
 

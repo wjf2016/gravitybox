@@ -863,37 +863,29 @@ final class DesignTextCell: NSTextFieldCell {
     override func draw(withFrame rect: NSRect, in view: NSView) {
         let focused = (view as? NSTextField)?.currentEditor() != nil
         drawInput(rect, focused: focused)
-        let currentText = ((view as? NSTextField)?.currentEditor()?.string) ?? stringValue
-        if focused && !currentText.isEmpty { return }
-        let style = NSMutableParagraphStyle()
-        style.alignment = alignment
-        style.lineBreakMode = .byTruncatingTail
-        let display = currentText.isEmpty ? (placeholderString ?? "") : currentText
-        guard !display.isEmpty else { return }
-        let color: NSColor = currentText.isEmpty ? Design.secondary : (isEnabled ? NSColor.labelColor : Design.secondary)
-        (display as NSString).draw(in: drawingRect(forBounds: rect), withAttributes: [
-            .font: font ?? .systemFont(ofSize: 12),
-            .foregroundColor: color,
-            .paragraphStyle: style
-        ])
+        // Focused state is rendered exclusively by the AppKit field editor (including empty placeholder
+        // on macOS 14+); never draw a second text/placeholder layer underneath.
+        guard !focused else { return }
+        textColor = isEnabled ? NSColor.labelColor : Design.secondary
+        super.drawInterior(withFrame: rect, in: view)
     }
     override func edit(withFrame rect: NSRect, in view: NSView, editor: NSText, delegate: Any?, event: NSEvent?) {
-        let textRect = drawingRect(forBounds: rect)
+        let textRect = inputTextRect(rect, font: font)
         editor.alignment = alignment
         if let tv = editor as? NSTextView {
             tv.drawsBackground = false
             tv.textContainerInset = .zero
-            tv.textContainer?.lineFragmentPadding = 0
+            tv.textContainer?.lineFragmentPadding = 2
         }
         super.edit(withFrame: textRect, in: view, editor: editor, delegate: delegate, event: event)
     }
     override func select(withFrame rect: NSRect, in view: NSView, editor: NSText, delegate: Any?, start: Int, length: Int) {
-        let textRect = drawingRect(forBounds: rect)
+        let textRect = inputTextRect(rect, font: font)
         editor.alignment = alignment
         if let tv = editor as? NSTextView {
             tv.drawsBackground = false
             tv.textContainerInset = .zero
-            tv.textContainer?.lineFragmentPadding = 0
+            tv.textContainer?.lineFragmentPadding = 2
         }
         super.select(withFrame: textRect, in: view, editor: editor, delegate: delegate, start: start, length: length)
     }
@@ -1247,6 +1239,8 @@ final class DesignSegmentedControl: NSControl {
     private var _selectedSegment: Int = 0
     var allowsNoSelection: Bool = false
     private var slidePosition: CGFloat = 0
+    private var targetSlidePosition: CGFloat = 0
+    private var isSlideAnimating = false
     private let slideMotion = DesignMotion()
     private let compact: Bool
     private let equalWidthSegments: Bool
@@ -1455,6 +1449,7 @@ final class DesignSegmentedControl: NSControl {
 
     private func rebuildSegments(tooltips: [String?]?, selectedIndex: Int) {
         slideMotion.cancel()
+        isSlideAnimating = false
         segmentStack.arrangedSubviews.forEach {
             segmentStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
@@ -1463,6 +1458,7 @@ final class DesignSegmentedControl: NSControl {
         let clamped = labels.isEmpty ? 0 : max(0, min(labels.count - 1, selectedIndex))
         _selectedSegment = clamped
         slidePosition = CGFloat(clamped)
+        targetSlidePosition = slidePosition
         let btnHeight: CGFloat = compact ? 18 : 22
         for (idx, item) in labels.enumerated() {
             let btn = SegmentButton(title: item, index: idx, compact: compact, maxWidth: maxSegmentWidth, horizontalPadding: segmentHorizontalPadding, minWidth: minSegmentWidth, owner: self, action: #selector(segmentClicked(_:)))
@@ -1502,6 +1498,7 @@ final class DesignSegmentedControl: NSControl {
         if allowsNoSelection && index < 0 {
             _selectedSegment = -1
             slideMotion.cancel()
+            isSlideAnimating = false
             for btn in segmentButtons {
                 btn.isSelectedSegment = false
                 btn.setAccessibilityValue(0)
@@ -1511,19 +1508,31 @@ final class DesignSegmentedControl: NSControl {
         }
         let wasDeselected = _selectedSegment < 0
         let clamped = max(0, min(labels.count - 1, index))
+        let targetPos = CGFloat(clamped)
+        if !wasDeselected && _selectedSegment == clamped && isSlideAnimating && abs(targetSlidePosition - targetPos) < 0.001 {
+            return
+        }
         _selectedSegment = clamped
         for (idx, btn) in segmentButtons.enumerated() {
             btn.isSelectedSegment = (idx == clamped)
             btn.setAccessibilityValue(idx == clamped ? 1 : 0)
         }
-        let targetPos = CGFloat(clamped)
-        if animated && !wasDeselected {
-            slideMotion.animate(in: self, from: slidePosition, to: targetPos, curve: .spring, threshold: 0.01) { [weak self] pos in
+        targetSlidePosition = targetPos
+        if animated && !wasDeselected && abs(targetPos - slidePosition) > 0.01 {
+            isSlideAnimating = true
+            // 使用单调无越界过冲的 .sweep (260ms cubic-out) 曲线，确保 2 段与多段控件及首尾边界拥有完全一致的丝滑胶囊滑行手感。
+            slideMotion.animate(in: self, from: slidePosition, to: targetPos, curve: .sweep, threshold: 0.01, apply: { [weak self] pos in
                 self?.slidePosition = pos
                 self?.needsDisplay = true
-            }
+            }, completion: { [weak self] in
+                guard let self else { return }
+                self.isSlideAnimating = false
+                self.slidePosition = targetPos
+                self.needsDisplay = true
+            })
         } else {
             slideMotion.cancel()
+            isSlideAnimating = false
             slidePosition = targetPos
             needsDisplay = true
         }
@@ -1623,6 +1632,11 @@ final class DesignSegmentedControl: NSControl {
         super.viewDidMoveToWindow()
         if window == nil {
             slideMotion.cancel()
+            isSlideAnimating = false
+            if _selectedSegment >= 0 {
+                slidePosition = CGFloat(_selectedSegment)
+                targetSlidePosition = slidePosition
+            }
         }
     }
 }

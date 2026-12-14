@@ -118,7 +118,7 @@ import Cocoa
         #endif
         let matchingName = "GravityBox-\(version)-\(matchingArch).dmg"
         func assets(for name: String) -> [[String: String]] {
-            [name, name + ".sha256"].map { ["name": $0, "browser_download_url": "https://example.invalid/\($0)"] }
+            [name, name + ".sha256"].map { ["name": $0, "browser_download_url": "https://github.com/Enzoo404/gravitybox/releases/download/v\(version)/\($0)"] }
         }
         let matching = assets(for: matchingName)
         let foreign = assets(for: "GravityBox-\(version)-\(foreignArch).dmg")
@@ -148,14 +148,16 @@ import Cocoa
             check(false, "A matching pair with HTTPS URLs must be offered")
         }
 
-        var invalidDMG = matching, invalidChecksum = matching
+        var invalidDMG = matching, invalidChecksum = matching, untrustedHost = matching
         invalidDMG[0]["browser_download_url"] = "https:///missing-host"
-        invalidChecksum[1]["browser_download_url"] = "http://example.invalid/checksum"
+        invalidChecksum[1]["browser_download_url"] = "http://github.com/Enzoo404/gravitybox/releases/download/v\(version)/checksum"
+        untrustedHost[0]["browser_download_url"] = "https://example.invalid/\(matchingName)"
         let unavailable = [
             ("missing checksum", [matching[0]] + foreign),
             ("missing DMG", [matching[1]]),
             ("invalid DMG URL", invalidDMG),
             ("non-HTTPS checksum URL", invalidChecksum),
+            ("untrusted third-party HTTPS host", untrustedHost),
             ("foreign architecture", foreign),
             ("universal package", universal),
         ]
@@ -170,6 +172,136 @@ import Cocoa
         print("Update asset discovery passed (\(matchingArch), \(1 + unavailable.count) cases)")
     }
 
+    static func checkUpdateWebFirstPipeline(in state: URL) throws {
+        let host = Assistant(state: state)
+        host.configuration = try ConfigurationStore(state: state)
+        let manager = host.updateManager
+        let current = manager.currentVersion
+        let webURL = AppUpdateManager.latestReleaseWebURL.absoluteString
+        let apiURL = AppUpdateManager.latestReleaseEndpoint.absoluteString
+        let newer = "9.9.9"
+        let dmgName = "GravityBox-\(newer)-\(AppUpdateManager.releaseArchSuffix).dmg"
+        let shaURL = "https://github.com/Enzoo404/gravitybox/releases/download/v\(newer)/\(dmgName).sha256"
+        let tagBase = "https://github.com/Enzoo404/gravitybox/releases/tag/"
+        let futureReset = Int(Date().timeIntervalSince1970) + 1800
+
+        typealias Reply = (Data?, Int, [String: String]?, Error?)
+        var calls: [String] = []
+        func run(_ routes: [String: Reply], silent: Bool = false, description: String) {
+            calls = []
+            var finished = false
+            manager.onStateChanged = { [weak manager] in
+                if let manager, case .checking = manager.state { return }
+                finished = true
+            }
+            manager.checkTransport = { request, completion in
+                let url = request.url!.absoluteString
+                calls.append("\(request.httpMethod ?? "GET") \(url)")
+                guard let reply = routes[url] else {
+                    completion(nil, nil, URLError(.cannotFindHost))
+                    return
+                }
+                if let error = reply.3 {
+                    completion(nil, nil, error)
+                    return
+                }
+                let response = HTTPURLResponse(url: request.url!, statusCode: reply.1, httpVersion: nil, headerFields: reply.2)
+                completion(reply.0, response, nil)
+            }
+            defer { manager.onStateChanged = nil; manager.checkTransport = nil }
+            manager.checkForUpdates(silent: silent)
+            waitUntil(step: 0.01, description: description) { finished }
+        }
+        let rateLimited403: Reply = (Data("{\"message\":\"API rate limit exceeded\"}".utf8), 403, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": String(futureReset)], nil)
+
+        // 1. 已是最新：仅 1 次 HEAD 网页请求，零 REST API 调用
+        run([webURL: (nil, 302, ["Location": "\(tagBase)v\(current)"], nil)], description: "web-first up to date")
+        check(calls == ["HEAD \(webURL)"], "Up-to-date check must issue only one HEAD web request (got \(calls))")
+        if case .upToDate = manager.state {} else { check(false, "Web latest == current must be up to date (got \(manager.state))") }
+
+        // 2. 网页发现新版但 API 限流：按命名拼装资产并探测 .sha256，仍提示应用内更新
+        run([
+            webURL: (nil, 302, ["Location": "/Enzoo404/gravitybox/releases/tag/v\(newer)"], nil),
+            apiURL: rateLimited403,
+            shaURL: (Data("\(String(repeating: "a", count: 64))  \(dmgName)\n".utf8), 200, nil, nil),
+        ], description: "web fallback with assets")
+        check(calls == ["HEAD \(webURL)", "GET \(apiURL)", "GET \(shaURL)"], "Fallback must probe API then the constructed checksum (got \(calls))")
+        if case .updateAvailable(let release) = manager.state {
+            check(release.version == newer && release.tagName == "v\(newer)", "Fallback release must carry web version/tag")
+            check(release.dmgURL?.absoluteString == "https://github.com/Enzoo404/gravitybox/releases/download/v\(newer)/\(dmgName)", "Fallback must construct this build's DMG URL (got \(String(describing: release.dmgURL)))")
+            check(release.sha256URL?.absoluteString == shaURL, "Fallback must pair DMG with its own checksum URL")
+            check(release.changelog.isEmpty && release.publishedDate == "最新构建", "Fallback release must use default notes and 最新构建")
+            check(release.htmlURL.absoluteString == "\(tagBase)v\(newer)", "Fallback release page must be the tag page")
+        } else {
+            check(false, "API rate limit with a newer web tag must still offer the in-app update (got \(manager.state))")
+        }
+
+        // 3. 同上但校验文件 404（该版本无本架构 macOS 包）：视为无更新
+        run([
+            webURL: (nil, 302, ["Location": "\(tagBase)v\(newer)"], nil),
+            apiURL: rateLimited403,
+            shaURL: (nil, 404, nil, nil),
+        ], description: "web fallback missing mac asset")
+        if case .upToDate = manager.state {
+            check(manager.availableRelease == nil, "Missing macOS checksum must clear the update prompt")
+        } else {
+            check(false, "Missing macOS checksum must be treated as no update (got \(manager.state))")
+        }
+
+        // 4. 网页跳转不可信：回退 REST API，结果以 API 为准
+        for location in [
+            "https://evil.invalid/Enzoo404/gravitybox/releases/tag/v\(newer)",
+            "http://github.com/Enzoo404/gravitybox/releases/tag/v\(newer)",
+            "https://github.com/someone/else/releases/tag/v\(newer)",
+            "https://github.com/Enzoo404/gravitybox/releases",
+            "https://github.com/Enzoo404/gravitybox/releases/tag/nightly",
+        ] {
+            run([
+                webURL: (nil, 302, ["Location": location], nil),
+                apiURL: (try JSONSerialization.data(withJSONObject: ["tag_name": "v\(current)"]), 200, nil, nil),
+            ], description: "untrusted web redirect \(location)")
+            check(calls.count == 2 && calls.last == "GET \(apiURL)", "\(location) must fall back to REST API (got \(calls))")
+            if case .upToDate = manager.state {} else { check(false, "\(location) fallback must follow API result") }
+        }
+
+        // 5. 网页与 API 均失败且普通 403：拒绝访问短文案，不进入限流退避
+        run([webURL: (nil, 403, nil, nil), apiURL: (Data("<html>Forbidden</html>".utf8), 403, nil, nil)], description: "access denied")
+        if case .failed(let message) = manager.state {
+            check(message == "GitHub 拒绝访问，请检查网络或代理", "Plain 403 must show access denied copy (got \(message))")
+            check(manager.checkFailureKind == .accessDenied && manager.rateLimitedUntil == nil, "Plain 403 must not arm rate-limit backoff")
+        } else {
+            check(false, "Plain 403 must fail (got \(manager.state))")
+        }
+
+        // 6. 网页与 API 均失败且 API 限流：短文案 + reset 时间 + 后台静默检查退避
+        run([apiURL: rateLimited403], description: "rate limited")
+        let expectedTime = AppUpdateManager.formatRetryTime(Date(timeIntervalSince1970: TimeInterval(futureReset)))
+        if case .failed(let message) = manager.state {
+            check(message == "GitHub 访问受限，\(expectedTime) 后可重试", "Rate limit must show short copy with reset time (got \(message))")
+            check(!message.contains("HTTP 403"), "Rate limit copy must not leak HTTP 403")
+            check(manager.checkFailureKind == .rateLimited && manager.isCheckRateLimitActive, "Rate limit must arm backoff")
+            check(manager.rateLimitedUntil.map { abs($0.timeIntervalSince1970 - TimeInterval(futureReset)) < 1 } == true, "Backoff must end at x-ratelimit-reset")
+        } else {
+            check(false, "Rate limited API must fail (got \(manager.state))")
+        }
+        var silentCalls = 0
+        manager.checkTransport = { _, completion in silentCalls += 1; completion(nil, nil, URLError(.timedOut)) }
+        manager.checkForUpdates(silent: true)
+        pump(0.05)
+        manager.checkTransport = nil
+        check(silentCalls == 0, "Silent background check must be skipped while rate limited")
+
+        // 7. 限流分类单元：429 + retry-after、正文 rate limit、超 24h reset 忽略
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let r429 = AppUpdateManager.classifyCheckHTTPFailure(statusCode: 429, response: HTTPURLResponse(url: URL(string: apiURL)!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "120"]), body: nil, now: now)
+        check(r429.kind == .rateLimited && r429.rateLimitedUntil == now.addingTimeInterval(120), "429 + Retry-After must be rate limited for 120s")
+        let rBody = AppUpdateManager.classifyCheckHTTPFailure(statusCode: 403, response: HTTPURLResponse(url: URL(string: apiURL)!, statusCode: 403, httpVersion: nil, headerFields: ["x-ratelimit-reset": String(1_700_000_000 + 3 * 86_400)]), body: Data("secondary rate limit".utf8), now: now)
+        check(rBody.kind == .rateLimited && rBody.message == "GitHub 访问受限，请稍后重试" && rBody.rateLimitedUntil == now.addingTimeInterval(900), "Body-only rate limit with far reset must use later copy and 15-min backoff")
+        let r502 = AppUpdateManager.classifyCheckHTTPFailure(statusCode: 502, response: nil, body: nil, now: now)
+        check(r502.kind == nil && r502.message.contains("502"), "Other HTTP errors keep the generic message")
+        print("Update web-first pipeline passed (\(AppUpdateManager.releaseArchSuffix))")
+    }
+
     static func main() throws {
         let application = NSApplication.shared
         let interactive = CommandLine.arguments.contains("--interactive")
@@ -179,9 +311,10 @@ import Cocoa
         try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
         L10n.shared.setLanguage("zh-Hans", notify: false)
         try checkUpdateAssetDiscovery(in: state.appendingPathComponent("update-asset-discovery"))
+        try checkUpdateWebFirstPipeline(in: state.appendingPathComponent("update-web-first"))
         let assistant = Assistant(state:state)
         assistant.configuration = try ConfigurationStore(state:state)
-        assistant.configuration.value.navigationVersion = 5
+        assistant.configuration.value.navigationVersion = 6
         assistant.configuration.value.appLanguage = "zh-Hans"
         assistant.bridge = BackendBridge(resources:state,state:state)
         assistant.reachable = true
@@ -250,6 +383,388 @@ import Cocoa
                     ["model": "gpt-5-turbo", "timestamp_seconds": 1761544255, "input_tokens": 5180, "output_tokens": 306, "cached_tokens": 240500, "cache_write_tokens": 0]
                 ]
                 return ["ok":true,"snapshot_id":"fixture-snapshot","rows":eventRows,"total":129,"scope":"全部 344 个会话数据库"]
+            case "insights_summary":
+                let isEn = L10n.shared.currentLocale == "en"
+                let rangeId = payload["range"] as? String ?? "90d"
+                let cardsDict: [String: Any] = [
+                    "quota_value": [
+                        "id": "quota_value",
+                        "title": isEn ? "Quota Value" : "额度价值",
+                        "subtitle": isEn ? "PRO 5h pool estimate" : "PRO 5h 池估算",
+                        "headline_value": "$42.6",
+                        "headline_unit": isEn ? "/ 5h cycle" : "/ 5h 周期",
+                        "summary_line": isEn ? "4 valid cycles · median $42.2" : "4 个有效周期 · 中位 $42.2",
+                        "narrative": [isEn ? "Estimated full-cycle compute value averages $42.6." : "近 4 个有效周期平均等效满额价值约 $42.6。"],
+                        "sparkline": [36.2, 41.8, 44.5, 42.6],
+                        "has_data": true,
+                        "data": [
+                            "status": "ready",
+                            "valid_cycle_count": 4,
+                            "primary_valid_cycle_count": 4,
+                            "total_valid_cycle_count": 4,
+                            "series": [[
+                                "series_id": "claude-5h-pro",
+                                "pool_key": "claude",
+                                "pool_display_name": "Claude",
+                                "window_kind": "5h",
+                                "subscription_tier": "PRO",
+                                "headline_value": "$42.6",
+                                "headline_unit": isEn ? "/ 5h cycle" : "/ 5h 周期",
+                                "badge": isEn ? "4 cycles" : "4 周期",
+                                "avg_implied_full_usd": 42.2,
+                                "metrics": [
+                                    ["label": isEn ? "Valid Cycles" : "有效周期", "value": "4", "detail": "≥10%"],
+                                    ["label": isEn ? "Avg Value" : "均值估算", "value": "$42.2", "detail": "PRO 5h"],
+                                    ["label": isEn ? "Avg Cache" : "均值缓存", "value": "82%", "detail": "Claude"]
+                                ],
+                                "points": [
+                                    ["date_label": "11-01", "implied_full_usd": 36.2, "max_used_pct": 80, "is_rough": false, "cache_rate_pct": 78],
+                                    ["date_label": "11-12", "implied_full_usd": 41.8, "max_used_pct": 85, "is_rough": false, "cache_rate_pct": 81],
+                                    ["date_label": "11-24", "implied_full_usd": 44.5, "max_used_pct": 90, "is_rough": false, "cache_rate_pct": 83],
+                                    ["date_label": "12-03", "implied_full_usd": 42.6, "max_used_pct": 82, "is_rough": true, "cache_rate_pct": 84]
+                                ]
+                            ], [
+                                "series_id": "gemini-weekly-pro",
+                                "pool_key": "gemini",
+                                "pool_display_name": "Gemini",
+                                "window_kind": "weekly",
+                                "subscription_tier": "PRO",
+                                "headline_value": "$88.4",
+                                "headline_unit": isEn ? "/ weekly" : "/ 每周",
+                                "badge": "+6%",
+                                "avg_implied_full_usd": 88.4,
+                                "metrics": [
+                                    ["label": isEn ? "Valid Cycles" : "有效周期", "value": "3", "detail": "≥10%"],
+                                    ["label": isEn ? "Avg Value" : "均值估算", "value": "$88.4", "detail": "PRO Weekly"],
+                                    ["label": isEn ? "Avg Cache" : "均值缓存", "value": "76%", "detail": "Gemini"]
+                                ],
+                                "points": [
+                                    ["date_label": "11-10", "implied_full_usd": 84.0, "max_used_pct": 70, "is_rough": false],
+                                    ["date_label": "11-17", "implied_full_usd": 89.2, "max_used_pct": 80, "is_rough": false],
+                                    ["date_label": "11-24", "implied_full_usd": 92.0, "max_used_pct": 88, "is_rough": false]
+                                ]
+                            ]],
+                            "series_summaries": [[
+                                "series_id": "claude-5h-pro",
+                                "pool_key": "claude",
+                                "pool_display_name": "Claude",
+                                "window_kind": "5h",
+                                "subscription_tier": "PRO",
+                                "headline_value": "$42.6",
+                                "headline_unit": isEn ? "/ 5h cycle" : "/ 5h 周期",
+                                "badge": isEn ? "4 cycles" : "4 周期",
+                                "avg_implied_full_usd": 42.2,
+                                "metrics": [
+                                    ["label": isEn ? "Valid Cycles" : "有效周期", "value": "4", "detail": "≥10%"],
+                                    ["label": isEn ? "Avg Value" : "均值估算", "value": "$42.2", "detail": "PRO 5h"],
+                                    ["label": isEn ? "Avg Cache" : "均值缓存", "value": "82%", "detail": "Claude"]
+                                ]
+                            ], [
+                                "series_id": "gemini-weekly-pro",
+                                "pool_key": "gemini",
+                                "pool_display_name": "Gemini",
+                                "window_kind": "weekly",
+                                "subscription_tier": "PRO",
+                                "headline_value": "$88.4",
+                                "headline_unit": isEn ? "/ weekly" : "/ 每周",
+                                "badge": "+6%",
+                                "avg_implied_full_usd": 88.4,
+                                "metrics": [
+                                    ["label": isEn ? "Valid Cycles" : "有效周期", "value": "3", "detail": "≥10%"],
+                                    ["label": isEn ? "Avg Value" : "均值估算", "value": "$88.4", "detail": "PRO Weekly"],
+                                    ["label": isEn ? "Avg Cache" : "均值缓存", "value": "76%", "detail": "Gemini"]
+                                ]
+                            ]]
+                        ]
+                    ],
+                    "compute_value": [
+                        "id": "compute_value",
+                        "title": isEn ? "Compute Value" : "算力账单",
+                        "subtitle": isEn ? "API equivalent spend & cache savings" : "等效 API 消费与上下文缓存节省",
+                        "headline_value": "$410.25",
+                        "headline_unit": isEn ? "Saved $184" : "已省 $184",
+                        "summary_line": isEn ? "128M tokens · saved $184" : "1.28 亿 tokens · 缓存省 $184",
+                        "metrics": [
+                            ["label": isEn ? "Pre-Cache Cost" : "缓存前花费", "value": "$594.25", "detail": isEn ? "128M tokens" : "128M Token"],
+                            ["label": isEn ? "Cache Cost Cut" : "缓存降本幅度", "value": "31.0%", "detail": isEn ? "Bill cut to 1/1.4×" : "账单压缩至 1/1.4"],
+                            ["label": isEn ? "Peak Period" : "最重度周期", "value": "$61.00", "detail": "12-04 · 22.8M"]
+                        ],
+                        "insights": [
+                            ["kind": "highlight", "title": isEn ? "Context cache cut costs by 31.0%" : "上下文缓存已为你降本 31.0%", "detail": isEn ? "Equivalent API spend reached $410.25 across this window while prompt caching saved $184.00." : "区间等效 API 消费 $410.25，上下文缓存为你节省约 $184.00（降本 31.0%）。"],
+                            ["kind": "benchmark", "title": isEn ? "Peak compute period" : "算力消耗巅峰周期", "detail": isEn ? "Peak volume occurred on 12-04 at $61.00 (22.8M tokens)." : "算力消耗峰值出现在 12-04，达 $61.00（22.8M Token）。"],
+                            ["kind": "tip", "title": isEn ? "Locked historical rate ledger" : "历史锁定费率核算", "detail": isEn ? "Every request is billed using the public rate active at execution time without mutating past records." : "每笔消耗按发生时刻的公开费率锁定记账，后续价格调整不篡改历史账本。"]
+                        ],
+                        "narrative": [isEn ? "Consistent daily usage across Claude and Gemini." : "日均算力消耗平稳，主要由 Claude 与 Gemini 贡献。"],
+                        "sparkline": [24.0, 38.0, 52.0, 61.0, 49.0],
+                        "has_data": true,
+                        "data": [
+                            "total_usd": 410.25,
+                            "total_cache_saved_usd": 184.0,
+                            "total_gross_usd": 594.25,
+                            "cache_save_pct": 31.0,
+                            "pricing_coverage": "full",
+                            "priced_token_pct": 100,
+                            "cost_breakdown": [
+                                "output_usd": 168.0,
+                                "input_usd": 112.25,
+                                "cache_write_usd": 74.0,
+                                "cache_read_usd": 56.0,
+                                "has_breakdown": true
+                            ],
+                            "buckets": [
+                                ["label": "11-28", "usd": 24.0, "cache_saved_usd": 12.0, "save_pct": 33.3, "tokens": 9_000_000],
+                                ["label": "11-30", "usd": 38.0, "cache_saved_usd": 18.0, "save_pct": 32.1, "tokens": 14_200_000],
+                                ["label": "12-02", "usd": 52.0, "cache_saved_usd": 24.0, "save_pct": 31.6, "tokens": 19_500_000],
+                                ["label": "12-04", "usd": 61.0, "cache_saved_usd": 29.0, "save_pct": 32.2, "tokens": 22_800_000]
+                            ]
+                        ]
+                    ],
+                    "model_mix": [
+                        "id": "model_mix",
+                        "title": isEn ? "Model Mix" : "模型偏好",
+                        "subtitle": isEn ? "Top model share" : "主力模型占比",
+                        "headline_value": "54%",
+                        "headline_unit": "Claude Opus",
+                        "summary_line": isEn ? "4 models used" : "使用 4 款模型",
+                        "metrics": [
+                            ["label": isEn ? "Active Models" : "活跃模型数", "value": "4", "detail": isEn ? "1,480 calls" : "1,480 次调用"],
+                            ["label": isEn ? "Deep Thinking" : "深度思考占比", "value": "42.0%", "detail": "HIGH / XHIGH"],
+                            ["label": isEn ? "Runner-Up" : "第二主力模型", "value": "Gemini Pro", "detail": "31.0% · $127.2"]
+                        ],
+                        "narrative": [isEn ? "Claude Opus leads deep coding sessions." : "Claude Opus 承担了超过半数的核心编码任务。"],
+                        "sparkline": [54, 31, 15],
+                        "has_data": true,
+                        "data": [
+                            "default_sub_mode": 0,
+                            "deep_thinking_share_pct": 42.0,
+                            "top_models": [
+                                ["display_name": "Claude Opus 4.6", "short_name": "Opus 4.6", "share_pct": 54.0, "usd": 221.5, "requests": 790, "tokens": 69_000_000],
+                                ["display_name": "Gemini 3 Pro", "short_name": "3 Pro", "share_pct": 31.0, "usd": 127.2, "requests": 460, "tokens": 39_600_000],
+                                ["display_name": "Gemini 3 Flash", "short_name": "3 Flash", "share_pct": 15.0, "usd": 61.5, "requests": 230, "tokens": 19_400_000]
+                            ],
+                            "trend_models": ["claude-opus", "gemini-pro", "gemini-flash"],
+                            "trend_model_labels": ["claude-opus": "Claude Opus 4.6", "gemini-pro": "Gemini 3 Pro", "gemini-flash": "Gemini 3 Flash"],
+                            "trend_model_short_labels": ["claude-opus": "Opus 4.6", "gemini-pro": "3 Pro", "gemini-flash": "3 Flash"],
+                            "trend_buckets": [
+                                ["label": "2026-09", "is_empty": false, "shares": ["claude-opus": 42.0, "gemini-pro": 38.0, "gemini-flash": 20.0]],
+                                ["label": "2026-10", "is_empty": false, "shares": ["claude-opus": 48.0, "gemini-pro": 35.0, "gemini-flash": 17.0]],
+                                ["label": "2026-11", "is_empty": false, "shares": ["claude-opus": 56.0, "gemini-pro": 30.0, "gemini-flash": 14.0]],
+                                ["label": "2026-12", "is_empty": false, "shares": ["claude-opus": 61.0, "gemini-pro": 28.0, "gemini-flash": 11.0]]
+                            ],
+                            "handoff_pairs": [
+                                ["from_model": "gemini-flash", "from_display_name": "Gemini 3 Flash", "to_model": "claude-opus", "to_display_name": "Claude Opus 4.6", "count": 48, "share_pct": 60.0],
+                                ["from_model": "claude-opus", "from_display_name": "Claude Opus 4.6", "to_model": "gemini-pro", "to_display_name": "Gemini 3 Pro", "count": 32, "share_pct": 40.0]
+                            ],
+                            "effort_breakdown": [
+                                ["effort": "high", "share_pct": 42.0, "requests": 620],
+                                ["effort": "medium", "share_pct": 58.0, "requests": 860]
+                            ]
+                        ]
+                    ],
+                    "cache_hit": [
+                        "id": "cache_hit",
+                        "title": isEn ? "Cache Hit" : "缓存效率",
+                        "subtitle": isEn ? "Prompt cache ratio" : "提示缓存命中率",
+                        "headline_value": "82.4%",
+                        "headline_unit": isEn ? "Hit Rate" : "命中率",
+                        "summary_line": isEn ? "Saved ~$184" : "约省 $184",
+                        "narrative": [isEn ? "Long context reuse keeps cache efficiency above 80%." : "长上下文复用良好，缓存命中率稳定在 80% 以上。"],
+                        "sparkline": [76.0, 80.5, 84.2, 82.4],
+                        "has_data": true,
+                        "badge": isEn ? "High Reuse" : "高复用",
+                        "data": [
+                            "overall_hit_rate_pct": 82.4,
+                            "cached_share_pct": 82.4,
+                            "write_share_pct": 10.2,
+                            "uncached_share_pct": 7.4,
+                            "buckets": [
+                                ["label": "11-28", "hit_rate_pct": 76.0],
+                                ["label": "12-01", "hit_rate_pct": 80.5],
+                                ["label": "12-04", "hit_rate_pct": 82.4]
+                            ],
+                            "by_model": [
+                                ["display_name": "Claude Opus 4.6", "short_name": "Opus 4.6", "hit_rate_pct": 85.1, "write_share_pct": 9.1, "uncached_share_pct": 5.8, "requests": 790, "low_sample": false],
+                                ["display_name": "Gemini 3 Pro", "short_name": "3 Pro", "hit_rate_pct": 78.4, "write_share_pct": 11.8, "uncached_share_pct": 9.8, "requests": 460, "low_sample": false],
+                                ["display_name": "Gemini 3 Flash", "short_name": "3 Flash", "hit_rate_pct": 71.2, "write_share_pct": 14.5, "uncached_share_pct": 14.3, "requests": 230, "low_sample": false]
+                            ],
+                            "prompt_size_buckets": [
+                                ["id": "le_32k", "requests": 240, "share_pct": 16.2, "tokens": 4_800_000],
+                                ["id": "32k_100k", "requests": 620, "share_pct": 41.9, "tokens": 39_000_000],
+                                ["id": "100k_200k", "requests": 480, "share_pct": 32.4, "tokens": 62_000_000],
+                                ["id": "gt_200k", "requests": 140, "share_pct": 9.5, "tokens": 31_000_000]
+                            ]
+                        ]
+                    ],
+                    "coding_rhythm": [
+                        "id": "coding_rhythm",
+                        "title": isEn ? "Coding Rhythm" : "编码节律",
+                        "subtitle": isEn ? "Peak hour" : "高频时段",
+                        "headline_value": "22:00",
+                        "headline_unit": isEn ? "Peak" : "峰值",
+                        "summary_line": isEn ? "42 active days" : "活跃 42 天",
+                        "narrative": [isEn ? "Most intensive coding happens between 20:00 and 23:00." : "最集中的编码时段分布在 20:00 至 23:00。"],
+                        "sparkline": [2, 5, 12, 24, 38, 18],
+                        "has_data": true,
+                        "badge": isEn ? "Night Owl" : "深夜极客",
+                        "data": [
+                            "peak_hour": 22,
+                            "weekday_share_pct": 74,
+                            "weekend_share_pct": 26,
+                            "hourly_requests": [0, 0, 0, 0, 0, 0, 0, 2, 5, 12, 18, 16, 10, 14, 20, 22, 19, 15, 12, 18, 28, 34, 42, 21],
+                            "heatmap_requests": [
+                                [0,0,0,0,0,0,0,1,2,3,4,4,2,3,4,5,4,3,2,4,6,8,10,5],
+                                [0,0,0,0,0,0,0,0,1,4,6,5,3,5,7,8,6,5,4,6,9,12,15,6],
+                                [0,0,0,0,0,0,0,0,2,5,7,6,4,5,8,9,7,6,5,7,10,13,16,7],
+                                [0,0,0,0,0,0,0,1,2,4,6,5,3,6,8,9,8,6,5,8,11,14,18,8],
+                                [0,0,0,0,0,0,0,0,1,4,5,5,4,5,7,7,6,5,4,7,10,12,14,6],
+                                [0,0,0,0,0,0,0,0,1,3,5,4,3,4,6,6,5,4,3,5,8,10,12,5],
+                                [0,0,0,0,0,0,0,0,0,2,3,3,2,3,4,4,4,3,2,4,6,8,9,4]
+                            ],
+                            "daily": [["date": "2026-12-02", "requests": 42, "tokens": 6_400_000], ["date": "2026-12-04", "requests": 58, "tokens": 9_100_000]]
+                        ]
+                    ],
+                    "token_velocity": [
+                        "id": "token_velocity",
+                        "title": isEn ? "Token Velocity" : "生成速度",
+                        "subtitle": isEn ? "Weighted output speed" : "加权输出速率",
+                        "headline_value": "148.6",
+                        "headline_unit": "tok/s",
+                        "summary_line": isEn ? "Peak 214 tok/s" : "峰值 214 tok/s",
+                        "narrative": [isEn ? "Fast token streaming across recent sessions." : "近期会话输出流畅，峰值速率达 214 tok/s。"],
+                        "sparkline": [128.0, 142.0, 156.0, 148.6],
+                        "has_data": true,
+                        "data": [
+                            "avg_tps": 148.6,
+                            "median_ttft_sec": 1.24,
+                            "p90_ttft_sec": 3.40,
+                            "buckets": [
+                                ["label": "11-28", "avg_tps": 128.0, "median_ttft_sec": 1.35, "p90_ttft_sec": 3.60],
+                                ["label": "12-01", "avg_tps": 142.0, "median_ttft_sec": 1.22, "p90_ttft_sec": 3.30],
+                                ["label": "12-04", "avg_tps": 148.6, "median_ttft_sec": 1.18, "p90_ttft_sec": 3.10]
+                            ],
+                            "by_model": [
+                                ["display_name": "Gemini 3 Flash", "short_name": "3 Flash", "avg_tps": 214.0, "median_ttft_sec": 0.68, "p90_ttft_sec": 1.45, "sample_count": 230],
+                                ["display_name": "Gemini 3 Pro", "short_name": "3 Pro", "avg_tps": 152.0, "median_ttft_sec": 1.15, "p90_ttft_sec": 2.60, "sample_count": 460],
+                                ["display_name": "Claude Opus 4.6", "short_name": "Opus 4.6", "avg_tps": 112.4, "median_ttft_sec": 1.86, "p90_ttft_sec": 4.20, "sample_count": 790]
+                            ],
+                            "by_effort": [
+                                ["group": "standard", "requests": 860, "avg_tps": 168.0, "median_ttft_sec": 0.92, "p90_ttft_sec": 2.10, "speed_sample_count": 720, "ttft_sample_count": 700],
+                                ["group": "deep", "requests": 620, "avg_tps": 118.4, "median_ttft_sec": 2.45, "p90_ttft_sec": 5.30, "speed_sample_count": 510, "ttft_sample_count": 490]
+                            ]
+                        ]
+                    ],
+                    "session_depth": [
+                        "id": "session_depth",
+                        "title": isEn ? "Session Depth" : "会话深度",
+                        "subtitle": isEn ? "Turns per session" : "单会话轮次",
+                        "headline_value": "18.4",
+                        "headline_unit": isEn ? "turns" : "轮/会话",
+                        "summary_line": isEn ? "Max 96 turns" : "最长 96 轮",
+                        "narrative": [isEn ? "Balanced multi-turn engineering conversations." : "偏向多轮深度协作开发，最长单会话 96 轮。"],
+                        "sparkline": [18, 46, 28, 8],
+                        "has_data": true,
+                        "data": [
+                            "distribution": [
+                                ["id": "short", "label": isEn ? "Quick" : "快速问答", "range_label": isEn ? "1–5 steps" : "1–5 步", "sessions": 18, "share_pct": 18.0],
+                                ["id": "medium", "label": isEn ? "Standard" : "常规迭代", "range_label": isEn ? "6–20 steps" : "6–20 步", "sessions": 46, "share_pct": 46.0],
+                                ["id": "long", "label": isEn ? "Long" : "长程推进", "range_label": isEn ? "21–60 steps" : "21–60 步", "sessions": 28, "share_pct": 28.0],
+                                ["id": "deep", "label": isEn ? "Deep" : "超长深潜", "range_label": isEn ? "61+ steps" : "61+ 步", "sessions": 8, "share_pct": 8.0]
+                            ],
+                            "by_model": [
+                                ["display_name": "Claude Opus 4.6", "sessions": 58, "avg_turns": 22.4, "median_turns": 18.0, "p90_turns": 48.0],
+                                ["display_name": "Gemini 3 Pro", "sessions": 42, "avg_turns": 12.1, "median_turns": 10.0, "p90_turns": 28.0]
+                            ],
+                            "environment_share": ["has_ssh": false, "local_share_pct": 100.0, "ssh_share_pct": 0.0]
+                        ]
+                    ],
+                    "dev_profile": [
+                        "id": "dev_profile",
+                        "title": isEn ? "Dev Profile" : "开发画像",
+                        "subtitle": isEn ? "Local signature" : "本机特征画像",
+                        "headline_value": isEn ? "Night Architect" : "深夜架构师",
+                        "headline_unit": "",
+                        "summary_line": isEn ? "Deep focus · High cache" : "深度长会话 · 高缓存",
+                        "narrative": [isEn ? "Late-evening deep dives with strong context reuse." : "擅长晚间深度攻坚并充分利用长上下文缓存。"],
+                        "sparkline": [82, 74, 91, 68],
+                        "has_data": true,
+                        "data": [
+                            "status": "ready",
+                            "traits": isEn ? ["Night Owl", "Cache Master", "Deep Context"] : ["夜航选手", "缓存达人", "长上下文"],
+                            "modifiers": [
+                                ["id": "night_owl", "label": isEn ? "Night Owl" : "夜航选手", "detail": "22:00"],
+                                ["id": "high_cache", "label": isEn ? "Cache Master" : "缓存达人", "detail": "82.4%"]
+                            ],
+                            "archetype_tagline": isEn ? "Compact high-reuse context with steady engineering cadence." : "上下文结构紧凑稳定，缓存复用率长期维持高位。",
+                            "dimensions": [
+                                ["id": "cache_reuse", "label": isEn ? "Context Reuse" : "上下文复用力", "axis_short_label": isEn ? "Cache" : "复用", "score_pct": 92.8, "value_label": "92.8%", "detail": isEn ? "Compact high-reuse context" : "上下文紧凑稳定", "is_archetype_driver": true],
+                                ["id": "deep_thinking", "label": isEn ? "Deep Reasoning" : "深度思考倾向", "axis_short_label": isEn ? "Depth" : "思考", "score_pct": 42.0, "value_label": "42.0%", "detail": "HIGH / XHIGH"],
+                                ["id": "session_depth", "label": isEn ? "Thread Depth" : "长会话攻坚度", "axis_short_label": isEn ? "Threads" : "深潜", "score_pct": 64.0, "value_label": "64.0%", "detail": isEn ? "21+ step threads" : "21 步以上长程攻坚"],
+                                ["id": "model_agility", "label": isEn ? "Model Breadth" : "多模广度", "axis_short_label": isEn ? "Breadth" : "广度", "score_pct": 76.0, "value_label": "3", "detail": isEn ? "Multi-model synergy" : "多模型协同切换"],
+                                ["id": "cadence_stability", "label": isEn ? "Cadence Consistency" : "活跃稳定度", "axis_short_label": isEn ? "Cadence" : "节律", "score_pct": 82.0, "value_label": "82%", "detail": isEn ? "42 of 51 days active" : "51 天跨度内活跃 42 天"]
+                            ],
+                            "highlights": [
+                                ["id": "streak", "label": isEn ? "Longest Streak" : "最长连击", "value": isEn ? "14 days" : "14 天", "detail": "2026-11-18 ~ 12-01"],
+                                ["id": "peak_day", "label": isEn ? "Peak Day" : "单日峰值", "value": "22.8M", "detail": "2026-12-04"],
+                                ["id": "marathon", "label": isEn ? "Deepest Thread" : "最长深潜", "value": isEn ? "96 steps" : "96 步", "detail": "Claude Opus 4.6"]
+                            ]
+                        ]
+                    ]
+                ]
+                return [
+                    "ok": true,
+                    "report": [
+                        "schema_version": 2,
+                        "meta": [
+                            "range": rangeId,
+                            "actual_start_date": "2026-09-10",
+                            "actual_end_date": "2026-12-06",
+                            "active_days": 42,
+                            "total_requests": 1480,
+                            "available_years": [2026]
+                        ],
+                        "filters": [
+                            "selected_account_id": "all",
+                            "selected_environment_id": "all",
+                            "has_ssh_data": false
+                        ],
+                        "card_groups": [
+                            ["id": "spotlight", "title": isEn ? "Spotlight" : "首屏聚焦", "cards": [["id": "dev_profile", "weight": "hero"], ["id": "model_mix", "weight": "wide"]]],
+                            ["id": "efficiency_value", "title": isEn ? "Efficiency, Value & Quota" : "效率、价值与配额", "cards": [["id": "compute_value", "weight": "standard"], ["id": "cache_hit", "weight": "standard"], ["id": "quota_value", "weight": "standard"]]],
+                            ["id": "rhythm_experience", "title": isEn ? "Rhythm, Depth & Feel" : "节律、深潜与体感", "cards": [["id": "coding_rhythm", "weight": "standard"], ["id": "session_depth", "weight": "standard"], ["id": "token_velocity", "weight": "standard"]]]
+                        ],
+                        "cards": cardsDict
+                    ]
+                ]
+            case "annual_report":
+                let isEn = L10n.shared.currentLocale == "en"
+                if let reqYear = payload["year"] as? Int, reqYear == 2024 {
+                    return ["ok": true, "report": ["has_data": false, "available_years": [2026], "slides": []]]
+                }
+                let slides: [[String: Any]] = [
+                    ["id": "cover", "eyebrow": "01 / 06", "title": isEn ? "Your 2026" : "你的 2026", "headline_value": "128.0M", "headline_unit": "Tokens", "caption": isEn ? "Coverage: 2026-09-10 – 2026-12-06" : "数据覆盖：2026-09-10 – 2026-12-06", "bullets": [isEn ? "1,480 requests" : "1,480 次调用"], "data": [:]],
+                    ["id": "model_journey", "eyebrow": "02 / 06", "title": isEn ? "Your Core Engine & Stack" : "最默契的主力与演进", "headline_value": "Claude Opus", "headline_unit": "54%", "caption": isEn ? "Primary engine & monthly evolution" : "本命引擎与时代演变", "bullets": [], "data": ["top_models": [["display_name": "Claude Opus", "share_pct": 54.0], ["display_name": "Gemini Pro", "share_pct": 31.0]], "months": [["month": "2026-10", "display_name": "Gemini Pro", "share_pct": 52.0], ["month": "2026-11", "display_name": "Claude Opus", "share_pct": 60.0]]]],
+                    ["id": "compute_alchemy", "eyebrow": "03 / 06", "title": isEn ? "The Compound Power of Cache" : "上下文复用的复利奇迹", "headline_value": "$410.25", "headline_unit": "82.4%", "caption": isEn ? "Monthly equivalent spend & cache" : "月度等效算力与缓存节省", "bullets": [], "data": ["monthly": [["month": "2026-10", "usd": 120.0, "cache_saved_usd": 220.0], ["month": "2026-11", "usd": 180.0, "cache_saved_usd": 340.0]]]],
+                    ["id": "rhythm_and_depth", "eyebrow": "04 / 06", "title": isEn ? "When Flow Runs Deep" : "心流节律与最深一役", "headline_value": "22:00", "headline_unit": isEn ? "96 steps" : "96 步", "caption": isEn ? "Hourly activity & deepest session" : "24 小时生物钟与深潜战役", "bullets": [isEn ? "Longest session: 96 steps" : "最长会话：96 步"], "data": ["hourly_requests": [0, 0, 0, 0, 0, 0, 0, 2, 5, 12, 18, 16, 10, 14, 20, 22, 19, 15, 12, 18, 28, 34, 42, 21]]],
+                    ["id": "memorable_moments", "eyebrow": "05 / 06", "title": isEn ? "Timestamps Worth Keeping" : "值得铭记的时间坐标", "headline_value": "2026-10-18", "headline_unit": "130.3M", "caption": isEn ? "Three real moments from your year" : "从整年日志里打捞出的三帧真实瞬间", "bullets": [], "data": [:]],
+                    ["id": "dev_profile", "eyebrow": "06 / 06", "title": isEn ? "Developer Passport" : "年度开发者档案", "headline_value": isEn ? "Midnight Architect" : "午夜星轨建筑师", "headline_unit": "2026", "caption": isEn ? "Built locally with GravityBox" : "由 GravityBox 本地生成", "bullets": [], "data": ["traits": isEn ? ["Night Owl", "Cache Master"] : ["夜航选手", "缓存达人"]]]
+                ]
+                return ["ok": true, "report": ["has_data": true, "available_years": [2026], "slides": slides]]
+            case "insights_poster_svg":
+                let isLightPoster = (payload["theme"] as? String) == "light"
+                let isLongPoster = (payload["kind"] as? String) == "annual_long"
+                let posterH = isLongPoster ? 2400 : 1440
+                let bg = isLightPoster ? "#F7F4EE" : "#111214"
+                let card = isLightPoster ? "#F0ECE3" : "#1B1D21"
+                let accent = isLightPoster ? "#2454A6" : "#6B9CF2"
+                let accentAlt = isLightPoster ? "#1E6B52" : "#56B896"
+                let fg = isLightPoster ? "#141413" : "#F4F0E8"
+                let muted = isLightPoster ? "#6B6860" : "#9E998E"
+                let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1080\" height=\"\(posterH)\" viewBox=\"0 0 1080 \(posterH)\"><rect width=\"1080\" height=\"\(posterH)\" fill=\"\(bg)\"/><text x=\"68\" y=\"100\" fill=\"\(accent)\" font-family=\"-apple-system,sans-serif\" font-size=\"24\" font-weight=\"700\">ANTIGRAVITY REPLAY '26</text><text x=\"68\" y=\"188\" fill=\"\(fg)\" font-family=\"-apple-system,sans-serif\" font-size=\"62\" font-weight=\"800\">675.47M Tokens</text><rect x=\"68\" y=\"250\" width=\"944\" height=\"320\" rx=\"24\" fill=\"\(card)\" stroke=\"\(accent)\" stroke-opacity=\"0.28\" stroke-width=\"2\"/><text x=\"540\" y=\"432\" text-anchor=\"middle\" fill=\"\(fg)\" font-family=\"ui-monospace,monospace\" font-size=\"76\" font-weight=\"800\">675.47M</text><rect x=\"68\" y=\"620\" width=\"456\" height=\"260\" rx=\"20\" fill=\"\(card)\"/><text x=\"104\" y=\"760\" fill=\"\(accent)\" font-family=\"-apple-system,sans-serif\" font-size=\"44\" font-weight=\"800\">Opus 4.6</text><rect x=\"556\" y=\"620\" width=\"456\" height=\"260\" rx=\"20\" fill=\"\(card)\"/><text x=\"592\" y=\"760\" fill=\"\(accentAlt)\" font-family=\"ui-monospace,monospace\" font-size=\"48\" font-weight=\"800\">$6,399</text><rect x=\"68\" y=\"920\" width=\"944\" height=\"380\" rx=\"20\" fill=\"\(card)\"/><rect x=\"104\" y=\"1000\" width=\"240\" height=\"220\" rx=\"12\" fill=\"\(accent)\" fill-opacity=\"0.82\"/><rect x=\"380\" y=\"1000\" width=\"260\" height=\"220\" rx=\"12\" fill=\"\(accentAlt)\" fill-opacity=\"0.78\"/><rect x=\"676\" y=\"1000\" width=\"296\" height=\"220\" rx=\"12\" fill=\"\(accent)\" fill-opacity=\"0.42\"/><text x=\"68\" y=\"\(posterH - 46)\" fill=\"\(muted)\" font-family=\"ui-monospace,monospace\" font-size=\"20\">GravityBox</text></svg>"
+                if isLongPoster {
+                    return ["ok": true, "width": 1080, "height": posterH, "svg": svg]
+                }
+                let sixPages: [[String: Any]] = (0..<6).map { _ in ["width": 1080, "height": 1440, "svg": svg] }
+                return ["ok": true, "width": 1080, "height": 1440, "svg": svg, "pages": sixPages]
             case "maintenance_scan":
                 let reqRetention = intVal(payload, "retentionDays", fallback: 7)
                 var scanEntries: [[String: Any]] = [
@@ -438,7 +953,7 @@ import Cocoa
             window.appearance = NSAppearance(named:appearance)
             for size in [NSSize(width:880,height:580),NSSize(width:960,height:640),NSSize(width:1100,height:760)] {
                 window.setFrame(NSRect(origin:window.frame.origin,size:size),display:true)
-                for page in 0..<5 {
+                for page in 0..<6 {
                     assistant.selectPage(page); pump()
                     if page == 1 {
                         waitUntil(step: 0.01, description: "\(theme)-\(Int(size.width))x\(Int(size.height)) AccountsPage to settle \(accounts.count) cards") {
@@ -450,6 +965,10 @@ import Cocoa
                     } else if page == 2 {
                         waitUntil(step: 0.01, description: "\(theme)-\(Int(size.width))x\(Int(size.height)) UsagePage to finish loading") {
                             assistant.usagePage?.loading == false
+                        }
+                    } else if page == 3 {
+                        waitUntil(step: 0.01, description: "\(theme)-\(Int(size.width))x\(Int(size.height)) InsightsPage to finish loading") {
+                            assistant.insightsPage?.loading == false
                         }
                     }
                     window.contentView?.layoutSubtreeIfNeeded()
@@ -577,8 +1096,9 @@ import Cocoa
             } else {
                 check(false, "AddAccountSheet missing zh save subtitle")
             }
-            if let importSubLbl = singleLabels.first(where: { $0.stringValue == "支持导入 GravityBox 备份文件、单账号 JSON 或账号文件夹" }) {
+            if let importSubLbl = singleLabels.first(where: { $0.stringValue == "导入 JSON 备份与文件夹，或自动扫描其他工具的本机账号" }) {
                 verifyLabelNotTruncated(importSubLbl, context: "Three-card zh import subtitle")
+                check(importSubLbl.bounds.height <= 34, "Zh import subtitle must stay within 2 lines (got \(importSubLbl.bounds.height))")
             } else {
                 check(false, "AddAccountSheet missing zh import subtitle")
             }
@@ -609,14 +1129,17 @@ import Cocoa
             check(singleEnLabels.contains { $0.stringValue == "Current Antigravity Account" }, "English hot-switch must update card 1 title")
             check(singleEnLabels.contains { $0.stringValue == "Import Accounts" }, "English hot-switch must update card 2 title")
             check(singleEnLabels.contains { $0.stringValue == "Export Accounts" }, "English hot-switch must update card 3 title")
-            check(addSheet.currentButton.title == "Save Current Account" && addSheet.importJsonButton.title == "Choose Files…" && addSheet.exportButton.title == "Export File…" && addSheet.cancelButton.title == "Cancel", "English hot-switch must update card and footer buttons")
+            check(addSheet.currentButton.title == "Save Current Account" && addSheet.importJsonButton.title == "Import" && addSheet.exportButton.title == "Export File…" && addSheet.cancelButton.title == "Cancel", "English hot-switch must update card and footer buttons")
+            let enImportMenuTitles = addSheet.buildImportMenu().items.filter { !$0.isSeparatorItem }.map(\.title)
+            check(enImportMenuTitles == ["Choose Files or Folder…", "Auto-Scan Local Paths…"], "Import pull-down menu must expose English file/folder and auto-scan items (got \(enImportMenuTitles))")
             if let enSub = singleEnLabels.first(where: { $0.stringValue == "Import active Antigravity sign-in session" }) {
                 verifyLabelNotTruncated(enSub, context: "Three-card en save subtitle")
             } else {
                 check(false, "English hot-switch missing card 1 subtitle")
             }
-            if let enImportSub = singleEnLabels.first(where: { $0.stringValue == "Import GravityBox backup files, single-account JSON files, or a folder" }) {
+            if let enImportSub = singleEnLabels.first(where: { $0.stringValue == "Import JSON backups or folders, or auto-scan other local tools" }) {
                 verifyLabelNotTruncated(enImportSub, context: "Three-card en import subtitle")
+                check(enImportSub.bounds.height <= 34, "En import subtitle must stay within 2 lines (got \(enImportSub.bounds.height))")
             } else {
                 check(false, "English hot-switch missing card 2 subtitle")
             }
@@ -676,9 +1199,51 @@ import Cocoa
                 return URL(fileURLWithPath: "/tmp/\(defaultName)")
             }
             exportSheet.exportAccounts(); pump()
-            assistant.bridge.fixtureReply = prevFixtureReplyForImport
             check((exportedPayloadFromSheet?["confirmed"] as? Bool) == true && (exportedPayloadFromSheet?["path"] as? String)?.hasPrefix("/tmp/gravitybox-accounts-backup-") == true, "Export accounts inside Manage Accounts sheet must send account_export_backup with confirmed: true")
             exportSheet.dismiss(); waitForSheetDetach(on: window, description: "Export AddAccountSheet to detach")
+
+            // Selective export picker + accountIds payload verification
+            let selectiveAccounts: [[String: Any]] = [
+                ["id": "acc-sel-1", "email": "alpha@example.test", "name": "Alpha"],
+                ["id": "acc-sel-2", "email": "beta@example.test", "name": "Beta"],
+                ["id": "acc-sel-3", "email": "gamma@example.test", "name": "Gamma"]
+            ]
+            let selectiveSheet = AddAccountSheet(app: assistant, accountCount: selectiveAccounts.count, accounts: selectiveAccounts, saved: {})
+            let exportOptions = selectiveSheet.resolvedExportOptions()
+            check(exportOptions.map(\.id) == ["acc-sel-1", "acc-sel-2", "acc-sel-3"], "resolvedExportOptions must preserve provided accounts in order")
+            let pickerView = ExportAccountPickerView(options: exportOptions)
+            check(pickerView.selectedIds == ["acc-sel-1", "acc-sel-2", "acc-sel-3"], "ExportAccountPickerView must select all accounts by default")
+            pickerView.selectNoneClicked()
+            check(pickerView.selectedIds.isEmpty, "ExportAccountPickerView Clear must deselect all accounts")
+            pickerView.setSelected(true, forId: "acc-sel-2")
+            check(pickerView.selectedIds == ["acc-sel-2"], "ExportAccountPickerView must allow toggling individual accounts")
+            // English header must not truncate the (10/10) selection count
+            L10n.shared.setLanguage("en", notify: false)
+            let tenOptions = (1...10).map { ExportAccountOption(id: "acc-en-\($0)", title: "user\($0)@example.test", tooltip: "user\($0)@example.test") }
+            let enPicker = ExportAccountPickerView(options: tenOptions)
+            check(enPicker.summaryLabel.stringValue.contains("(10/10)"), "English ExportAccountPickerView summary must include (10/10) count")
+            check(enPicker.summaryLabel.fittingSize.width <= enPicker.summaryLabel.frame.width + 1, "English ExportAccountPickerView summary must fit without truncating count (fit=\(enPicker.summaryLabel.fittingSize.width), frame=\(enPicker.summaryLabel.frame.width))")
+            L10n.shared.setLanguage("zh-Hans", notify: false)
+            // Privacy mask must protect both title and tooltip in export picker options
+            let prevPrivacyMaskForExport = assistant.configuration.value.privacyMaskAccounts
+            assistant.configuration.value.privacyMaskAccounts = true
+            let maskedExportOptions = selectiveSheet.resolvedExportOptions()
+            check(maskedExportOptions.allSatisfy { !$0.title.contains("alpha@example.test") && !$0.tooltip.contains("alpha@example.test") && !$0.title.contains("beta@example.test") && !$0.tooltip.contains("beta@example.test") }, "Export picker options must mask raw emails in both title and tooltip when privacy mask is enabled")
+            assistant.configuration.value.privacyMaskAccounts = prevPrivacyMaskForExport
+            exportedPayloadFromSheet = nil
+            selectiveSheet.show(in: window, onDismiss: {})
+            selectiveSheet.exportSelectionHook = { opts in
+                check(opts.count == 3, "exportSelectionHook must receive all exportable options")
+                return ["acc-sel-2"]
+            }
+            selectiveSheet.exportSavePanelHook = { defaultName in
+                URL(fileURLWithPath: "/tmp/\(defaultName)")
+            }
+            selectiveSheet.exportAccounts(); pump()
+            assistant.bridge.fixtureReply = prevFixtureReplyForImport
+            let sentAccountIds = exportedPayloadFromSheet?["accountIds"] as? [String]
+            check(sentAccountIds == ["acc-sel-2"], "Selective account export must include chosen accountIds in account_export_backup payload")
+            selectiveSheet.dismiss(); waitForSheetDetach(on: window, description: "Selective export AddAccountSheet to detach")
             assistant.statusValue = prevStatusForAdd
             let logSheet = UsageLogController(app:assistant,period:"today")
             logSheet.show(in:window,onDismiss:{})
@@ -689,7 +1254,7 @@ import Cocoa
             logSheet.sheet.makeFirstResponder(nil); pump()
             try capture(logSheet.sheet.contentView!,output.appendingPathComponent("\(theme)-usage-log.png"))
             logSheet.closeSheet(); waitForSheetDetach(on: window, description: "UsageLogController to detach")
-            assistant.selectPage(3); pump()
+            assistant.selectPage(4); pump()
             let maintSheet = assistant.preferencesController?.maintenanceSheet ?? MaintenanceSheetController(app: assistant)
             maintSheet.sheet.appearance = NSAppearance(named: appearance)
             maintSheet.cachePage.fetch(force: true); pump()
@@ -846,6 +1411,17 @@ import Cocoa
         menuPanel.selectTab(0, persist: false); menuPanel.panelWillOpen(); pump()
         let multiModelHeight = menuPanel.preferredContentSize.height
         check(menuPanel.selectedTab == 0, "Menu panel must default to Usage tab (0)")
+        func findVisibleSeasonalAnnualDot(_ v: NSView) -> NSView? {
+            if !v.isHidden, let b = v as? NSButton {
+                let lbl = b.accessibilityLabel() ?? ""
+                if lbl.contains("年度回顾") || lbl.contains("Replay") { return b }
+            }
+            for sub in v.subviews {
+                if let hit = findVisibleSeasonalAnnualDot(sub) { return hit }
+            }
+            return nil
+        }
+        check(findVisibleSeasonalAnnualDot(menuPanel.view) == nil, "1.4.0 must hide MenuPanelController seasonalAnnualDot entry")
         check(menuPanel.usageFooterLabel.stringValue.hasPrefix("更新于 "), "Menu usage footer must use concise 更新于 timestamp")
         check(menuPanel.usageFooterLabel.superview === menuPanel.usageRoot, "Menu usage footer must reside directly in usageRoot, outside modelsCard")
         check(menuPanel.tokensTile.valueLabel.stringValue == "98.2M", "Menu usage tab must match Usage KPI tokens")
@@ -1270,11 +1846,12 @@ import Cocoa
         ov.update(force: true)
         check(ov.rightBentoTitleLabel.stringValue == "今日活跃模型", "Single model Bento title must remain 今日活跃模型")
         check(ov.rightBentoCountBadge.stringValue == "1 个模型", "Single model Bento label must show 1 个模型")
-        check(ov.bentoRightStack.arrangedSubviews.filter { $0.accessibilityRole() == .group }.count == 2, "Single model Bento must maintain exactly 2 subrows for layout symmetry")
+        check(ov.bentoRightStack.arrangedSubviews.filter { $0.accessibilityRole() == .group }.count == 1, "Single model Bento must render only the 1 real model row without fake placeholder row")
         func allLabels(_ view: NSView) -> [NSTextField] { (view as? NSTextField).map{[$0]} ?? view.subviews.flatMap{allLabels($0)} }
+        func allButtons(_ view: NSView) -> [NSButton] { (view as? NSButton).map{[$0]} ?? view.subviews.flatMap{allButtons($0)} }
         let singleLabels = allLabels(ov.bentoRightStack).map { $0.stringValue }
         check(singleLabels.contains(where: { $0.contains("占今日全部调用") }), "Single model Bento must state 占今日全部调用")
-        check(singleLabels.contains("查看更多模型统计"), "Single model Bento row 2 must provide guide card 查看更多模型统计")
+        check(!singleLabels.contains("查看更多模型统计") && !singleLabels.contains("-- Token"), "Single model Bento must not render fake placeholder row or -- Token")
 
         // Test zero / inactive models in Overview Bento (e.g. 0 tokens & 0 requests)
         assistant.cachedUsageReportsByPeriod["today"] = [
@@ -1284,14 +1861,13 @@ import Cocoa
         ov.update(force: true)
         check(ov.rightBentoTitleLabel.stringValue == "今日活跃模型", "Zero model Bento title must remain 今日活跃模型")
         check(ov.rightBentoCountBadge.stringValue == "暂无调用", "Zero/inactive model Bento label must show 暂无调用")
-        check(ov.bentoRightStack.arrangedSubviews.filter { $0.accessibilityRole() == .group }.count == 2, "Empty state Bento must display exactly 2 symmetrical subrows")
+        check(ov.trendDetailLabel.isHidden && ov.trendDetailLabel.stringValue.isEmpty, "Empty trend chart must hide the 0-token current-hour detail readout")
+        check(ov.bentoRightStack.arrangedSubviews.filter { $0.accessibilityRole() == .group }.count == 1, "Empty state Bento must display a single centered empty state host instead of 2 fake rows")
         let emptyLabels = allLabels(ov.bentoRightStack).map { $0.stringValue }
-        check(emptyLabels.contains("今日暂无模型调用"), "Empty state Bento row 1 must show 今日暂无模型调用")
-        check(emptyLabels.contains("模型用量明细"), "Empty state Bento row 2 must show 模型用量明细")
-        for box in ov.bentoRightStack.arrangedSubviews.filter({ $0.accessibilityRole() == .group }) {
-            check(box.toolTip == nil || box.toolTip?.isEmpty == true, "Both empty state rows must be read-only without deep-link tooltip")
-            check(box.accessibilityRole() == .group, "Both empty state rows must be accessible display groups, not buttons")
-        }
+        check(emptyLabels.contains("今日暂无模型调用"), "Empty state Bento must show 今日暂无模型调用")
+        check(!emptyLabels.contains("模型用量明细") && !emptyLabels.contains("-- Token") && !emptyLabels.contains("-- 次"), "Empty state Bento must not render fake data placeholders")
+        let emptyBtns = allButtons(ov.bentoRightStack)
+        check(emptyBtns.isEmpty, "Empty state Bento must stay minimal without extra action buttons")
 
         // Restore fixture data
         assistant.cachedUsageReportsByPeriod["today"] = [
@@ -1521,9 +2097,9 @@ import Cocoa
         check(allTextValues(stableSettings.view).contains("刷新与同步"), "Simplified Chinese switch must restore 刷新与同步 section title")
         check(stableSettings.dictionarySyncCheckBtn.title == "立即检查" && stableSettings.dictionarySyncClearBtn.title == "恢复内置", "Dictionary sync action buttons must restore Simplified Chinese localization")
         check(!allTextValues(stableSettings.view).contains("检查更新") && !allTextValues(stableSettings.view).contains("关于"), "Settings UI must extract 关于 section out into its own top-level sidebar tab")
-        assistant.selectPage(4); pump()
+        assistant.selectPage(5); pump()
         let aboutPage = assistant.aboutPage!
-        check(assistant.names == ["总览", "账号", "用量", "设置", "关于"], "Sidebar must contain 5 top-level tabs ending with 关于")
+        check(assistant.names == ["总览", "账号", "用量", "洞察", "设置", "关于"], "Sidebar must contain 6 top-level tabs ending with 关于")
         check(aboutPage.checkUpdateBtn.title == "检查更新", "About page must display 检查更新 button")
         check(aboutPage.statusLine.isHidden && aboutPage.updateStatusLabel.stringValue.isEmpty, "About page must hide idle status subtitle line")
         check(assistant.installUpdateButton?.isHidden == true, "Sidebar installUpdateButton must stay hidden when no update is available")
@@ -1553,7 +2129,7 @@ import Cocoa
             window.contentView?.layoutSubtreeIfNeeded(); pump()
             try capture(window.contentView!, output.appendingPathComponent("\(theme)-hero-install-update-capsule.png"))
         }
-        assistant.selectPage(4); pump()
+        assistant.selectPage(5); pump()
         check(aboutPage.releaseNotesBtn.isHidden, "About page must hide standalone releaseNotesBtn since release notes live inside UpdateSheetController")
         if let rel = assistant.updateManager.availableRelease {
             let formattedNotes = AppUpdateManager.formatReleaseNotes(rel.changelog)
@@ -1648,7 +2224,14 @@ import Cocoa
 
             assistant.selectPage(0); pump()
             assistant.checkForUpdatesFromMenu(); pump()
-            check(assistant.currentPage == 4 && window.activeSheetWindow == nil, "checkForUpdatesFromMenu must navigate inline to About page without opening legacy update sheet")
+            check(assistant.currentPage == 5 && window.activeSheetWindow === assistant.updateSheetController?.sheet, "checkForUpdatesFromMenu with available release must navigate to About page and directly present UpdateSheetController")
+            assistant.updateSheetController?.closeSheet(); waitForSheetDetach(on: window, description: "UpdateSheetController close after menu check")
+            let savedAvailRel = assistant.updateManager.availableRelease
+            assistant.updateManager.simulateRelease(nil)
+            assistant.selectPage(0); pump()
+            assistant.checkForUpdatesFromMenu(); pump()
+            check(assistant.currentPage == 5 && window.activeSheetWindow == nil, "checkForUpdatesFromMenu when up to date must navigate inline to About page without opening update sheet")
+            if let savedAvailRel { assistant.updateManager.simulateRelease(savedAvailRel) }
 
             if let maintSheet = assistant.preferencesController?.maintenanceSheet {
                 maintSheet.show(in: window); pump()
@@ -1657,6 +2240,27 @@ import Cocoa
                 assistant.dismissAllSheetsAndPopovers(); waitForSheetDetach(on: window, description: "dismissAllSheetsAndPopovers to detach")
                 check(window.activeSheetWindow == nil && maintSheet.cachePage.detailPopover == nil && maintSheet.cachePage.activePopoverKind == nil, "dismissAllSheetsAndPopovers must cleanly end attached modal sheets and detail popovers")
             }
+        }
+
+        // Verify navigationVersion 5 -> 6 migration (v1.3.2 5-page -> 6-page with Insights inserted at index 3)
+        do {
+            var navSettings = AppConfiguration()
+            navSettings.navigationVersion = 5
+            navSettings.lastPage = 3 // v1.3.2 Settings
+            navSettings.migrateNavigation()
+            check(navSettings.navigationVersion == 6 && navSettings.lastPage == 4, "navigationVersion 5->6 must migrate Settings lastPage 3->4")
+
+            var navAbout = AppConfiguration()
+            navAbout.navigationVersion = 5
+            navAbout.lastPage = 4 // v1.3.2 About
+            navAbout.migrateNavigation()
+            check(navAbout.navigationVersion == 6 && navAbout.lastPage == 5, "navigationVersion 5->6 must migrate About lastPage 4->5")
+
+            var navUsage = AppConfiguration()
+            navUsage.navigationVersion = 5
+            navUsage.lastPage = 2 // Usage stays 2
+            navUsage.migrateNavigation()
+            check(navUsage.navigationVersion == 6 && navUsage.lastPage == 2, "navigationVersion 5->6 must keep Usage lastPage at 2")
         }
 
         // Package D: AboutPage states and system specs
@@ -1670,69 +2274,103 @@ import Cocoa
             dmgURL: nil,
             sha256URL: nil
         )
-        assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 45, completedBytes: 18_874_368, totalBytes: 41_943_040)
+        assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 45, completedBytes: 18_874_368, totalBytes: 41_943_040, silent: false)
         aboutPage.refreshUpdateState()
-        check(aboutPage.cancelDownloadBtn.isHidden == false && aboutPage.installNowBtn.isHidden == false && aboutPage.installNowBtn.title == "查看进度" && aboutPage.updateMetaLabel.stringValue == "下载中 45%", "About page downloading state must show 查看进度, cancel button and 下载中 45%")
+        check(aboutPage.cancelDownloadBtn.isHidden && aboutPage.releaseNotesBtn.isHidden && !aboutPage.installNowBtn.isHidden && aboutPage.installNowBtn.title == "查看进度" && aboutPage.updateMetaLabel.stringValue == "下载中 45%", "About page explicit downloading state must keep single action button (查看进度), hide standalone cancelDownloadBtn, and show 下载中 45%")
+
+        assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 52, completedBytes: 21_810_380, totalBytes: 41_943_040, silent: true)
+        aboutPage.refreshUpdateState()
+        check(aboutPage.cancelDownloadBtn.isHidden && !aboutPage.installNowBtn.isHidden && aboutPage.installNowBtn.title == "查看更新", "About page silent pre-downloading state must keep single 查看更新 button")
+
+        assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 100, completedBytes: 41_943_040, totalBytes: 41_943_040, silent: false, verifying: true)
+        aboutPage.refreshUpdateState()
+        check(aboutPage.updateStatusLabel.stringValue == "正在校验 v1.1.0 安装包完整性…" && aboutPage.updateMetaLabel.isHidden, "About page verifying state must display verification status without stale percent")
 
         let fakeReadyDMG = state.appendingPathComponent("fake-ready.dmg")
         assistant.updateManager.simulateReadyToInstall(sampleRelease, dmgURL: fakeReadyDMG)
         aboutPage.refreshUpdateState()
         check(aboutPage.installNowBtn.isHidden == false && aboutPage.installNowBtn.title == "查看更新" && aboutPage.updateMetaLabel.isHidden, "About page readyToInstall state must show 查看更新 and omit redundant verified badge")
 
-        // Verify UpdateSheetController 4 states & non-intrusive Star policy (3-version cap + click-to-dismiss)
+        // Verify Apple HIG UpdateSheetController states, keyboard equivalents, focus rings & About Star persistence
         do {
             var starCfg = AppConfiguration()
-            check(starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "Fresh config must allow Star CTA for v1.3.2")
+            check(starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "Fresh config must retain backward-compatible star config tracking")
             check(starCfg.recordUpdateSheetStarShown(forVersion: "v1.3.2") == true, "Recording v1.3.2 exposure must return true")
             check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.2") == false, "Duplicate v1.3.2 exposure must not consume another slot")
             check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.3") == true, "Recording v1.3.3 exposure must succeed")
             check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.4") == true, "Recording v1.3.4 exposure must succeed")
             check(starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.4"), "Already-shown version must stay eligible within same release")
-            check(!starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.5"), "4th distinct version must auto-hide Star CTA")
+            check(!starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.5"), "4th distinct version must cap stored versions")
             starCfg = AppConfiguration()
             check(starCfg.markStarPromptDismissed() == true, "Clicking Star must mark starPromptDismissed")
-            check(!starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "Clicked Star must immediately hide Star CTA for all versions")
+            check(!starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "Clicked Star must mark dismissed across versions")
 
             assistant.configuration.value.starPromptDismissed = false
             assistant.configuration.value.starPromptShownVersions = []
             aboutPage.refreshStarButtonAppearance()
             check(aboutPage.githubStarBtn.softAccentTint == nil && aboutPage.githubStarBtn.image != nil, "About Star button must keep neutral chrome with warm gold star icon before clicked")
 
-            // State 1: Available (not downloaded) -> pure release notes, no Star button
+            // State 1: Manual checkForUpdates(silent: false) with available release opens UpdateSheetController directly in notesAvailable
             assistant.updateManager.simulateRelease(sampleRelease)
-            assistant.presentUpdateSheet(); pump()
+            assistant.updateManager.checkForUpdates(silent: false); pump()
             let updateSheet = assistant.updateSheetController!
-            check(window.activeSheetWindow === updateSheet.sheet && updateSheet.displayMode == .notesAvailable, "Clicking sidebar/about update must open UpdateSheetController in notesAvailable mode")
+            check(window.activeSheetWindow === updateSheet.sheet && updateSheet.displayMode == .notesAvailable, "Manual checkForUpdates(silent: false) with available release must directly open UpdateSheetController in notesAvailable mode")
             check(updateSheet.notesTitleLabel.stringValue == "发现新版本" && updateSheet.notesVersionPill.title == "v1.1.0" && updateSheet.fullNotesLinkBtn.title == "完整日志 ↗", "UpdateSheet notesAvailable header must show title, version badge, and top-right 完整日志 ↗")
-            check(updateSheet.notesStarBtn.isHidden && updateSheet.notesPrimaryBtn.title == "立即更新", "Un-downloaded update notes sheet must hide Star button and show 立即更新")
+            check(updateSheet.fullNotesLinkBtn.focusRingType == .default && updateSheet.progressBackToNotesBtn.focusRingType == .default, "UpdateLinkButton must preserve system focus ring for Full Keyboard Access")
+            check(updateSheet.notesPrimaryBtn.title == "立即更新" && updateSheet.notesPrimaryBtn.keyEquivalent == "\r" && updateSheet.notesLaterBtn.keyEquivalent == "\u{1b}", "UpdateSheet notesAvailable must bind Return to primary CTA and Esc to Later")
 
-            // State 2: Downloading -> blue progress + Star button
-            assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 60, completedBytes: 25_165_824, totalBytes: 41_943_040)
+            // State 2: Silent background pre-download stays inside Notes view with inline progress strip
+            assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 48, completedBytes: 20_132_659, totalBytes: 41_943_040, silent: true)
             pump()
-            check(updateSheet.displayMode == .progressDownloading && !updateSheet.progressStarBtn.isHidden && updateSheet.progressActionBtn.title == "取消下载", "Downloading state in sheet must show progress, Star CTA and 取消下载")
-            check(assistant.configuration.value.starPromptShownVersions == ["1.1.0"], "Showing Star CTA in update sheet must record version exposure")
+            check(updateSheet.displayMode == .notesBackgroundDownloading && updateSheet.notesBgProgressPercentLabel.stringValue == "48%" && updateSheet.notesPrimaryBtn.title == "立即更新", "Silent background pre-download must keep release notes visible with inline progress strip")
 
-            // State 3: Download completed while sheet open -> progressReady with blue 已就绪 pill & 重启并安装
+            // State 3: Explicit downloading (and verifying phase) -> progress view with View Notes + Continue in Background + Cancel
+            assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 60, completedBytes: 25_165_824, totalBytes: 41_943_040, silent: false)
+            pump()
+            check(updateSheet.displayMode == .progressDownloading && !updateSheet.progressBackToNotesBtn.isHidden && !updateSheet.progressSecondaryBtn.isHidden && updateSheet.progressSecondaryBtn.title == "后台继续" && updateSheet.progressActionBtn.title == "取消下载" && updateSheet.progressActionBtn.keyEquivalent == "", "Explicit downloading state in sheet must show 查看更新内容, 后台继续, and 取消下载 without Return binding")
+
+            assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 100, completedBytes: 41_943_040, totalBytes: 41_943_040, silent: false, verifying: true)
+            pump()
+            check(updateSheet.displayMode == .progressDownloading && updateSheet.progressTitleLabel.stringValue == "正在校验 v1.1.0…" && updateSheet.progressSubtitleLabel.stringValue == "正在校验 SHA-256 与 DMG 映像完整性…", "Verifying phase in progress sheet must display verifying title and SHA-256/DMG subtitle")
+
+            // State 4: Download completed while sheet in progress flow -> progressReady with View Notes + Later (Esc) + Restart & Install (Return)
             assistant.updateManager.simulateReadyToInstall(sampleRelease, dmgURL: fakeReadyDMG)
             pump()
-            check(updateSheet.displayMode == .progressReady && !updateSheet.progressReadyPill.isHidden && updateSheet.progressActionBtn.title == "重启并安装", "Completed download in sheet must show 已就绪 pill and 重启并安装")
+            check(updateSheet.displayMode == .progressReady && !updateSheet.progressReadyPill.isHidden && !updateSheet.progressBackToNotesBtn.isHidden && !updateSheet.progressSecondaryBtn.isHidden && updateSheet.progressSecondaryBtn.title == "稍后再说" && updateSheet.progressSecondaryBtn.keyEquivalent == "\u{1b}" && updateSheet.progressActionBtn.title == "重启并安装" && updateSheet.progressActionBtn.keyEquivalent == "\r", "Completed download in progress sheet must show 已就绪 pill, 查看更新内容, 稍后再说 (Esc), and 重启并安装 (Return)")
 
-            updateSheet.closeSheet(); waitForSheetDetach(on: window, description: "UpdateSheetController close after download flow")
+            // Switching back to notes from progressReady enters notesPreDownloadedReady cleanly
+            updateSheet.switchBackToNotes(); pump()
+            check(updateSheet.displayMode == .notesPreDownloadedReady && updateSheet.notesTitleLabel.stringValue == "更新已就绪" && updateSheet.notesPrimaryBtn.title == "重启并安装" && updateSheet.notesPrimaryBtn.keyEquivalent == "\r", "Switching back to notes from progressReady must render notesPreDownloadedReady")
 
-            // State 4: Pre-downloaded silent ready -> opens directly in notesPreDownloadedReady with Star CTA + 重启并安装
-            assistant.presentUpdateSheet(); pump()
-            check(window.activeSheetWindow === updateSheet.sheet && updateSheet.displayMode == .notesPreDownloadedReady, "Opening sheet for pre-downloaded release must enter notesPreDownloadedReady")
-            check(updateSheet.notesTitleLabel.stringValue == "更新已就绪" && !updateSheet.notesStarBtn.isHidden && updateSheet.notesPrimaryBtn.title == "重启并安装", "Pre-downloaded sheet must show 更新已就绪, Star CTA, and 重启并安装")
+            // Failed state in sheet shows 重试更新 primary CTA
+            assistant.updateManager.simulateFailed("本地校验异常"); pump()
+            check(updateSheet.displayMode == .notesAvailable && updateSheet.notesPrimaryBtn.title == "重试更新" && !updateSheet.notesErrorLabel.isHidden, "Failed update state in sheet must display 重试更新 CTA and error label")
 
-            // Clicking Star permanently hides CTA in sheet and softens About Star button
+            // Clicking Star on About page softens About Star glyph
             assistant.recordStarPromptClicked(); pump()
-            check(assistant.configuration.value.starPromptDismissed == true && updateSheet.notesStarBtn.isHidden && aboutPage.githubStarBtn.softAccentTint == nil && aboutPage.githubStarBtn.image == nil, "Clicking Star must permanently hide sheet CTA and remove About Star glyph")
-            updateSheet.closeSheet(); waitForSheetDetach(on: window, description: "UpdateSheetController close after pre-downloaded verification")
+            check(assistant.configuration.value.starPromptDismissed == true && aboutPage.githubStarBtn.softAccentTint == nil && aboutPage.githubStarBtn.image == nil, "Clicking Star on About page must persist starPromptDismissed and remove About Star glyph")
+            updateSheet.closeSheet(); waitForSheetDetach(on: window, description: "UpdateSheetController close after HIG verification")
         }
 
         assistant.updateManager.simulateFailed("本地校验异常")
         aboutPage.refreshUpdateState()
         check(aboutPage.checkUpdateBtn.isHidden == false && aboutPage.updateMetaLabel.stringValue == "可重试" && aboutPage.releaseNotesBtn.isHidden, "About page failed state must show checkUpdateBtn, 可重试 and hide releaseNotesBtn")
+
+        // GitHub 限流：Hero 右侧仅「前往下载页」一个按钮，短文案不套前缀、不裸露 HTTP 403
+        assistant.updateManager.simulateCheckFailure("GitHub 访问受限，15:53 后可重试", kind: .rateLimited, rateLimitedUntil: Date().addingTimeInterval(1500))
+        aboutPage.refreshUpdateState(); pump()
+        check(aboutPage.checkUpdateBtn.isHidden && !aboutPage.releaseNotesBtn.isHidden && aboutPage.releaseNotesBtn.title == "前往下载页" && aboutPage.installNowBtn.isHidden && aboutPage.cancelDownloadBtn.isHidden, "Rate-limited About hero must show exactly one 前往下载页 button")
+        check(aboutPage.updateStatusLabel.stringValue == "GitHub 访问受限，15:53 后可重试" && aboutPage.updateMetaLabel.isHidden, "Rate-limited status must be a single short sentence without 可重试 meta")
+        try capture(window.contentView!, output.appendingPathComponent("about-rate-limited.png"))
+        assistant.updateManager.simulateCheckFailure("GitHub 访问受限，15:53 后可重试", kind: .rateLimited, rateLimitedUntil: Date().addingTimeInterval(-1))
+        aboutPage.refreshUpdateState()
+        check(!aboutPage.checkUpdateBtn.isHidden && aboutPage.releaseNotesBtn.isHidden, "Expired rate limit must restore 检查更新 as the only hero button")
+        assistant.updateManager.simulateCheckFailure("GitHub 拒绝访问，请检查网络或代理", kind: .accessDenied, rateLimitedUntil: nil)
+        aboutPage.refreshUpdateState(); pump()
+        check(!aboutPage.checkUpdateBtn.isHidden && aboutPage.releaseNotesBtn.isHidden && aboutPage.updateMetaLabel.stringValue == "可重试" && !aboutPage.updateMetaLabel.isHidden && aboutPage.updateStatusLabel.stringValue == "GitHub 拒绝访问，请检查网络或代理", "Access denied must keep 检查更新 + 可重试 with short copy")
+        try capture(window.contentView!, output.appendingPathComponent("about-access-denied.png"))
+        assistant.updateManager.simulateFailed("本地校验异常")
+        aboutPage.refreshUpdateState()
 
         check(!aboutPage.versionSpecLabel.stringValue.isEmpty, "About page versionSpecLabel must not be empty")
         check(aboutPage.versionSpecLabel.stringValue.contains("Antigravity") && !aboutPage.versionSpecLabel.stringValue.contains("Build "), "About page versionSpecLabel must display Antigravity version without Build number")
@@ -1874,7 +2512,7 @@ import Cocoa
         assistant.pageHost.subviews.forEach { $0.removeFromSuperview() }
         assistant.preferencesController = stableSettings
         assistant.currentPage = -1
-        assistant.selectPage(3); window.setContentSize(NSSize(width: 1060, height: 760)); pump()
+        assistant.selectPage(4); window.setContentSize(NSSize(width: 1060, height: 760)); pump()
         try capture(window.contentView!, output.appendingPathComponent("stable-settings.png"))
 
         // Verify languagePopup, More menu language submenu, reachability, and live zh-Hans <-> en hot-switching
@@ -1915,7 +2553,7 @@ import Cocoa
             }
             return nil
         }
-        for pageView: NSView in [assistant.overview!.view, assistant.accountsPage!.view, assistant.usagePage!.view, stableSettings.view!, aboutPage.view, menuPanel.view] {
+        for pageView: NSView in [assistant.overview!.view, assistant.accountsPage!.view, assistant.usagePage!.view, assistant.insightsPage!.view, stableSettings.view!, aboutPage.view, menuPanel.view] {
             let found = hasNonEmptyTooltip(pageView)
             check(found == nil, "Global tooltip cleanup violated on view: \(found ?? "")")
         }
@@ -1941,7 +2579,7 @@ import Cocoa
         check(lastLanguageCommand == "en", "setGlobalLanguage(en) must send language_set(en)")
         check(L10n.shared.currentLocale == "en" && assistant.configuration.value.appLanguage == "en", "setGlobalLanguage(en) must update L10n locale and configuration")
         check(assistant.statusValue.translationEnabled == false, "English mode must disable Antigravity translation injection")
-        check(assistant.names == ["Overview", "Accounts", "Usage", "Settings", "About"], "Sidebar tabs must hot-switch to English: \(assistant.names)")
+        check(assistant.names == ["Overview", "Accounts", "Usage", "Insights", "Settings", "About"], "Sidebar tabs must hot-switch to English: \(assistant.names)")
         check(assistant.launchApplicationButton?.title == "Open Antigravity", "Sidebar primary CTA must hot-switch to English")
         if let enWinItems = NSApp.windowsMenu?.items {
             let enWinTitles = enWinItems.map(\.title)
@@ -1958,7 +2596,7 @@ import Cocoa
         window.setContentSize(enFontWindowSize)
         for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
-            for page in 0..<5 {
+            for page in 0..<6 {
                 assistant.selectPage(page); pump(); window.contentView?.layoutSubtreeIfNeeded()
                 let capName = "en-\(theme)-880x580-\(page).png"
                 try capture(window.contentView!, output.appendingPathComponent(capName))
@@ -1967,14 +2605,14 @@ import Cocoa
             }
         }
         // Assert no CJK Han leakage on static Settings & About UI views when active locale is English
-        assistant.selectPage(3); pump()
+        assistant.selectPage(4); pump()
         let enSettings = assistant.preferencesController!
         check((enSettings.languagePopup.selectedItem?.representedObject as? String) == "en", "English Settings languagePopup must select en")
         check(enSettings.languagePopup.fittingSize.width <= 136 && enSettings.languagePopup.fittingSize.width >= Design.fittedPopUpWidth(enSettings.languagePopup) - 0.5, "English languagePopup must tightly fit longest option (got \(enSettings.languagePopup.fittingSize.width))")
         check(enSettings.refresh.fittingSize.width <= 128 && enSettings.refresh.fittingSize.width >= Design.fittedPopUpWidth(enSettings.refresh) - 0.5, "English refresh popup must tightly fit longest option (got \(enSettings.refresh.fittingSize.width))")
         let hanPattern = "[\\u4E00-\\u9FFF]"
         let allowedNativeNames = Set(L10n.shared.supportedLocales.map(\.nativeName))
-        let localizedViews: [(String, NSView)] = [("Settings", enSettings.view!), ("About", assistant.aboutPage!.view)]
+        let localizedViews: [(String, NSView)] = [("Insights", assistant.insightsPage!.view), ("Settings", enSettings.view!), ("About", assistant.aboutPage!.view)]
         for (label, view) in localizedViews {
             let leaks = allTextValues(view).filter { !allowedNativeNames.contains($0) && $0.range(of: hanPattern, options: .regularExpression) != nil }
             check(leaks.isEmpty, "English \(label) page must not contain untranslated Chinese labels: \(leaks)")
@@ -2021,7 +2659,7 @@ import Cocoa
         window.setFrame(NSRect(origin: window.frame.origin, size: enFullWindowSize), display: true)
         for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
-            for page in 0..<5 {
+            for page in 0..<6 {
                 assistant.selectPage(page); pump()
                 if page == 1 {
                     waitUntil(step: 0.01, description: "en-\(theme)-1100x760 AccountsPage to settle") {
@@ -2033,13 +2671,17 @@ import Cocoa
                     waitUntil(step: 0.01, description: "en-\(theme)-1100x760 UsagePage to settle") {
                         assistant.usagePage?.loading == false
                     }
+                } else if page == 3 {
+                    waitUntil(step: 0.01, description: "en-\(theme)-1100x760 InsightsPage to settle") {
+                        assistant.insightsPage?.loading == false
+                    }
                 }
                 window.contentView?.layoutSubtreeIfNeeded()
                 let capName = "en-\(theme)-1100x760-\(page).png"
                 try capture(window.contentView!, output.appendingPathComponent(capName))
                 enExtraCaptures.append(capName)
             }
-            assistant.selectPage(3); pump()
+            assistant.selectPage(4); pump()
             let enMaintSheet = MaintenanceSheetController(app: assistant)
             enMaintSheet.sheet.appearance = NSAppearance(named: appearance)
             enMaintSheet.cachePage.fetch(force: true); pump()
@@ -2056,7 +2698,7 @@ import Cocoa
         // Hot-switch back to Simplified Chinese and verify restoration
         assistant.setGlobalLanguage("zh-Hans"); pump()
         check(lastLanguageCommand == "zh-Hans" && L10n.shared.currentLocale == "zh-Hans", "setGlobalLanguage(zh-Hans) must restore Simplified Chinese locale")
-        check(assistant.names == ["总览", "账号", "用量", "设置", "关于"], "Sidebar tabs must restore to Chinese")
+        check(assistant.names == ["总览", "账号", "用量", "洞察", "设置", "关于"], "Sidebar tabs must restore to Chinese")
         if let zhWinItems = NSApp.windowsMenu?.items {
             let zhWinTitles = zhWinItems.map(\.title)
             check(["关闭窗口", "最小化", "缩放"].allSatisfy { zhWinTitles.contains($0) }, "Chinese Window menu must expose 关闭窗口, 最小化, and 缩放: \(zhWinTitles)")
@@ -2068,7 +2710,7 @@ import Cocoa
         }
         window.appearance = nil
         window.setContentSize(NSSize(width: 1060, height: 760))
-        assistant.selectPage(3); pump()
+        assistant.selectPage(4); pump()
         fixtureStatus["translationEnabled"] = true
         fixtureStatus["mode"] = "adaptive"
         assistant.statusValue = LiveStatus(fixtureStatus)
@@ -2361,7 +3003,8 @@ import Cocoa
             var checks = 0
             let manager = isolated.updateManager
             manager.checkTransport = { request, completion in
-                checks += 1
+                // 仅统计 REST API 请求：网页优先通道会先发一次 HEAD。
+                if request.url == AppUpdateManager.latestReleaseEndpoint { checks += 1 }
                 DispatchQueue.global().async {
                     let response = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)
                     completion(nil, response, nil)
@@ -2839,7 +3482,7 @@ import Cocoa
 
             // P0-06: Open modal sheets remain alive & interactive while background window re-localizes on language change
             assistant.setGlobalLanguage("zh-Hans"); pump()
-            assistant.selectPage(3); pump()
+            assistant.selectPage(4); pump()
             let sheetObj = PricingSyncSheetController(app: assistant)
             assistant.preferencesController?.pricingSheet = sheetObj
             sheetObj.show(in: window, payload: ["synced": true, "prices": [:], "status": ["modelCount": 0]]) { [weak prefs = assistant.preferencesController] in
@@ -2853,7 +3496,7 @@ import Cocoa
         }
         pump()
             check(window.activeSheetWindow === sheetObj.sheet && sheetObj.closeBtn.target != nil, "P0-06: PricingSyncSheetController must stay retained and responsive across live language change")
-            check(assistant.names == ["Overview", "Accounts", "Usage", "Settings", "About"], "P0-06: Background main window must re-localize while modal sheet stays open")
+            check(assistant.names == ["Overview", "Accounts", "Usage", "Insights", "Settings", "About"], "P0-06: Background main window must re-localize while modal sheet stays open")
             sheetObj.closeBtn.performClick(nil); waitForSheetDetach(on: window, description: "P0-06 PricingSyncSheetController to detach")
             check(window.activeSheetWindow == nil, "P0-06: PricingSyncSheetController close button must dismiss cleanly after language switch")
 
@@ -2866,7 +3509,7 @@ import Cocoa
             pump()
             check(window.activeSheetWindow === policySheet.window, "P0-06: AccountPolicySheet must attach before language switch")
             assistant.setGlobalLanguage("zh-Hans"); pump()
-            check(window.activeSheetWindow === policySheet.window && assistant.names == ["总览", "账号", "用量", "设置", "关于"], "P0-06: AccountPolicySheet must stay open while background window switches back to Chinese")
+            check(window.activeSheetWindow === policySheet.window && assistant.names == ["总览", "账号", "用量", "洞察", "设置", "关于"], "P0-06: AccountPolicySheet must stay open while background window switches back to Chinese")
             policySheet.cancel(); waitForSheetDetach(on: window, description: "P0-06 AccountPolicySheet to detach")
             check(window.activeSheetWindow == nil, "P0-06: AccountPolicySheet cancel must work after language switch")
 
@@ -3211,9 +3854,17 @@ import Cocoa
             check(ultraDash.standaloneDivider.isHidden && ultraDash.standaloneQuotaStack.isHidden, "Ultra overview must hide standalone divider and rows")
             check(!ultraDashTexts.contains(where: { $0.contains("Argon") || $0.contains("Carbon") || $0.contains("周期未知") }), "Ultra overview must not show Argon, Carbon, or 周期未知")
             check(ultraDash.trendTitleLabel.stringValue == "今日时段消耗" && ultraDash.trendTitleLabel.bounds.width >= 60, "Overview trend title must remain visible without collapsing to 0pt")
-            check(ultraDash.trendDetailLabel.stringValue.hasPrefix("今日 ") && ultraDash.trendDetailLabel.bounds.width >= 110, "Overview trend detail subtitle must have enough horizontal room without truncating at 920px (got width=\(ultraDash.trendDetailLabel.bounds.width))")
+            check(ultraDash.trendDetailLabel.isHidden && ultraDash.trendDetailLabel.stringValue.isEmpty, "Overview trend detail must stay hidden when today has zero usage")
             check(ultraDash.todayPeakBadge.frame.minX > ultraDash.trendTitleLabel.frame.maxX + 8, "Overview peak caption must align to trailing edge after trend title")
             check(ultraDash.todayTrendChart.bounds.height > 100 && ultraDash.todayTrendChart.bounds.height <= 114.5, "Overview trend chart must cap vertical bar height at <= 114pt while keeping compact clarity (got \(ultraDash.todayTrendChart.bounds.height))")
+            ultraDash.renderSummary([
+                "accounts": ultraDashAcc,
+                "usage": ["todayHourly": [["hour": "2026-12-11 09:00", "totalTokens": 12000]]]
+            ], isStaleFallback: false)
+            ultraDash.view.layoutSubtreeIfNeeded(); pump()
+            check(!ultraDash.trendDetailLabel.isHidden && ultraDash.trendDetailLabel.stringValue.hasPrefix("今日 ") && ultraDash.trendDetailLabel.bounds.width >= 110, "Overview trend detail subtitle must have enough horizontal room without truncating at 920px (got width=\(ultraDash.trendDetailLabel.bounds.width))")
+            ultraDash.renderSummary(["accounts": ultraDashAcc], isStaleFallback: false)
+            ultraDash.view.layoutSubtreeIfNeeded(); pump()
 
             let proDash = DashboardPage(app: dashHost)
             proDash.view.frame = NSRect(x: 0, y: 0, width: 920, height: 760)
@@ -4753,6 +5404,13 @@ import Cocoa
             check(sshMenu.quotaEmptyButton.isHidden, "SSH: auth_expired remote must not fall back to 尚未保存账号 empty CTA")
             check(sshMenu.quotaAccountNameLabel.stringValue != L10n.t("menu_panel.quota.no_saved", fallback: "尚未保存账号"), "SSH: auth_expired remote must keep remote identity title")
 
+            // 2b. 在线但尚未拉取配额（如默认「仅手动」模式首探只拿到邮箱）：总览与菜单栏必须显式提示「暂未获取到远端配额」
+            sshHost.syncRemoteSessionsFromPayload([makeRemoteSession(state: "connected", includeQuota: false)], focusedKey: nil)
+            pump()
+            check(!sshOverview.accountStatusLabel.isHidden && sshOverview.accountStatusLabel.stringValue.contains("暂未获取到远端配额"), "SSH: Online remote without quota must show 暂未获取到远端配额 in Overview drilldown (got \(sshOverview.accountStatusLabel.stringValue))")
+            check(!sshMenu.quotaWarningLabel.isHidden && sshMenu.quotaWarningLabel.stringValue.contains("暂未获取到远端配额"), "SSH: Online remote without quota must show 暂未获取到远端配额 in Menu (got \(sshMenu.quotaWarningLabel.stringValue))")
+            check(sshMenu.quotaGroupsContainer.isHidden, "SSH: Online remote without quota must hide placeholder quotaGroupsContainer in Menu")
+
             // 3. 清空 remoteSessions：自动回退至 all / local 并隐藏切换器与提示
             sshHost.syncRemoteSessionsFromPayload([], focusedKey: "local")
             pump()
@@ -5986,11 +6644,15 @@ import Cocoa
             check(store2.value.antigravityProxyMode == "manual" && store2.value.antigravityProxyManualUrl == "http://127.0.0.1:7890", "ConfigurationStore must round-trip antigravityProxyMode and antigravityProxyManualUrl")
 
             // 4. PreferencesController UI controls in zh-Hans & en
+            let previousProxyCredStore = SystemProxyResolver.credentialStore
+            let proxyCredStore = InMemoryProxyCredentialStore()
+            SystemProxyResolver.credentialStore = proxyCredStore
+            defer { SystemProxyResolver.credentialStore = previousProxyCredStore }
             let proxyUiStateDir = state.appendingPathComponent("proxy-ui-test", isDirectory: true)
             try? FileManager.default.removeItem(at: proxyUiStateDir)
             let proxyHost = Assistant(state: proxyUiStateDir)
             proxyHost.configuration = try ConfigurationStore(state: proxyUiStateDir)
-            proxyHost.configuration.value.navigationVersion = 5
+            proxyHost.configuration.value.navigationVersion = 6
             proxyHost.configuration.value.appLanguage = "zh-Hans"
             proxyHost.bridge = BackendBridge(resources: state, state: proxyUiStateDir)
             proxyHost.reachable = true
@@ -6133,6 +6795,80 @@ import Cocoa
             pump()
             check(prefs.proxyManualContainer.isHidden && prefs.proxyRelaunchBtn.isHidden, "Switching back to off must hide manual container and relaunch button")
             check(proxySetCalls.last?["mode"] as? String == "off", "Switching back to off must sync proxy_set mode=off")
+
+            // 01 / B02-01: Credentialed manual proxy URL must store user:pass in Keychain only,
+            // keep config.json + UI free of plaintext credentials, reject [REDACTED], support rotation/migration/write-failure recovery
+            let proxyConfigFile = proxyUiStateDir.appendingPathComponent("config.json")
+            prefs.proxyModePopup.selectItem(at: 2)
+            prefs.proxyModeChanged()
+            prefs.proxyManualField.stringValue = "http://alice:secret@127.0.0.1:7890"
+            prefs.applyManualProxy()
+            pump()
+            check(proxyHost.configuration.value.antigravityProxyManualUrl == "http://127.0.0.1:7890", "01: config manualUrl must store sanitized endpoint only (got \(proxyHost.configuration.value.antigravityProxyManualUrl))")
+            let initialAuthRef = proxyHost.configuration.value.antigravityProxyAuthRef ?? ""
+            check(!initialAuthRef.isEmpty && proxyCredStore.read(account: initialAuthRef) == "alice:secret", "01: proxy auth userInfo must be stored in Keychain store under opaque ref")
+            let rawConfigAfterSave = (try? String(contentsOf: proxyConfigFile, encoding: .utf8)) ?? ""
+            check(!rawConfigAfterSave.contains("alice") && !rawConfigAfterSave.contains("secret"), "01: config.json on disk must never contain plaintext proxy username or password")
+            check(proxyHost.effectiveManualProxyUrl() == "http://alice:secret@127.0.0.1:7890", "01: effectiveManualProxyUrl must assemble endpoint + Keychain secret in memory")
+            check(proxySetCalls.last?["manualUrl"] as? String == "http://alice:secret@127.0.0.1:7890", "01: proxy_set sync must pass effective credentialed URL to backend")
+            check(prefs.proxyManualField.stringValue == "http://127.0.0.1:7890", "01: proxyManualField must display scheme://host:port only without exposing saved username/password (got \(prefs.proxyManualField.stringValue))")
+            check(!prefs.proxySubtitleLabel.stringValue.contains("alice") && !prefs.proxySubtitleLabel.stringValue.contains("secret"), "01: proxySubtitleLabel must never expose saved credentials")
+
+            let reopenedPrefs = PreferencesController(app: proxyHost)
+            check(reopenedPrefs.proxyManualField.stringValue == "http://127.0.0.1:7890", "01: reopening preferences must not fill saved username/password into proxyManualField")
+            reopenedPrefs.proxyModePopup.selectItem(at: 0)
+            reopenedPrefs.proxyModeChanged()
+            reopenedPrefs.proxyModePopup.selectItem(at: 2)
+            reopenedPrefs.proxyModeChanged()
+            check(proxyHost.effectiveManualProxyUrl() == "http://alice:secret@127.0.0.1:7890", "01: toggling off -> manual without editing field must preserve Keychain credentials")
+            reopenedPrefs.applyManualProxy()
+            check(proxyHost.effectiveManualProxyUrl() == "http://alice:secret@127.0.0.1:7890", "01: clicking Apply without editing field must preserve Keychain credentials")
+            check(reopenedPrefs.proxyManualField.stringValue == "http://127.0.0.1:7890", "01: proxyManualField must stay credential-free after re-applying")
+
+            reopenedPrefs.proxyManualField.stringValue = "http://alice:[REDACTED]@127.0.0.1:7890"
+            reopenedPrefs.applyManualProxy()
+            check(proxyHost.effectiveManualProxyUrl() == "http://alice:secret@127.0.0.1:7890", "01: [REDACTED] placeholder must be rejected without overwriting credentials")
+            reopenedPrefs.proxyManualField.stringValue = "http://alice:%5BREDACTED%5D@127.0.0.1:7890"
+            reopenedPrefs.applyManualProxy()
+            check(proxyHost.effectiveManualProxyUrl() == "http://alice:secret@127.0.0.1:7890", "01: %5BREDACTED%5D placeholder must be rejected without overwriting credentials")
+
+            // Explicit password rotation replaces Keychain ref cleanly and keeps config.json credential-free
+            reopenedPrefs.proxyManualField.stringValue = "http://alice:newpass@127.0.0.1:7890"
+            reopenedPrefs.applyManualProxy()
+            let rotatedAuthRef = proxyHost.configuration.value.antigravityProxyAuthRef ?? ""
+            check(!rotatedAuthRef.isEmpty && rotatedAuthRef != initialAuthRef, "01: rotating proxy credentials must issue new Keychain ref")
+            check(proxyCredStore.read(account: initialAuthRef) == nil && proxyCredStore.read(account: rotatedAuthRef) == "alice:newpass", "01: rotating proxy credentials must clean old Keychain entry and store new secret")
+            let rawConfigAfterRotate = (try? String(contentsOf: proxyConfigFile, encoding: .utf8)) ?? ""
+            check(!rawConfigAfterRotate.contains("alice") && !rawConfigAfterRotate.contains("newpass"), "01: config.json must stay free of plaintext credentials after rotation")
+
+            // Keychain write failure must preserve existing ref and effective credentials
+            proxyCredStore.failNextWriteError = BackendFailure(message: "Injected Keychain failure")
+            reopenedPrefs.proxyManualField.stringValue = "http://alice:failpass@127.0.0.1:7890"
+            reopenedPrefs.applyManualProxy()
+            check(proxyHost.configuration.value.antigravityProxyAuthRef == rotatedAuthRef && proxyHost.effectiveManualProxyUrl() == "http://alice:newpass@127.0.0.1:7890", "01: Keychain write failure must preserve previous working credentials")
+
+            // Legacy inline credential migration (with write failure recovery)
+            proxyHost.configuration.value.antigravityProxyManualUrl = "http://legacy:oldpass@127.0.0.1:7891"
+            proxyHost.configuration.value.antigravityProxyAuthRef = nil
+            try proxyHost.configuration.save()
+            proxyCredStore.failNextWriteError = BackendFailure(message: "Injected migration Keychain failure")
+            check(proxyHost.migrateLegacyProxyCredentialsIfNeeded() == false, "01: failed legacy migration must return false")
+            check(proxyHost.effectiveManualProxyUrl() == "http://legacy:oldpass@127.0.0.1:7891", "01: failed legacy migration must retain working legacy credentials")
+            check(proxyHost.migrateLegacyProxyCredentialsIfNeeded() == true, "01: retrying legacy migration after fault clears must succeed")
+            let migratedRef = proxyHost.configuration.value.antigravityProxyAuthRef ?? ""
+            check(proxyHost.configuration.value.antigravityProxyManualUrl == "http://127.0.0.1:7891" && !migratedRef.isEmpty, "01: migrated config must store clean endpoint + ref")
+            check(proxyHost.effectiveManualProxyUrl() == "http://legacy:oldpass@127.0.0.1:7891", "01: migrated proxy must remain authenticated via Keychain")
+            let rawConfigAfterMigration = (try? String(contentsOf: proxyConfigFile, encoding: .utf8)) ?? ""
+            check(!rawConfigAfterMigration.contains("legacy") && !rawConfigAfterMigration.contains("oldpass"), "01: config.json must no longer contain legacy plaintext credentials after migration")
+
+            // Editing to a non-credentialed endpoint must remove Keychain entry and clear authRef
+            try proxyHost.applyProxyConfiguration(mode: .manual, manualUrl: "http://127.0.0.1:8080", preserveCredentials: false)
+            check(proxyHost.configuration.value.antigravityProxyAuthRef == nil && proxyCredStore.read(account: migratedRef) == nil, "01: replacing with unauthenticated endpoint must delete Keychain entry and clear authRef")
+
+            // Restore clean proxy mode before English locale checks
+            prefs.proxyModePopup.selectItem(at: 0)
+            prefs.proxyModeChanged()
+            pump()
 
             // English locale verification across states (zero Han leakage)
             L10n.shared.setLanguage("en", notify: false)
@@ -8258,10 +8994,12 @@ import Cocoa
             check(v130Usage.modelsCountLabel.stringValue == "1 个模型", "v1.3.0 D3: Folded mode must show model count '1 个模型' (got '\(v130Usage.modelsCountLabel.stringValue)')")
             check(v130Usage.donutChart.slices.count == 1, "v1.3.0 D3: Folded rich mode shows 1 donut slice")
             let summaryCountBeforeSplit = v130SummaryReqs.count
+            let donutLegendBeforeSplit = v130Usage.donutLegendStack.arrangedSubviews.first
             v130Usage.effortModeSegment.selectedSegment = 1
             v130Usage.effortModeChanged(v130Usage.effortModeSegment)
             pump()
             check(v130SummaryReqs.count == summaryCountBeforeSplit, "v1.3.0 D3: Effort toggle must redraw synchronously without extra usage_summary IPC")
+            check(v130Usage.donutLegendStack.arrangedSubviews.first === donutLegendBeforeSplit, "Effort toggle must only refresh modelsBreakdownStack without tearing down donutLegendStack")
             check(v130Usage.modelsCountLabel.stringValue == "2 项", "v1.3.0 D3: Split mode must show entry count '2 项' (got '\(v130Usage.modelsCountLabel.stringValue)')")
             check(findViewById(v130Usage.view, "usage-cost-effort-badge") == nil, "v1.3.1: API Cost Estimation header must not render redundant read-only effort badge")
             check(v130Usage.donutChart.slices.count == 1, "v1.3.1: Effort toggle inside Model Usage must stay local and keep API Cost Estimation donut folded by base model")
@@ -10668,6 +11406,337 @@ import Cocoa
             check(dualGroup?.displayName == "Claude/GPT" && dualGroup?.brands == ["claude", "openai"], "D10: Account with both Claude and GPT must preserve Claude/GPT and dual brands")
             let dualChoices = QuotaPresentation.monitoredScopeChoices(for: dualAcc).filter { !$0.isSeparator }.map(\.title)
             check(dualChoices.contains("Claude/GPT"), "D10: Policy scope popup must show Claude/GPT when both brands exist")
+        }
+
+        // InsightsPage + DetailSheet + AnnualReportSheet Stage 2 regression checks
+        do {
+            _ = L10n.shared.setLanguage("zh-Hans", notify: true); pump()
+            check(assistant.navSymbolName(row: 3, selected: false) == "chart.xyaxis.line", "Sidebar insights outline icon must use chart.xyaxis.line")
+            check(assistant.navSymbolName(row: 3, selected: true) == "chart.xyaxis.line", "Sidebar insights selected icon must use chart.xyaxis.line")
+            check(assistant.navSymbolWeight(row: 3, selected: true) == .bold, "Sidebar insights selected icon must use bold weight to balance no-fill symbol")
+            assistant.selectPage(3); pump()
+            waitUntil(step: 0.01, description: "InsightsPage fixture load") {
+                assistant.insightsPage?.loading == false
+            }
+            window.setContentSize(NSSize(width: 880, height: 580)); pump()
+            window.contentView?.layoutSubtreeIfNeeded()
+            let insPage = assistant.insightsPage!
+            let texts = allTextValues(insPage.view)
+            check(texts.contains("额度价值") && texts.contains("算力账单") && texts.contains("开发画像"), "InsightsPage must render 8 localized bento card titles")
+            check(!texts.contains("效率、价值与配额") && !texts.contains("节律、深潜与体感"), "InsightsPage must omit section group headings for clean 2-column Bento pairing")
+            check(texts.contains("$42.6") && texts.contains("82.4%"), "InsightsPage must populate fixture KPI values")
+            check(!texts.contains("查看用量明细 →") && !texts.contains(where: { $0.contains("本地账本覆盖") }), "InsightsPage must omit bottom footer info and usage link")
+            check(!insPage.scopeButton.isHidden, "InsightsPage must render merged scope trigger pill aligned with UsagePage")
+            check(findViewById(insPage.view, "insights-annual-report-btn")?.isHidden == true, "1.4.0 must hide InsightsPage annual report header button")
+            check(findViewById(insPage.view, "insights-year-end-card")?.isHidden == true, "1.4.0 must hide InsightsPage seasonal year-end invitation card")
+            insPage.openAnnualReport(); pump()
+            check(insPage.annualSheet == nil, "1.4.0 must keep openAnnualReport entry disabled when annualReportEntryEnabled is false")
+
+            // Verify uniform 2x4 equal-width equal-height Bento geometry + keyboard accessibility
+            func collectTileCards(_ v: NSView) -> [InsightTileCardView] {
+                var out: [InsightTileCardView] = []
+                if let card = v as? InsightTileCardView { out.append(card) }
+                for sub in v.subviews { out.append(contentsOf: collectTileCards(sub)) }
+                return out
+            }
+            let tiles = collectTileCards(insPage.view)
+            let tileById = Dictionary(uniqueKeysWithValues: tiles.map { ($0.cardId, $0) })
+            check(tiles.count == 8, "InsightsPage must render all 8 Bento tile cards, got \(tiles.count)")
+            for tile in tiles {
+                check(tile.acceptsFirstResponder, "InsightTileCardView(\(tile.cardId)) must accept first responder for keyboard focus")
+            }
+            if let devTile = tileById["dev_profile"], let mixTile = tileById["model_mix"] {
+                check(abs(devTile.frame.width - mixTile.frame.width) <= 1.5, "Row 1 dev_profile (\(devTile.frame.width)) and model_mix (\(mixTile.frame.width)) must share equal 1:1 width")
+                check(abs(devTile.frame.height - mixTile.frame.height) <= 1.5, "Row 1 cards must share equal height")
+            }
+            if let compTile = tileById["compute_value"], let cacheTile = tileById["cache_hit"] {
+                check(abs(compTile.frame.width - cacheTile.frame.width) <= 1.5, "Paired Bento cards (Row 2) must share equal width")
+                if let devTile = tileById["dev_profile"] {
+                    check(abs(devTile.frame.width - compTile.frame.width) <= 1.5, "Row 1 and Row 2 cards must share identical column width for an aligned center gutter")
+                    check(abs(devTile.frame.height - compTile.frame.height) <= 2.0, "Row 1 and Row 2 cards must share uniform height")
+                }
+            }
+            if let rhythmTile = tileById["coding_rhythm"], let depthTile = tileById["session_depth"] {
+                check(abs(rhythmTile.frame.width - depthTile.frame.width) <= 1.5, "Paired Bento cards (Row 3) must share equal width")
+            }
+            if let velTile = tileById["token_velocity"], let quotaTile = tileById["quota_value"] {
+                check(abs(velTile.frame.width - quotaTile.frame.width) <= 1.5, "Paired Bento cards (Row 4) must share equal width with zero full-width orphan")
+            }
+
+            // Verify cold-launch bootstrap cache renders immediately (non-skeleton) and offline->online recovery fetches live data
+            do {
+                let prevReachable = assistant.reachable
+                assistant.reachable = false
+                let cachedColdPage = InsightsPage(app: assistant)
+                let cachedTiles = collectTileCards(cachedColdPage.view)
+                check(cachedTiles.count == 8 && cachedTiles.allSatisfy { !$0.isSkeleton }, "Cold-launch InsightsPage with bootstrap cache must render non-skeleton cards immediately even before backend is reachable")
+                let cachedTexts = allTextValues(cachedColdPage.view)
+                check(cachedTexts.contains("$42.6") && cachedTexts.contains("82.4%"), "Cold-launch InsightsPage with bootstrap cache must populate cached KPI values immediately")
+                check(cachedColdPage.needsInitialLiveFetch, "Bootstrapped InsightsPage must still mark needsInitialLiveFetch until live fetch completes")
+
+                let savedCache = assistant.cachedInsightsBootstrapReports
+                assistant.cachedInsightsBootstrapReports.removeAll()
+                let uncachedOfflinePage = InsightsPage(app: assistant)
+                let offlineTiles = collectTileCards(uncachedOfflinePage.view)
+                check(offlineTiles.count == 8 && offlineTiles.allSatisfy { $0.isSkeleton }, "Uncached InsightsPage while offline must stay in clean skeleton state instead of blank dash cards")
+                assistant.reachable = true
+                uncachedOfflinePage.update()
+                waitUntil(step: 0.01, description: "Offline InsightsPage auto-fetch after reachable becomes true") {
+                    !uncachedOfflinePage.loading && collectTileCards(uncachedOfflinePage.view).allSatisfy { !$0.isSkeleton }
+                }
+                let recoveredTexts = allTextValues(uncachedOfflinePage.view)
+                check(recoveredTexts.contains("$42.6") && recoveredTexts.contains("82.4%"), "InsightsPage must auto-load live content once backend becomes reachable")
+                assistant.cachedInsightsBootstrapReports = savedCache
+                assistant.reachable = prevReachable
+            }
+
+            // Verify language switch preserves Insights filter state
+            insPage.selectedRangeIndex = 2
+            assistant.applyLocalizedChrome(); pump()
+            waitUntil(step: 0.01, description: "InsightsPage reload after chrome rebuild") {
+                assistant.insightsPage?.loading == false
+            }
+            check(assistant.insightsPage?.selectedRangeIndex == 2, "Switching language/chrome must preserve Insights selectedRangeIndex")
+            assistant.insightsPage?.selectedRangeIndex = 1
+            assistant.insightsSelectedRangeIndex = 1
+            let activeInsPage = assistant.insightsPage!
+
+            // Capture InsightsPage screenshot in Light mode at 880x580 for visual audit
+            window.appearance = NSAppearance(named: .aqua)
+            window.contentView?.layoutSubtreeIfNeeded()
+            if let content = window.contentView {
+                try capture(content, output.appendingPathComponent("insights-page-light-zh.png"))
+            }
+
+            // Open compute_value InsightDetailSheet at 880x580 and verify scrollable zero-clip + single-line Key Takeaway Strip
+            activeInsPage.openCardDetail("compute_value"); pump()
+            if let detailWin = window.activeSheetWindow, let detailContent = detailWin.contentView {
+                detailWin.appearance = NSAppearance(named: .aqua)
+                detailContent.layoutSubtreeIfNeeded()
+                check(detailWin.frame.height <= 580 && detailWin.frame.width <= 880, "InsightDetailSheet (\(detailWin.frame.size)) must fit strictly within 880x580 minimum window")
+                let dTexts = allTextValues(detailContent)
+                check(!dTexts.contains("海报预览") && !dTexts.contains("交互分析"), "InsightDetailSheet must not expose analysis/poster mode toggle")
+                check(!dTexts.contains("附带二维码"), "InsightDetailSheet must not embed poster customization controls")
+                check(!dTexts.contains("本地解读") && !dTexts.contains("本地深度解读"), "InsightDetailSheet must not render legacy 3-box lower prose block")
+                check(dTexts.contains(where: { $0.contains("区间等效 API 消费") }), "InsightDetailSheet must render concise storyline from card.insights[0].detail")
+                check(dTexts.contains("复制卡片图片") && dTexts.contains("导出…") && dTexts.contains("完成"), "InsightDetailSheet must expose Copy Card Image, Export…, and Done")
+                check(dTexts.contains("缓存前花费") && dTexts.contains("缓存降本幅度") && dTexts.contains("最重度周期"), "InsightDetailSheet must show non-redundant orthogonal 3-col metrics")
+                check(dTexts.contains("净等效花费") && dTexts.contains("缓存省下"), "InsightDetailSheet must show localized compute legend")
+                check(dTexts.contains("基于本地账本核算"), "InsightDetailSheet footer must keep concise local ledger note")
+                check(!dTexts.contains(where: { $0.contains("零云端上报") }), "InsightDetailSheet footer must omit redundant zero-cloud-upload phrase")
+                try capture(detailContent, output.appendingPathComponent("insight-detail-compute-light.png"))
+                detailWin.appearance = NSAppearance(named: .darkAqua)
+                detailContent.layoutSubtreeIfNeeded()
+                try capture(detailContent, output.appendingPathComponent("insight-detail-compute-dark.png"))
+                detailWin.cancelOperation(nil)
+                waitForSheetDetach(on: window, description: "InsightDetailSheetController to detach")
+            } else {
+                check(false, "InsightsPage.openCardDetail(compute_value) must present sheet")
+            }
+
+            // A4 regression: InsightDetailSheet opened from bootstrap cache (snapshotId == nil) must never send unbound export,
+            // must trigger refresh, and must update its card + snapshotId in place via syncFromCommittedReport.
+            do {
+                let sampleCard: [String: Any] = [
+                    "id": "compute_value",
+                    "title": "算力账单",
+                    "headline": "$0.44",
+                    "metrics": [
+                        ["label": "缓存前花费", "value": "$0.44"],
+                        ["label": "缓存降本幅度", "value": "0%"],
+                        ["label": "最重度周期", "value": "12-12"]
+                    ],
+                    "insights": [["title": "旧预览", "detail": "旧预览明细 $0.44"]],
+                    "data": [
+                        "actual_usd": 0.44,
+                        "gross_usd": 0.44,
+                        "saved_usd": 0.0,
+                        "series": []
+                    ]
+                ]
+                let updatedCard: [String: Any] = [
+                    "id": "compute_value",
+                    "title": "算力账单",
+                    "headline": "$0.88",
+                    "metrics": [
+                        ["label": "缓存前花费", "value": "$0.88"],
+                        ["label": "缓存降本幅度", "value": "0%"],
+                        ["label": "最重度周期", "value": "12-12"]
+                    ],
+                    "insights": [["title": "新预览", "detail": "已同步新预览明细 $0.88"]],
+                    "data": [
+                        "actual_usd": 0.88,
+                        "gross_usd": 0.88,
+                        "saved_usd": 0.0,
+                        "series": []
+                    ]
+                ]
+                let cachedSheet = InsightDetailSheetController(
+                    app: assistant,
+                    cardId: "compute_value",
+                    card: sampleCard,
+                    range: "30d",
+                    accountId: "all",
+                    environmentId: "all",
+                    scopeLabel: "30D",
+                    snapshotId: nil
+                )
+                func findBtnById(_ v: NSView, id: String) -> NSButton? {
+                    if let b = v as? NSButton, b.identifier?.rawValue == id { return b }
+                    for sub in v.subviews {
+                        if let hit = findBtnById(sub, id: id) { return hit }
+                    }
+                    return nil
+                }
+                var refreshRequested = 0
+                cachedSheet.onRequireSnapshotRefresh = { refreshRequested += 1 }
+                let copyBtn = findBtnById(cachedSheet.sheet.contentView!, id: "insight-detail-copy-btn")
+                let exportBtn = findBtnById(cachedSheet.sheet.contentView!, id: "insight-detail-export-btn")
+                check(copyBtn != nil && exportBtn != nil, "A4 test: InsightDetailSheet must expose copy & export buttons")
+                copyBtn?.performClick(nil); pump()
+                check(refreshRequested == 1, "A4 test: Clicking export/copy with nil snapshotId must request snapshot refresh instead of unbound export")
+                check(copyBtn?.isEnabled == false && exportBtn?.isEnabled == false, "A4 test: Actions must stay disabled while awaiting snapshot refresh")
+                cachedSheet.syncFromCommittedReport(card: updatedCard, snapshotId: "ins_bound_new_1")
+                pump()
+                check(cachedSheet.snapshotId == "ins_bound_new_1", "A4 test: syncFromCommittedReport must bind new snapshotId")
+                check(copyBtn?.isEnabled == true && exportBtn?.isEnabled == true, "A4 test: Actions must re-enable after synced snapshot arrives")
+                let syncedTexts = allTextValues(cachedSheet.sheet.contentView!)
+                check(syncedTexts.contains("$0.88"), "A4 test: Open InsightDetailSheet must refresh visible KPI to match synced snapshot ($0.88)")
+            }
+
+            // Capture redesigned detail sheets across diverse chart grammars + sub-tabs
+            func findSubModeSeg(_ v: NSView) -> DesignSegmentedControl? {
+                if let seg = v as? DesignSegmentedControl { return seg }
+                for sub in v.subviews {
+                    if let hit = findSubModeSeg(sub) { return hit }
+                }
+                return nil
+            }
+            for (cid, shotName, extraTabs) in [
+                ("quota_value", "insight-detail-quota-light.png", [] as [(Int, String)]),
+                ("compute_value", "insight-detail-compute-tab0-light.png", [(2, "insight-detail-compute-anatomy-light.png")]),
+                ("model_mix", "insight-detail-model-mix-light.png", [(1, "insight-detail-model-share-light.png"), (2, "insight-detail-model-handoff-light.png")]),
+                ("cache_hit", "insight-detail-cache-hit-light.png", [(1, "insight-detail-cache-models-light.png"), (2, "insight-detail-cache-size-light.png")]),
+                ("token_velocity", "insight-detail-velocity-light.png", [(3, "insight-detail-velocity-effort-light.png")]),
+                ("coding_rhythm", "insight-detail-rhythm-light.png", []),
+                ("session_depth", "insight-detail-session-depth-light.png", [(1, "insight-detail-session-models-light.png")]),
+                ("dev_profile", "insight-detail-dev-profile-light.png", [])
+            ] {
+                activeInsPage.openCardDetail(cid); pump()
+                if let win = window.activeSheetWindow, let content = win.contentView {
+                    win.appearance = NSAppearance(named: .aqua)
+                    content.layoutSubtreeIfNeeded()
+                    check(win.frame.height <= 580 && win.frame.width <= 880, "InsightDetailSheet(\(cid)) must fit within 880x580")
+                    if cid == "dev_profile" {
+                        let pTexts = allTextValues(content)
+                        check(!pTexts.contains("本地高光战绩") && pTexts.contains("最长连击"), "dev_profile detail must omit redundant highlights heading while rendering 3-column highlights strip")
+                    }
+                    try capture(content, output.appendingPathComponent(shotName))
+                    if let seg = findSubModeSeg(content) {
+                        for (tabIdx, tabShot) in extraTabs where tabIdx < seg.segmentCount {
+                            seg.selectedSegment = tabIdx
+                            if let act = seg.action {
+                                _ = NSApp.sendAction(act, to: seg.target, from: seg)
+                            }
+                            pump()
+                            content.layoutSubtreeIfNeeded()
+                            try capture(content, output.appendingPathComponent(tabShot))
+                        }
+                    }
+                    win.cancelOperation(nil)
+                    waitForSheetDetach(on: window, description: "InsightDetailSheetController(\(cid)) to detach")
+                }
+            }
+
+            // Open AnnualReportSheet as a standalone vertical 3:4 gallery window (detached from 880x580 main sheet bounds)
+            let annualSheet = AnnualReportSheetController(app: assistant, availableYears: [2026], accountId: "all", environmentId: "all", initialYear: 2026)
+            annualSheet.present(on: window); pump()
+            waitUntil(step: 0.02, description: "AnnualReportSheet preview SVGs & WKWebView stage to settle") {
+                !annualSheet.isLoadingPreview && annualSheet.hasLoadedStageContent
+            }
+            pump(0.65)
+            check(window.activeSheetWindow == nil, "AnnualReportSheetController must open as standalone vertical window rather than host sheet")
+            check(annualSheet.sheet.frame.height >= 620 && annualSheet.sheet.frame.height > annualSheet.sheet.frame.width, "Standalone vertical annual window (\(annualSheet.sheet.frame.size)) must expand vertically beyond 580pt host ceiling")
+            func captureAnnualWithStageSnapshot(appearanceName: NSAppearance.Name, filename: String) throws {
+                annualSheet.sheet.appearance = NSAppearance(named: appearanceName)
+                guard let content = annualSheet.sheet.contentView else { return }
+                content.layoutSubtreeIfNeeded()
+                pump(0.08)
+                var stageImg: NSImage?
+                var done = false
+                annualSheet.captureStageSnapshot { img in
+                    stageImg = img
+                    done = true
+                }
+                let deadline = Date().addingTimeInterval(3.0)
+                while !done && Date() < deadline {
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+                }
+                check(done && stageImg != nil, "AnnualReportSheet WKWebView stage snapshot must complete non-nil for \(filename)")
+                var overlayView: NSImageView?
+                if let img = stageImg, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                    check(rep.pixelsWide >= 200 && rep.pixelsHigh >= 200, "Annual stage snapshot \(filename) must be >= 200x200 (got \(rep.pixelsWide)x\(rep.pixelsHigh))")
+                    var distinctColors = Set<UInt32>()
+                    for gy in 1...5 {
+                        for gx in 1...5 {
+                            let px = (rep.pixelsWide * gx) / 6
+                            let py = (rep.pixelsHigh * gy) / 6
+                            if let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) {
+                                let key = (UInt32(c.redComponent * 31) << 10) | (UInt32(c.greenComponent * 31) << 5) | UInt32(c.blueComponent * 31)
+                                distinctColors.insert(key)
+                            }
+                        }
+                    }
+                    check(distinctColors.count >= 3, "Annual stage snapshot \(filename) must render non-blank poster pixels (distinct colors: \(distinctColors.count))")
+                    let stage = annualSheet.stageContainerForSnapshot
+                    let iv = NSImageView(frame: stage.bounds)
+                    iv.image = img
+                    iv.imageScaling = .scaleAxesIndependently
+                    iv.autoresizingMask = [.width, .height]
+                    stage.addSubview(iv)
+                    overlayView = iv
+                }
+                content.layoutSubtreeIfNeeded()
+                try capture(content, output.appendingPathComponent(filename))
+                overlayView?.removeFromSuperview()
+            }
+            if let content = annualSheet.sheet.contentView {
+                content.layoutSubtreeIfNeeded()
+                let aTexts = allTextValues(content)
+                let editBtn = findViewById(content, "annual-report-style-btn") as? NSButton
+                let shareBtn = findViewById(content, "annual-report-share-btn") as? NSButton
+                check(editBtn != nil && editBtn?.accessibilityLabel() == "编辑" && shareBtn != nil && aTexts.contains("分享"), "Minimal 3:4 annual gallery must expose ONLY Edit and Share controls on top-right")
+                check(findViewById(content, "annual-report-play-btn") == nil && findViewById(content, "annual-report-copy-btn") == nil && findViewById(content, "annual-report-export-btn") == nil, "Minimal 3:4 annual gallery must remove autoplay, standalone copy, and old export buttons")
+                check(!aTexts.contains("01 / 06") && !aTexts.contains("01 / 08") && !aTexts.contains("导出…"), "Minimal annual gallery must omit redundant page counter and old Export button")
+                check(!aTexts.contains("完成") && !aTexts.contains("上一页") && !aTexts.contains("下一页"), "Minimal vertical gallery must omit permanent footer Done button and bulky text Prev/Next buttons")
+                check(!aTexts.contains("章节目录") && !aTexts.contains("海报样式"), "Standalone annual gallery must omit spoiler directory and permanent form")
+                try captureAnnualWithStageSnapshot(appearanceName: .aqua, filename: "annual-report-light.png")
+                try captureAnnualWithStageSnapshot(appearanceName: .darkAqua, filename: "annual-report-dark.png")
+            }
+            annualSheet.dismissSheet(); pump()
+            check(!annualSheet.sheet.isVisible, "AnnualReportSheetController standalone window must close cleanly")
+
+            // Verify AnnualReportSheet empty state (has_data == false) renders dedicated empty screen
+            let emptyAnnual = AnnualReportSheetController(app: assistant, availableYears: [2026], accountId: "all", environmentId: "all", initialYear: 2024)
+            emptyAnnual.present(on: window); pump()
+            if let content = emptyAnnual.sheet.contentView {
+                content.layoutSubtreeIfNeeded()
+                let eTexts = allTextValues(content)
+                check(eTexts.contains("所选周期暂无本地记录"), "AnnualReportSheet must render dedicated empty state when has_data is false")
+            }
+            emptyAnnual.dismissSheet(); pump()
+
+            // Verify PosterExportRenderer scale clamp, forbidden stateDir guard, and Stage-Manager-safe offscreen host
+            check(abs(PosterExportRenderer.effectivePngScale(height: 1440, requestedScale: 2.0) - 2.0) < 0.001, "Standard 3:4 PNG must keep 2.0x scale")
+            check(PosterExportRenderer.effectivePngScale(height: 6000, requestedScale: 2.0) * 6000 <= 10000.1, "Long PNG pixel height must clamp to <= 10000")
+            check(PosterExportRenderer.isForbiddenDestination(assistant.state.appendingPathComponent("poster.png"), stateDir: assistant.state), "PosterExportRenderer must forbid saving inside stateDir")
+            let offscreenHost = PosterExportRenderer.makeOffscreenHostWindow(size: NSSize(width: 1200, height: 760))
+            check(offscreenHost.styleMask.contains(.nonactivatingPanel), "PosterExportRenderer offscreen host must be a non-activating panel")
+            check(offscreenHost.level != .normal, "PosterExportRenderer offscreen host must stay off the normal window level to avoid Stage Manager capture")
+            check(!offscreenHost.canBecomeKey && !offscreenHost.canBecomeMain, "PosterExportRenderer offscreen host must never become key or main")
+            check(offscreenHost.collectionBehavior.contains([.transient, .ignoresCycle, .stationary, .canJoinAllSpaces, .fullScreenAuxiliary]), "PosterExportRenderer offscreen host must opt out of window switching and Stage Manager")
+            check(!offscreenHost.isVisible, "PosterExportRenderer offscreen host must not order on screen until rendering")
+            check(looksLikeEmailHandle("dev@example.com") && !looksLikeEmailHandle("night_coder"), "Email handle guard must reject email addresses and allow nicknames")
         }
 
         let result:[String:Any] = ["stableOnlySelectionPassed":true,"nativeLayouts":captures.count,"captures":captures,"enCaptures":enCaptures,"enExtraCaptures":enExtraCaptures,"menuCaptures":6,"safeSwitchSharedFlowPassed":true,"emailWidthPassed":true,"partialPricingPassed":true,"headlessNoVisibleWindowLeaksPassed":true,"nativeAssertions":assertionCount,"scope":"isolated synthetic AppKit fixture; not installed-app acceptance"]

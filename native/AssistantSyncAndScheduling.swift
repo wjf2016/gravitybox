@@ -233,8 +233,9 @@ extension Assistant {
 
     func syncActivationPolicy() {
         #if !NATIVE_UI_TEST
+        let hasVisibleAnnualWindow = insightsPage?.annualSheet?.sheet.isVisible == true
         let desired = Self.desiredActivationPolicy(
-            isWindowVisible: window?.isVisible == true,
+            isWindowVisible: (window?.isVisible == true) || hasVisibleAnnualWindow,
             isWindowMiniaturized: window?.isMiniaturized == true,
             isQuitting: quitting
         )
@@ -244,16 +245,23 @@ extension Assistant {
         #endif
     }
 
-    func windowWillClose(_ notification:Notification){DispatchQueue.main.async{[weak self]in guard let self else{return};self.configureRefreshTimer();self.syncActivationPolicy()}}
+    func windowWillClose(_ notification:Notification){DispatchQueue.main.async{[weak self]in guard let self else{return};PosterExportRenderer.hideOffscreenHostIfIdle();self.configureRefreshTimer();self.syncActivationPolicy()}}
     func windowDidMiniaturize(_ notification:Notification){configureRefreshTimer();syncActivationPolicy()}
     func windowDidDeminiaturize(_ notification:Notification){configureRefreshTimer();syncActivationPolicy();refresh()}
-    func windowDidChangeOcclusionState(_ notification:Notification){configureRefreshTimer()}
+    func windowDidChangeOcclusionState(_ notification:Notification){
+        configureRefreshTimer()
+        if contentVisible {
+            updateViews()
+            refresh()
+        }
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { handleAppIconReopen(); return true }
     @objc func showAccounts() { selectPage(1) }
     @objc func showUsage() { selectPage(2) }
-    @objc func showSettings() { selectPage(3) }
-    @objc func showAbout() { selectPage(4) }
+    @objc func showInsights() { selectPage(3) }
+    @objc func showSettings() { selectPage(4) }
+    @objc func showAbout() { selectPage(5) }
     @objc func about() {
         showAbout()
     }
@@ -443,15 +451,18 @@ extension Assistant {
             switch currentPage {
             case 0: overview?.update()
             case 2: usagePage?.update()
-            case 3:
+            case 3: insightsPage?.update()
+            case 4:
                 preferencesController?.update()
                 if preferencesController?.maintenanceSheet?.sheet.isVisible == true {
                     cachePage?.update()
                 }
-            case 4:
+            case 5:
                 aboutPage?.update()
             default: break
             }
+        } else if reachable && currentPage == 3 && window?.isVisible == true && window?.isMiniaturized != true && insightsPage?.needsInitialLiveFetch == true {
+            insightsPage?.update()
         }
         updateQuotaRefreshControls()
         if menuPanelController?.isViewLoaded == true {

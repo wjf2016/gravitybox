@@ -1,10 +1,14 @@
 import { readdir, lstat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import type { DataDirectoryName } from './application-target.js';
+import type { UsageDataDirectoryName } from './application-target.js';
 import { runUsageDbScanInWorker } from './sqlite-read.js';
 import { ProtobufReader, skipProtobufField } from './protobuf.js';
 import { USAGE_PROJECTION_VERSION } from './protobuf-projection.js';
+import {
+  computeTurnTasksFromSteps,
+  type TurnGenerationDurationHint,
+} from './turn-task.js';
 import { extractThinkingEffort } from './model-identity.js';
 import type { LedgerEvent } from './usage-ledger.js';
 import {
@@ -53,9 +57,8 @@ export function parseProtobufDurationSeconds(buf: Buffer | Uint8Array | null | u
     return undefined;
   }
   const total = seconds + nanos / 1e9;
-  if (!Number.isFinite(total) || total < 0 || total > MAX_DURATION_SECONDS) return undefined;
-  const rounded = Math.round(total * 1e6) / 1e6;
-  return rounded > 0 ? rounded : undefined;
+  if (!Number.isFinite(total) || total <= 0 || total > MAX_DURATION_SECONDS) return undefined;
+  return total;
 }
 
 export interface DiscoveredDbStat {
@@ -96,7 +99,7 @@ export interface UsageScanContext {
   markFileCacheDirty: () => void;
   lookupObservedContext: (timestampSec: number) => { id?: string; email?: string; account_type: 'consumer' | 'enterprise_vertex' | 'unknown' } | null;
   loadUsageLedger: () => Promise<void>;
-  upsertLedger: (event: LedgerEvent) => void;
+  upsertLedger: (event: LedgerEvent) => LedgerEvent | void;
   getLedgerEvent: (eventKey: string) => LedgerEvent | undefined;
   allowLedgerFlushedCacheHit?: (fingerprint: LocalSourceFingerprint) => boolean;
   scanDbWorker?: UsageWorkerScanner;
@@ -189,7 +192,7 @@ export function resolveLinkedStepTimestamp(
 
 export async function discoverDatabaseFiles(
   geminiDir: string,
-  dataDirectoryNames: readonly DataDirectoryName[],
+  dataDirectoryNames: readonly UsageDataDirectoryName[],
   discoveredStats: Map<string, DiscoveredDbStat>,
   maxFiles = Number.POSITIVE_INFINITY
 ): Promise<{
@@ -407,7 +410,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
             events: isFlushedHit ? [] : cached.events,
             generationsScanned: cached.generationsScanned,
             skippedLargeRecords: cached.skippedLargeRecords,
-            ...(cached.hasError ? {} : { sourceReceipt: receipt }),
+            ...(cached.hasError || (cached.skippedLargeRecords ?? 0) > 0 ? {} : { sourceReceipt: receipt }),
             hasError: cached.hasError ?? false, error: cached.error,
             cacheHit: true,
           };
@@ -510,10 +513,20 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
   }
 
   const forkScan = workerScan as {
+    trajectoryId?: string;
+    cascadeId?: string;
     trajectoryType?: number;
     forkStepIndex?: number;
     forkParentCascadeId?: string;
   };
+  const dbFileBaseLower = basename(dbPath).toLowerCase();
+  const dbStemLower = basename(dbPath, '.db').toLowerCase();
+  const isArchiveMultiSessionDb = dbFileBaseLower === 'token_usage_archive.db';
+  const EXACT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const resolvedTrajectoryId =
+    (typeof forkScan.trajectoryId === 'string' && forkScan.trajectoryId.trim() ? forkScan.trajectoryId.trim().toLowerCase() : '') ||
+    (typeof forkScan.cascadeId === 'string' && forkScan.cascadeId.trim() ? forkScan.cascadeId.trim().toLowerCase() : '') ||
+    (!isArchiveMultiSessionDb && EXACT_UUID_RE.test(dbStemLower) ? dbStemLower : '');
   const hasForkCutoff =
     typeof forkScan.forkParentCascadeId === 'string' &&
     forkScan.forkParentCascadeId.trim().length > 0 &&
@@ -534,6 +547,9 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     if (mid && mid.trim()) siblingModelIds.add(mid.trim());
   }
   const pendingStepLinks: { event: GenerationEvent; indices: number[]; execution: Buffer | null; usage: Buffer }[] = [];
+  const turnAttributionItems: { event: GenerationEvent; indices: number[] | null; executionHex: string }[] = [];
+  const genDurationsByStepIdx = new Map<number, TurnGenerationDurationHint>();
+  const genDurationsByExecId = new Map<string, TurnGenerationDurationHint>();
   for (const row of workerScan.genRows) {
     generationsScanned++;
     if (row.size > 16 * 1024 * 1024 && !row.projected) {
@@ -614,6 +630,8 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
         sourceId, row.idx, execution,
       ])).digest('hex'),
       source_id: sourceId, generation_index: Number(row.idx), legacy_event_key: legacyKey,
+      ...(resolvedTrajectoryId ? { trajectory_id: resolvedTrajectoryId } : {}),
+      ...(execution ? { execution } : {}),
       account_confidence: canAttributeToCurrent ? 'observed' : 'unknown',
       model: assignedModel,
       ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
@@ -623,15 +641,30 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       ...(cacheWriteTokens > 0 ? { cache_write_tokens: cacheWriteTokens } : {}),
       total_tokens: totalTokens,
       timestamp_seconds: timestamp,
+      ...(timestamp > 0 ? { timestamp_kind: 'start' as const } : {}),
       ...(streamingDurationSeconds !== undefined ? { streaming_duration_seconds: streamingDurationSeconds } : {}),
       ...(ttftSeconds !== undefined ? { ttft_seconds: ttftSeconds } : {}),
       ...(accountId ? { account_id: accountId, account_email: accountEmail } : (accountEmail ? { account_email: accountEmail } : {})),
       ...(accountType ? { account_type: accountType } : {}),
     };
-    if (timestamp === 0) {
-      const indices = stepIndices !== undefined ? stepIndices : ProtobufReader.stepIndices(blob);
-      if (indices !== null) {
-        pendingStepLinks.push({ event: eventObj, indices, execution: ProtobufReader.findField(blob, 4), usage });
+    const resolvedIndices = stepIndices !== undefined ? stepIndices : ProtobufReader.stepIndices(blob);
+    if (timestamp === 0 && resolvedIndices !== null) {
+      pendingStepLinks.push({ event: eventObj, indices: resolvedIndices, execution: ProtobufReader.findField(blob, 4), usage });
+    }
+    turnAttributionItems.push({ event: eventObj, indices: resolvedIndices, executionHex: execution });
+    if (ttftSeconds !== undefined || streamingDurationSeconds !== undefined) {
+      const hint: TurnGenerationDurationHint = {
+        ...(ttftSeconds !== undefined ? { ttftSeconds } : {}),
+        ...(streamingDurationSeconds !== undefined ? { streamingDurationSeconds } : {}),
+      };
+      if (resolvedIndices) {
+        for (const sIdx of resolvedIndices) {
+          if (!genDurationsByStepIdx.has(sIdx)) genDurationsByStepIdx.set(sIdx, hint);
+        }
+      }
+      if (execution) {
+        const execKey = execution.toLowerCase();
+        if (!genDurationsByExecId.has(execKey)) genDurationsByExecId.set(execKey, hint);
       }
     }
     events.push(eventObj);
@@ -671,6 +704,22 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     }
   }
 
+  if (workerScan.turnSteps && workerScan.turnSteps.length > 0 && turnAttributionItems.length > 0) {
+    const turnLookup = computeTurnTasksFromSteps(workerScan.turnSteps, {
+      ...(hasForkCutoff ? { minStepIdxExclusive: forkStepIndex } : {}),
+      genDurationsByStepIdx,
+      genDurationsByExecId,
+    });
+    for (const item of turnAttributionItems) {
+      const matched = turnLookup.resolveForGeneration(item.indices, item.executionHex);
+      if (matched) {
+        item.event.turn_index = matched.turnIndex;
+        item.event.turn_active_seconds = matched.activeSeconds;
+        item.event.turn_tool_calls = matched.toolCalls;
+      }
+    }
+  }
+
   const after = await lstat(dbPath).catch(() => null);
   const afterWal = await lstat(`${dbPath}-wal`).catch(() => null);
   if (!after || after.dev !== fileStat?.dev || after.ino !== fileStat?.ino) {
@@ -691,8 +740,9 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
   await ctx.loadUsageLedger();
   if (signal?.aborted) return cancelledUsageScan();
   for (const event of events) {
-    ctx.upsertLedger({ ...event, db_file: basename(dbPath) });
-    Object.assign(event, ctx.getLedgerEvent(event.event_key!));
+    const canonical = ctx.upsertLedger({ ...event, db_file: basename(dbPath) });
+    const stored = canonical ?? ctx.getLedgerEvent(event.event_key!);
+    if (stored) Object.assign(event, stored);
   }
   const unknownTime = events.some(event => event.timestamp_seconds <= 0);
   const hasError = !stepOk && unknownTime;
@@ -726,7 +776,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     });
     if (!hasError) {
       ctx.markFileCacheDirty();
-      if (sourceId) {
+      if (sourceId && skippedLargeRecords === 0) {
         scannedReceipt = {
           source_id: sourceId,
           mtime_ms: after.mtimeMs,

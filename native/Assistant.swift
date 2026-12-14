@@ -41,7 +41,13 @@ private final class WindowGlassCanvasView: NSVisualEffectView {
     private func refreshGlassSurface() {
         tintVeil.needsDisplay = true
         needsDisplay = true
-        subviews.forEach { $0.needsDisplay = true }
+        func markSubtreeNeedsDisplay(_ view: NSView) {
+            view.needsDisplay = true
+            for sub in view.subviews {
+                markSubtreeNeedsDisplay(sub)
+            }
+        }
+        subviews.forEach(markSubtreeNeedsDisplay)
     }
 }
 
@@ -137,6 +143,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             L10n.t("nav.overview"),
             L10n.t("nav.accounts"),
             L10n.t("nav.usage"),
+            L10n.t("nav.insights"),
             L10n.t("nav.settings"),
             L10n.t("nav.about")
         ]
@@ -174,12 +181,17 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     var usageSelectedAccount: String = "all"
     var usageScrollOrigin = NSPoint.zero
     var usagePage: UsagePage?
+    var insightsSelectedRangeIndex: Int = 1
+    var insightsSelectedAccount: String = "all"
+    var insightsSelectedEnvironment: String = "all"
+    var insightsPage: InsightsPage?
     var cachePage: CachePage?
     var preferencesController: PreferencesController?
     var aboutPage: AboutPage?
     var updateSheetController: UpdateSheetController?
     var cachedDashboardBootstrapSummary: [String: Any]?
     var cachedAccountsBootstrapPayload: [String: Any]?
+    var cachedInsightsBootstrapReports: [String: [String: Any]] = [:]
     var bootstrappedAccounts = false
     var bootstrappedUsagePeriods = Set<String>()
     var lastMaintenanceScanPayload: [String: Any]?
@@ -382,6 +394,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             try? configuration.save()
         }
         Self.applicationChannel = effectiveChannel
+        _ = migrateLegacyProxyCredentialsIfNeeded()
         AccountIdentity.isPrivacyMaskEnabled = configuration.value.privacyMaskAccounts
         let configuredLanguage = resolveAndPersistInitialLanguage()
         bridge = BackendBridge(resources: resources, state: state)
@@ -391,7 +404,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             self.reachable = false; self.failPendingQuotaRefresh(message); self.updateViews()
             self.scheduleSelfHealingRestart(reason: message)
         }
-        if configuration.value.navigationVersion != 5 {
+        if configuration.value.navigationVersion != 6 {
             configuration.value.migrateNavigation(); try? configuration.save()
         }
         syncUsageFilterScopeFromConfiguration()
@@ -505,9 +518,27 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     }
     func setPrivacyMaskAccounts(_ masked: Bool) {
         guard configuration != nil else { return }
-        if configuration.value.privacyMaskAccounts != masked {
+        let previous = configuration.value.privacyMaskAccounts
+        var saveError: Error?
+        if previous != masked {
             configuration.value.privacyMaskAccounts = masked
-            try? configuration.save()
+            do {
+                try configuration.save()
+            } catch {
+                saveError = error
+                if !masked {
+                    // Turning off privacy protection requires confirmed persistence; keep current protection active on disk write failure.
+                    configuration.value.privacyMaskAccounts = true
+                    showMessage(
+                        L10n.t(
+                            "accounts.privacy.save_failed_disable",
+                            fallback: "保存配置失败，已保持隐私遮挡开启，请检查目录权限后重试"
+                        ),
+                        error: true
+                    )
+                    return
+                }
+            }
         }
         AccountIdentity.isPrivacyMaskEnabled = masked
         if let rawErr = rawLastOperationError {
@@ -524,11 +555,25 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         overview?.refreshPrivacyMaskState()
         accountsPage?.refreshPrivacyMaskState()
         usagePage?.refreshPrivacyMaskState()
+        insightsPage?.refreshPrivacyMaskState()
         preferencesController?.update()
         aboutPage?.refreshUpdateState()
+        updateSheetController?.refreshState(animatedResize: false)
         menuPanelController?.refreshPrivacyMaskState()
         updateQuotaRefreshControls()
         NotificationCenter.default.post(name: Self.privacyMaskDidChangeNotification, object: self)
+        if reachable {
+            bridge.send(["command": "privacy_mask_set", "enabled": masked]) { _ in }
+        }
+        if saveError != nil && masked {
+            showMessage(
+                L10n.t(
+                    "accounts.privacy.save_failed_enabled",
+                    fallback: "隐私遮挡已在本次会话生效，但保存配置失败（重启后可能还原），请检查目录权限后重试"
+                ),
+                error: true
+            )
+        }
     }
     @discardableResult func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String = "", target: AnyObject? = nil) -> NSMenuItem {
         let entry = NSMenuItem(title: title, action: action, keyEquivalent: key); entry.target = target ?? self
@@ -848,6 +893,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             Design.activateApplicationForcingFront()
         }
         #endif
+        let borderlessReturnButtons = Self.collectBorderlessReturnButtons(in: sheetWindow.contentView)
         parent.beginSheet(sheetWindow) { [weak self, weak sheetWindow] response in
             if let sheetWindow {
                 self?.releaseSheetController(for: sheetWindow)
@@ -857,6 +903,22 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 self?.flushPendingLocalizedRebuildIfReady()
             }
         }
+        // P1-27: AppKit beginSheet may reset keyEquivalent="\r" on borderless NSButtons; restore uniformly.
+        for btn in borderlessReturnButtons {
+            btn.keyEquivalent = "\r"
+        }
+    }
+
+    private static func collectBorderlessReturnButtons(in view: NSView?) -> [NSButton] {
+        guard let view else { return [] }
+        var result: [NSButton] = []
+        if let btn = view as? NSButton, !btn.isBordered, btn.keyEquivalent == "\r" {
+            result.append(btn)
+        }
+        for sub in view.subviews {
+            result.append(contentsOf: collectBorderlessReturnButtons(in: sub))
+        }
+        return result
     }
 
     func openMenuPopover() {
@@ -880,15 +942,36 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         var resolvedTopY: CGFloat?
         if let btnWin = button.window {
             let btnRect = btnWin.convertToScreen(button.convert(button.bounds, to: nil))
-            let screenFrame = (btnWin.screen ?? NSScreen.main)?.visibleFrame
-                ?? NSScreen.screens.first?.visibleFrame
+            let fallbackScreen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            let screen = btnWin.screen ?? fallbackScreen
+            let screenFrame = screen?.visibleFrame
                 ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let topY = min(round(btnRect.minY - 5), round(screenFrame.maxY - 4))
-            let maxAvailableH = max(300, topY - (screenFrame.minY + 8))
-            let finalSize = NSSize(width: desiredSize.width, height: min(desiredSize.height, maxAvailableH))
-            let x = min(max(screenFrame.minX + 8, round(btnRect.midX - finalSize.width / 2)), screenFrame.maxX - finalSize.width - 8)
-            let y = max(screenFrame.minY + 8, round(topY - finalSize.height))
-            finalFrame = NSRect(origin: NSPoint(x: x, y: y), size: finalSize)
+            // P2-24: When Bartender / Ice hides or moves the status item off-screen (e.g. negative Y),
+            // anchor safely to the active screen's top-right safe area instead of squashing to 300pt at bottom-left.
+            let isValidAnchor = !btnRect.isEmpty
+                && btnRect.minY >= screenFrame.minY + 120
+                && btnRect.minY <= screenFrame.maxY + 80
+                && btnRect.maxX >= screenFrame.minX
+                && btnRect.minX <= screenFrame.maxX
+            let topY: CGFloat
+            let x: CGFloat
+            if isValidAnchor {
+                topY = min(round(btnRect.minY - 5), round(screenFrame.maxY - 4))
+                let maxAvailableH = max(300, topY - (screenFrame.minY + 8))
+                let finalSize = NSSize(width: desiredSize.width, height: min(desiredSize.height, maxAvailableH))
+                x = min(max(screenFrame.minX + 8, round(btnRect.midX - finalSize.width / 2)), screenFrame.maxX - finalSize.width - 8)
+                let y = max(screenFrame.minY + 8, round(topY - finalSize.height))
+                finalFrame = NSRect(origin: NSPoint(x: x, y: y), size: finalSize)
+            } else {
+                topY = round(screenFrame.maxY - 4)
+                let maxAvailableH = max(300, topY - (screenFrame.minY + 8))
+                let finalSize = NSSize(width: desiredSize.width, height: min(desiredSize.height, maxAvailableH))
+                x = max(screenFrame.minX + 8, round(screenFrame.maxX - finalSize.width - 8))
+                let y = max(screenFrame.minY + 8, round(topY - finalSize.height))
+                finalFrame = NSRect(origin: NSPoint(x: x, y: y), size: finalSize)
+            }
             resolvedTopY = topY
         }
         menuPanelAnchorMaxY = resolvedTopY
@@ -1167,7 +1250,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         hudToggle.onStateImage = checkmark
         hudToggle.offStateImage = emptyCheck
         hudToggle.state = effectiveHudEnabled() ? NSControl.StateValue.on : NSControl.StateValue.off
-        hudToggle.isEnabled = reachable && statusValue.mode != "unsupported"
+        hudToggle.isEnabled = reachable
 
         menu.addItem(.separator())
         add(menu, L10n.t("menu.settings"), #selector(showSettingsFromMenuPanel), ",")
@@ -1484,9 +1567,13 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         return Design.activeBlue
     }
     func navSymbolName(row: Int, selected: Bool) -> String {
-        let outline = ["square.grid.2x2", "person.2", "chart.bar", "gearshape", "info.circle"][row]
-        let filled = ["square.grid.2x2.fill", "person.2.fill", "chart.bar.fill", "gearshape.fill", "info.circle.fill"][row]
+        let outline = ["square.grid.2x2", "person.2", "chart.bar", "chart.xyaxis.line", "gearshape", "info.circle"][row]
+        let filled = ["square.grid.2x2.fill", "person.2.fill", "chart.bar.fill", "chart.xyaxis.line", "gearshape.fill", "info.circle.fill"][row]
         return selected ? filled : outline
+    }
+    func navSymbolWeight(row: Int, selected: Bool) -> NSFont.Weight {
+        guard selected else { return .medium }
+        return row == 3 ? .bold : .semibold
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = NSTableCellView()
@@ -1494,7 +1581,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let label = text(names[row], size: 13, weight: selected ? .semibold : .medium, color: navTextColor(selected: selected))
         cell.textField = label
         let icon = symbol(navSymbolName(row: row, selected: selected), size: 14.5, color: navIconColor(selected: selected))
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14.5, weight: selected ? .semibold : .medium)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14.5, weight: navSymbolWeight(row: row, selected: selected))
         cell.imageView = icon
         let content = horizontal([icon, label], spacing: 10)
         content.alignment = .centerY
@@ -1532,7 +1619,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 cell.textField?.textColor = navTextColor(selected: isCurrent)
                 if let image = cell.imageView {
                     image.image = NSImage(systemSymbolName: navSymbolName(row: row, selected: isCurrent), accessibilityDescription: nil)
-                    image.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14.5, weight: isCurrent ? .semibold : .medium)
+                    image.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14.5, weight: navSymbolWeight(row: row, selected: isCurrent))
                     image.contentTintColor = navIconColor(selected: isCurrent)
                 }
             }
@@ -1543,8 +1630,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         switch currentPage {
         case 1: return accountsPage?.view
         case 2: return usagePage?.view
-        case 3: return preferencesController?.view
-        case 4: return aboutPage?.view
+        case 3: return insightsPage?.view
+        case 4: return preferencesController?.view
+        case 5: return aboutPage?.view
         default: return overview?.view
         }
     }
@@ -1578,6 +1666,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             if hasActiveSheet {
                 pendingLocalizedRebuildAfterMaintenance = true
                 preferencesController?.update()
+                updateSheetController?.refreshState(animatedResize: false)
             } else {
                 if let usagePage {
                     usageSelectedPeriod = usagePage.selectedPeriodIndex
@@ -1587,9 +1676,16 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                         usageScrollOrigin = scroll.contentView.bounds.origin
                     }
                 }
+                if let insightsPage {
+                    insightsSelectedRangeIndex = insightsPage.selectedRangeIndex
+                    insightsSelectedAccount = insightsPage.selectedAccountId
+                    insightsSelectedEnvironment = insightsPage.selectedEnvironmentId
+                    insightsPage.annualSheet?.dismissSheet()
+                }
                 overview = nil
                 accountsPage = nil
                 usagePage = nil
+                insightsPage = nil
                 if !deferStorageCacheRebuild {
                     cachePage = nil
                 }
@@ -1642,6 +1738,11 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             usageSelectedAccount = usagePage.accountIdBeforeQuotaCycle ?? usagePage.selectedAccountId
             if let scroll = usagePage.view as? NSScrollView { usageScrollOrigin = scroll.contentView.bounds.origin }
         }
+        if let insightsPage {
+            insightsSelectedRangeIndex = insightsPage.selectedRangeIndex
+            insightsSelectedAccount = insightsPage.selectedAccountId
+            insightsSelectedEnvironment = insightsPage.selectedEnvironmentId
+        }
         currentPage = index
         if configuration.value.lastPage != index {
             configuration.value.lastPage = index
@@ -1663,12 +1764,18 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             if !isNewPage { page.update() }
             content = page.view
         case 3:
+            isNewPage = insightsPage == nil
+            let page = insightsPage ?? InsightsPage(app: self)
+            insightsPage = page
+            if !isNewPage { page.update() }
+            content = page.view
+        case 4:
             isNewPage = preferencesController == nil
             let page = preferencesController ?? PreferencesController(app: self)
             preferencesController = page
             page.update()
             content = page.view
-        case 4:
+        case 5:
             isNewPage = aboutPage == nil
             let page = aboutPage ?? AboutPage(app: self)
             aboutPage = page
@@ -1751,7 +1858,11 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             AntigravityLifecycleAgent.run()
         }
         let app = NSApplication.shared
-        let delegate = Assistant()
+        let customState = ProcessInfo.processInfo.environment["GRAVITYBOX_STATE_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let delegate = (customState != nil && !customState!.isEmpty)
+            ? Assistant(state: URL(fileURLWithPath: customState!, isDirectory: true))
+            : Assistant()
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }

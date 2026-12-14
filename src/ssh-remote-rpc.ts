@@ -4,6 +4,8 @@ import { buildLiveProbeResultFromRpc } from './upstream/user-status-decoder.js';
 import {
   LANGUAGE_SERVER_SERVICE_PREFIX,
   LS_CSRF_HEADER,
+  LS_RPC_METHODS,
+  LS_SESSION_CSRF_STORAGE_KEY,
   type RemoteRpcFailureReason,
   type RemoteRpcPartialReason,
   type RemoteRpcCallResult,
@@ -67,23 +69,33 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
   constructor(options: { cdp: Pick<CDP, 'evaluate'>; getContextId: () => number | undefined; timeoutMs?: number; evalBudgetMs?: number }) {
     this.cdp = options.cdp;
     this.getContextId = options.getContextId;
-    this.timeoutMs = options.timeoutMs ?? 2500;
+    this.timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.max(200, Math.floor(options.timeoutMs))
+      : 8000;
     this.evalBudgetMs = typeof options.evalBudgetMs === 'number' && Number.isFinite(options.evalBudgetMs)
-      ? Math.max(300, Math.min(4500, Math.floor(options.evalBudgetMs)))
-      : 4500;
+      ? Math.max(300, Math.min(12000, Math.floor(options.evalBudgetMs)))
+      : 9000;
   }
 
-  private buildInPageFetchExpression(callsSpecJs: string): string {
+  private clampBudgetMs(budgetMs?: number, defaultMaxMs = this.evalBudgetMs): number {
+    if (typeof budgetMs === 'number' && Number.isFinite(budgetMs) && budgetMs > 0) {
+      return Math.max(200, Math.min(defaultMaxMs, Math.floor(budgetMs)));
+    }
+    return defaultMaxMs;
+  }
+
+  private buildInPageFetchExpression(callsSpecJs: string, budgetOverrideMs?: number): string {
+    const effectivePerReqTimeoutMs = this.clampBudgetMs(budgetOverrideMs, Math.max(200, Math.floor(this.timeoutMs)));
     return `(async () => {
       const startedAt = Date.now();
       let token = '';
       try {
-        token = typeof localStorage !== 'undefined' ? (localStorage.getItem('agy_session_csrf_token') || '') : '';
+        token = typeof localStorage !== 'undefined' ? (localStorage.getItem(${JSON.stringify(LS_SESSION_CSRF_STORAGE_KEY)}) || '') : '';
       } catch {}
       if (!token) {
         return { ok: false, reason: 'auth_expired', authExpired: true, status: 401, latencyMs: Date.now() - startedAt };
       }
-      const perReqTimeoutMs = ${Math.max(200, Math.floor(this.timeoutMs))};
+      const perReqTimeoutMs = ${effectivePerReqTimeoutMs};
       const invoke = async (method, payload, budgetOverrideMs) => {
         const effectiveTimeoutMs = typeof budgetOverrideMs === 'number' && Number.isFinite(budgetOverrideMs)
           ? Math.max(150, Math.min(perReqTimeoutMs, Math.floor(budgetOverrideMs)))
@@ -120,13 +132,18 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
     })()`;
   }
 
-  private async evaluateInWorld<T>(expression: string): Promise<RemoteRpcCallResult<T>> {
+  private async evaluateInWorld<T>(expression: string, budgetOverrideMs?: number): Promise<RemoteRpcCallResult<T>> {
     const contextId = this.getContextId();
     if (contextId === undefined) {
       return { ok: false, reason: 'context_unavailable', authExpired: false };
     }
+    const defaultCdpTimeoutMs = Math.max(6000, Math.max(this.timeoutMs, this.evalBudgetMs) + 2500);
+    const cdpTimeoutMs =
+      typeof budgetOverrideMs === 'number' && Number.isFinite(budgetOverrideMs) && budgetOverrideMs > 0
+        ? Math.max(500, Math.min(defaultCdpTimeoutMs, Math.floor(budgetOverrideMs) + 500))
+        : defaultCdpTimeoutMs;
     try {
-      const result = await this.cdp.evaluate(expression, contextId) as RemoteRpcCallResult<T> | null | undefined;
+      const result = await this.cdp.evaluate(expression, contextId, { timeoutMs: cdpTimeoutMs }) as RemoteRpcCallResult<T> | null | undefined;
       if (!result || typeof result !== 'object') {
         return { ok: false, reason: 'rpc_error', authExpired: false };
       }
@@ -134,16 +151,18 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const isTimeout = /timeout|超时/i.test(msg);
+      const isContextUnavailable =
+        /-32000|cannot find context|execution context was destroyed|context_unavailable/i.test(msg);
       return {
         ok: false,
-        reason: isTimeout ? 'timeout' : 'rpc_error',
+        reason: isTimeout ? 'timeout' : isContextUnavailable ? 'context_unavailable' : 'rpc_error',
         authExpired: false,
         error: msg,
       };
     }
   }
 
-  async probeUserAndQuota(options?: { includeQuota?: boolean }): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>> {
+  async probeUserAndQuota(options?: { includeQuota?: boolean; budgetMs?: number }): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>> {
     const includeQuota = options?.includeQuota !== false;
     const script = `
       const includeQuota = ${includeQuota ? 'true' : 'false'};
@@ -181,7 +200,8 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       };
     `;
     const res = await this.evaluateInWorld<{ userStatusData: any; quotaSummaryData: any; quotaSummaryError?: string }>(
-      this.buildInPageFetchExpression(script)
+      this.buildInPageFetchExpression(script, options?.budgetMs),
+      options?.budgetMs,
     );
     if (!res.ok) return res;
     const rawUserStatus = res.data.userStatusData?.userStatus ?? {};
@@ -210,7 +230,7 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
     return { ok: true, data: probe, latencyMs: res.latencyMs };
   }
 
-  async getAllCascadeTrajectories(): Promise<RemoteRpcCallResult<RemoteTrajectorySummary[]>> {
+  async getAllCascadeTrajectories(options?: { budgetMs?: number }): Promise<RemoteRpcCallResult<RemoteTrajectorySummary[]>> {
     const script = `
       const res = await invoke('GetAllCascadeTrajectories', {});
       if (!res.ok) {
@@ -416,15 +436,20 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       }
       return { ok: true, data: out, latencyMs: Date.now() - startedAt };
     `;
-    return this.evaluateInWorld<RemoteTrajectorySummary[]>(this.buildInPageFetchExpression(script));
+    return this.evaluateInWorld<RemoteTrajectorySummary[]>(
+      this.buildInPageFetchExpression(script, options?.budgetMs),
+      options?.budgetMs,
+    );
   }
 
   async getGeneratorMetadata(
     cascadeId: string,
-    offset = 0
+    offset = 0,
+    options?: { budgetMs?: number },
   ): Promise<RemoteRpcCallResult<RemoteGenMetadataRecord[]>> {
     const safeOffset = Math.max(0, Math.floor(offset));
     const cidJson = JSON.stringify(cascadeId);
+    const effectiveEvalBudgetMs = this.clampBudgetMs(options?.budgetMs, this.evalBudgetMs);
     const script = `
       const allOut = [];
       let curOffset = ${safeOffset};
@@ -435,7 +460,7 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       let partialReason = undefined;
       let partialStatus = undefined;
       let partialAuthExpired = false;
-      const MAX_EVAL_BUDGET_MS = ${this.evalBudgetMs};
+      const MAX_EVAL_BUDGET_MS = ${effectiveEvalBudgetMs};
       for (let page = 0; page < MAX_PAGES; page++) {
         const remainingMs = MAX_EVAL_BUDGET_MS - (Date.now() - startedAt);
         if (remainingMs < 250) {
@@ -446,7 +471,7 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
           partialReason = 'timeout';
           break;
         }
-        const res = await invoke('GetCascadeTrajectoryGeneratorMetadata', {
+        const res = await invoke(${JSON.stringify(LS_RPC_METHODS.GET_GENERATOR_METADATA)}, {
           cascadeId: ${cidJson},
           includeMessages: false,
           generatorMetadataOffset: curOffset,
@@ -461,8 +486,52 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
           partialAuthExpired = Boolean(res.authExpired);
           break;
         }
-        const list = Array.isArray(res.data && res.data.generatorMetadata) ? res.data.generatorMetadata : [];
-        if (list.length === 0) break;
+        const d = res.data;
+        const isPlainObj = Boolean(d && typeof d === 'object' && !Array.isArray(d));
+        const hasGenField = isPlainObj && Object.prototype.hasOwnProperty.call(d, 'generatorMetadata') && d.generatorMetadata !== undefined;
+        const validGenField = hasGenField ? Array.isArray(d.generatorMetadata) : false;
+        // Proto3 JSON legally omits empty repeated fields as {} (or with known pagination metadata only).
+        // Reject non-objects, non-array generatorMetadata, or unknown keys/nested payloads when generatorMetadata is absent.
+        const allowedEmptyKeys = new Set(['hasMore', 'nextOffset', 'totalCount', 'totalGeneratorMetadata', 'cascadeId', 'trajectoryId']);
+        const hasUnexpectedFieldWhenEmpty = isPlainObj && !hasGenField && Object.keys(d).some((k) => !allowedEmptyKeys.has(k));
+        const hasValidSchema = isPlainObj && (hasGenField ? validGenField : !hasUnexpectedFieldWhenEmpty);
+        if (!hasValidSchema) {
+          if (page === 0) {
+            return { ok: false, reason: 'schema_mismatch', status: res.status, latencyMs: Date.now() - startedAt };
+          }
+          complete = false;
+          partialReason = 'schema_mismatch';
+          partialStatus = res.status;
+          break;
+        }
+        const list = hasGenField ? d.generatorMetadata : [];
+        if (list.length === 0) {
+          const emptyTotal = Number(d.totalCount ?? d.totalGeneratorMetadata ?? 0) || 0;
+          const emptyNextOffset = typeof d.nextOffset === 'number' && Number.isFinite(d.nextOffset) ? d.nextOffset : 0;
+          const emptyClaimsMore = Boolean(d.hasMore === true) || (emptyTotal > 0 && curOffset < emptyTotal) || emptyNextOffset > curOffset;
+          if (emptyClaimsMore) {
+            if (page === 0) {
+              return { ok: false, reason: 'schema_mismatch', status: res.status, latencyMs: Date.now() - startedAt };
+            }
+            complete = false;
+            partialReason = 'schema_mismatch';
+            partialStatus = res.status;
+          }
+          break;
+        }
+        const hasInvalidItem = list.some((item) => !item || typeof item !== 'object' || Array.isArray(item));
+        const allEmptyItems = !hasInvalidItem && list.every((item) => Object.keys(item).length === 0);
+        const rawNextOffset = typeof d.nextOffset === 'number' && Number.isFinite(d.nextOffset) ? d.nextOffset : null;
+        const hasContradictoryNextOffset = rawNextOffset !== null && rawNextOffset > curOffset && rawNextOffset !== curOffset + list.length;
+        if (hasInvalidItem || allEmptyItems || hasContradictoryNextOffset) {
+          if (page === 0) {
+            return { ok: false, reason: 'schema_mismatch', status: res.status, latencyMs: Date.now() - startedAt };
+          }
+          complete = false;
+          partialReason = 'schema_mismatch';
+          partialStatus = res.status;
+          break;
+        }
         const pageMapped = list.map((item) => {
           const cm = item && item.chatModel && typeof item.chatModel === 'object' ? item.chatModel : {};
           const u = cm.usage && typeof cm.usage === 'object' ? cm.usage : null;
@@ -571,7 +640,10 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
         latencyMs: Date.now() - startedAt,
       };
     `;
-    return this.evaluateInWorld<RemoteGenMetadataRecord[]>(this.buildInPageFetchExpression(script));
+    return this.evaluateInWorld<RemoteGenMetadataRecord[]>(
+      this.buildInPageFetchExpression(script, effectiveEvalBudgetMs),
+      effectiveEvalBudgetMs,
+    );
   }
 
   async getExecutorMetadata(cascadeId: string): Promise<RemoteRpcCallResult<ParsedExecutorMetadata | null>> {
@@ -652,11 +724,13 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
   async getTrajectorySteps(
     cascadeId: string,
     stepOffset = 0,
-    expectedTotal = 0
+    expectedTotal = 0,
+    options?: { budgetMs?: number },
   ): Promise<RemoteRpcCallResult<RemoteStepRecord[]>> {
     const safeOffset = Math.max(0, Math.floor(stepOffset));
     const safeExpectedTotal = Math.max(0, Math.floor(expectedTotal));
     const cidJson = JSON.stringify(cascadeId);
+    const effectiveEvalBudgetMs = this.clampBudgetMs(options?.budgetMs, this.evalBudgetMs);
     const script = `
       const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const collectIds = (step) => {
@@ -679,7 +753,7 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       let partialReason = undefined;
       let partialStatus = undefined;
       let partialAuthExpired = false;
-      const MAX_EVAL_BUDGET_MS = ${this.evalBudgetMs};
+      const MAX_EVAL_BUDGET_MS = ${effectiveEvalBudgetMs};
       for (let page = 0; page < MAX_PAGES; page++) {
         const remainingMs = MAX_EVAL_BUDGET_MS - (Date.now() - startedAt);
         if (remainingMs < 250) {
@@ -690,7 +764,7 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
           partialReason = 'timeout';
           break;
         }
-        const res = await invoke('GetCascadeTrajectorySteps', {
+        const res = await invoke(${JSON.stringify(LS_RPC_METHODS.GET_TRAJECTORY_STEPS)}, {
           cascadeId: ${cidJson},
           stepOffset: curOffset,
           disableRehydration: true,
@@ -705,8 +779,54 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
           partialAuthExpired = Boolean(res.authExpired);
           break;
         }
-        const list = Array.isArray(res.data && res.data.steps) ? res.data.steps : [];
-        if (list.length === 0) break;
+        const sd = res.data;
+        const isPlainObj = Boolean(sd && typeof sd === 'object' && !Array.isArray(sd));
+        const hasStepsField = isPlainObj && Object.prototype.hasOwnProperty.call(sd, 'steps') && sd.steps !== undefined;
+        const validStepsField = hasStepsField ? Array.isArray(sd.steps) : false;
+        const allowedEmptyStepKeys = new Set(['hasMore', 'nextStepOffset', 'nextOffset', 'totalSteps', 'stepCount', 'totalCount', 'cascadeId', 'trajectoryId']);
+        const hasUnexpectedStepFieldWhenEmpty = isPlainObj && !hasStepsField && Object.keys(sd).some((k) => !allowedEmptyStepKeys.has(k));
+        const hasValidSchema = isPlainObj && (hasStepsField ? validStepsField : !hasUnexpectedStepFieldWhenEmpty);
+        if (!hasValidSchema) {
+          if (page === 0) {
+            return { ok: false, reason: 'schema_mismatch', status: res.status, latencyMs: Date.now() - startedAt };
+          }
+          complete = false;
+          partialReason = 'schema_mismatch';
+          partialStatus = res.status;
+          break;
+        }
+        const list = hasStepsField ? sd.steps : [];
+        if (list.length === 0) {
+          const emptyTotal = Number(sd.totalCount ?? sd.totalSteps ?? 0) || 0;
+          const emptyNextStepOffset = typeof sd.nextStepOffset === 'number' && Number.isFinite(sd.nextStepOffset)
+            ? sd.nextStepOffset
+            : (typeof sd.nextOffset === 'number' && Number.isFinite(sd.nextOffset) ? sd.nextOffset : 0);
+          const emptyClaimsMore = Boolean(sd.hasMore === true) || (emptyTotal > 0 && curOffset < emptyTotal) || emptyNextStepOffset > curOffset;
+          if (emptyClaimsMore) {
+            if (page === 0) {
+              return { ok: false, reason: 'schema_mismatch', status: res.status, latencyMs: Date.now() - startedAt };
+            }
+            complete = false;
+            partialReason = 'schema_mismatch';
+            partialStatus = res.status;
+          }
+          break;
+        }
+        const hasInvalidStepItem = list.some((item) => !item || typeof item !== 'object' || Array.isArray(item));
+        const allEmptyStepItems = !hasInvalidStepItem && list.every((item) => Object.keys(item).length === 0);
+        const rawNextStepOffset = typeof sd.nextStepOffset === 'number' && Number.isFinite(sd.nextStepOffset)
+          ? sd.nextStepOffset
+          : (typeof sd.nextOffset === 'number' && Number.isFinite(sd.nextOffset) ? sd.nextOffset : null);
+        const hasContradictoryNextStepOffset = rawNextStepOffset !== null && rawNextStepOffset > curOffset && rawNextStepOffset !== curOffset + list.length;
+        if (hasInvalidStepItem || allEmptyStepItems || hasContradictoryNextStepOffset) {
+          if (page === 0) {
+            return { ok: false, reason: 'schema_mismatch', status: res.status, latencyMs: Date.now() - startedAt };
+          }
+          complete = false;
+          partialReason = 'schema_mismatch';
+          partialStatus = res.status;
+          break;
+        }
         let added = 0;
         for (let i = 0; i < list.length; i++) {
           const s = list[i];
@@ -790,6 +910,9 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
         latencyMs: Date.now() - startedAt,
       };
     `;
-    return this.evaluateInWorld<RemoteStepRecord[]>(this.buildInPageFetchExpression(script));
+    return this.evaluateInWorld<RemoteStepRecord[]>(
+      this.buildInPageFetchExpression(script, effectiveEvalBudgetMs),
+      effectiveEvalBudgetMs,
+    );
   }
 }

@@ -61,7 +61,12 @@ export interface QuotaCycleSnapshotQueryOptions {
   poolKey?: string;
   windowKind?: QuotaCycleWindowKind;
   sinceResetSec?: number;
+  sinceResetExclusiveSec?: number;
   untilResetSec?: number;
+  maxCycleStartSec?: number;
+  maxObservedAtSec?: number;
+  maxPeakObservedAtSec?: number;
+  minUsedPct?: number;
   limit?: number;
 }
 
@@ -86,6 +91,8 @@ const DAILY_BUCKET_SEC = 300;
 const WEEKLY_BUCKET_SEC = 900;
 
 const MAX_FUTURE_CYCLE_START_SKEW_SEC = 180;
+const MAX_OBSERVED_AFTER_RESET_SKEW_SEC = 60;
+const PCT_COMPLEMENT_TOLERANCE = 0.1;
 
 function slugifyPoolKey(raw: string): string {
   return raw
@@ -173,8 +180,8 @@ function sanitizeSubscriptionTier(rawTier: string | null | undefined, overviewTi
     if (typeof value !== 'string') return '';
     const trimmed = value.trim();
     if (!trimmed) return '';
-    // Avoid persisting localized pending placeholders as concrete tiers.
-    if (/^(?:待获取|pending|unknown|n\/a|--|-)$/i.test(trimmed)) return '';
+    // H-70: Avoid persisting localized pending placeholders ("待确认" / "待获取" / "Pending") as concrete tiers.
+    if (/^(?:待获取|待确认|pending|unknown|n\/a|--|-)$/i.test(trimmed)) return '';
     return trimmed.slice(0, 64);
   };
   return pick(rawTier) || pick(overviewTier);
@@ -266,7 +273,7 @@ export function extractQuotaCycleSnapshots(input: QuotaCycleObservationInput): Q
       !group.isStandalone
         ? standaloneKeys.filter(sk => !includedSubfamilies.includes(sk))
         : standaloneKeys.filter(
-            sk => sk !== identity.key && (sk.length > identity.key.length || sk.includes(identity.key)),
+            sk => sk !== identity.key && sk.startsWith(`${identity.key}-`),
           ),
     );
 
@@ -357,9 +364,18 @@ export function validQuotaCycleSnapshotInput(item: unknown): item is QuotaCycleS
     return false;
   }
   if (
+    r.observed_at < r.cycle_start_sec - MAX_FUTURE_CYCLE_START_SKEW_SEC ||
+    r.observed_at > r.cycle_reset_sec + MAX_OBSERVED_AFTER_RESET_SKEW_SEC
+  ) {
+    return false;
+  }
+  if (
     typeof r.remaining_pct !== 'number' || !Number.isFinite(r.remaining_pct) || r.remaining_pct < 0 || r.remaining_pct > 100 ||
     typeof r.used_pct !== 'number' || !Number.isFinite(r.used_pct) || r.used_pct < 0 || r.used_pct > 100
   ) {
+    return false;
+  }
+  if (Math.abs((r.remaining_pct + r.used_pct) - 100) > PCT_COMPLEMENT_TOLERANCE) {
     return false;
   }
   if (r.source !== 'live') return false;

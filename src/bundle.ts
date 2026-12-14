@@ -25,6 +25,7 @@ export const SUPPORTED_BUNDLES = new Map([
   ['2.35.2', '494f0599aa61a7fa97eea7d5d7ab6cd14ddf05866a0bfb0c709a2d75ddfcb58c'],
   ['2.36.0', '8308222d320d1fc27088a886e94e10ff5866ac0ecffd3a4cef07c3c2837eeb55'],
   ['2.38.0', '5c455c02c5337713c3985d452f9b6bf7a476c07af6baf57f826097d41ea4dbd3'],
+  ['2.40.0', 'a6b3efbc4b393dcf85219a31d66e27cedc233cfc83312e1e9765db76b4fb37e8'],
 ]);
 export const VERIFIED_VERSIONS = new Set(SUPPORTED_BUNDLES.keys());
 export const ADDITIONAL_REMOTE_BUNDLES = new Map<string, Set<string>>();
@@ -124,16 +125,29 @@ function fetchLoopbackBytes(
   const secure = parsed.protocol === 'https:';
   const get = secure ? httpsGet : httpGet;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (val: { buffer: Buffer; hash: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(wallTimer);
+      resolve(val);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(wallTimer);
+      reject(err);
+    };
     const request = get(parsed, secure ? { rejectUnauthorized: false, timeout } : { timeout }, response => {
       if (response.statusCode !== 200) {
         response.resume();
-        reject(new Error(`HTTP ${response.statusCode}`));
+        finishReject(new Error(`HTTP ${response.statusCode}`));
         return;
       }
       const chunks: Buffer[] = [];
       const hash = options.withHash ? createHash('sha256') : null;
       let size = 0;
-      response.on('error', reject);
+      response.on('error', finishReject);
       response.on('data', (chunk: Buffer) => {
         size += chunk.length;
         if (size > 20_000_000) {
@@ -143,10 +157,16 @@ function fetchLoopbackBytes(
         if (hash) hash.update(chunk);
         chunks.push(chunk);
       });
-      response.on('end', () => resolve({ buffer: Buffer.concat(chunks), hash: hash ? hash.digest('hex') : '' }));
+      response.on('end', () => finishResolve({ buffer: Buffer.concat(chunks), hash: hash ? hash.digest('hex') : '' }));
     });
+    const wallTimer = setTimeout(() => {
+      const err = new Error(options.timeoutError ?? bt('bundle.timeout'));
+      request.destroy(err);
+      finishReject(err);
+    }, Math.max(1000, timeout));
+    wallTimer.unref?.();
     request.on('timeout', () => request.destroy(new Error(options.timeoutError ?? bt('bundle.timeout'))));
-    request.on('error', reject);
+    request.on('error', finishReject);
   });
 }
 
@@ -502,15 +522,22 @@ export async function fetchRemoteBundleHashViaCdp(
   }
   const res = await cdp.evaluate(
     `(async () => {
-      const resp = await fetch('/main.js', { cache: 'force-cache' });
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const buf = await resp.arrayBuffer();
-      if (buf.byteLength > 20000000) throw new Error('bundle_size_exceeded');
-      const digest = await crypto.subtle.digest('SHA-256', buf);
-      const hash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
-      return { hash, bytes: buf.byteLength };
+      const ac = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ac ? setTimeout(() => ac.abort(), 16000) : null;
+      try {
+        const resp = await fetch('/main.js', { cache: 'force-cache', ...(ac ? { signal: ac.signal } : {}) });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const buf = await resp.arrayBuffer();
+        if (buf.byteLength > 20000000) throw new Error('bundle_size_exceeded');
+        const digest = await crypto.subtle.digest('SHA-256', buf);
+        const hash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+        return { hash, bytes: buf.byteLength };
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
     })()`,
-    contextId
+    contextId,
+    { timeoutMs: 18_000 }
   );
   if (!res || typeof res.hash !== 'string' || !/^[0-9a-f]{64}$/i.test(res.hash)) {
     throw new Error(bt('bundle.resource_timeout'));

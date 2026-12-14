@@ -2167,10 +2167,13 @@ test('status environment deltas reject a previous process instance with an ident
   assert.equal(restarted.matchesStatusRevision(rev + 1, restarted.instanceId), false);
 });
 
-test('bilingual release README carries dynamic release badge, 2.38.0 support bound, browser E2E prerequisite and export-masking guarantee without conflict markers', async () => {
+test('bilingual release README carries dynamic release badge, latest support bound, browser E2E prerequisite and export-masking guarantee without conflict markers', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const { getLatestSupportedBundleVersion } = await import('../dist/bundle.js');
+  const latestSupported = getLatestSupportedBundleVersion();
   const version = pkg.version;
   assert.ok(typeof version === 'string' && version.length > 0);
+  assert.ok(typeof latestSupported === 'string' && latestSupported.length > 0);
   const expectations = [
     ['README.md', /request-log exports/],
     ['README_ZH.md', /请求明细导出/],
@@ -2186,7 +2189,7 @@ test('bilingual release README carries dynamic release badge, 2.38.0 support bou
       content.includes('img.shields.io/github/v/release/Enzoo404/gravitybox'),
       `${name} missing dynamic release badge`,
     );
-    assert.ok(content.includes('2.38.0'), `${name} missing 2.38.0 supported bundle upper bound`);
+    assert.ok(content.includes(latestSupported), `${name} missing ${latestSupported} supported bundle upper bound`);
     assert.ok(content.includes('node tools/setup-test-browser.mjs'), `${name} missing setup-test-browser prerequisite`);
     assert.match(content, exportPattern);
   }
@@ -2738,7 +2741,7 @@ test('v1.3.1 final audit regressions: cursor fallback trim, revalue journal prot
       cached_tokens: 0,
       total_tokens: 150,
       timestamp_seconds: nowSec - 20,
-      account_id: '\u00a0acc-other\u000b',
+      account_id: '\u00a0\u000b',
       account_email: '\u00a0ÄLICE@EXAMPLE.INVALID\u000c',
     },
     {
@@ -3002,10 +3005,10 @@ test('v1.3.1 final audit regressions: cursor fallback trim, revalue journal prot
   assert.equal(nestedRes.accounts.length, 0);
   assert.equal(nestedRes.failures.length, 0, 'auto_refresh_cancelled must not be recorded as a refresh failure');
 
-  // P2-3: MainWindow must reactively hide Star CTA in mounted modal when recordUpdateModalStarShown returns false
+  // P2-3 (updated): Star CTA has been completely removed from MainWindow update modal (kept only in About page)
   const mainWinSrc = await readFile(join(process.cwd(), 'windows/app/src/windows/MainWindow.tsx'), 'utf8');
-  assert.match(mainWinSrc, /const persisted = recordUpdateModalStarShown\(/);
-  assert.match(mainWinSrc, /if \(!persisted\) \{\s*setStarWriteFailed\(true\);\s*\}/);
+  assert.equal(mainWinSrc.includes('recordUpdateModalStarShown'), false);
+  assert.equal(mainWinSrc.includes('update.sheet.star_cta'), false);
 });
 
 test('v1.3.1 全量审计收口回归：并发刷新取消隔离、Controller 去重与模式切换、半小时时区精确补桶、Ledger 终态与 HUD/NSIS 契约', async t => {
@@ -3027,9 +3030,12 @@ test('v1.3.1 全量审计收口回归：并发刷新取消隔离、Controller �
   const probeCalls = [];
   let releaseFirstProbe;
   const firstProbeGate = new Promise(r => { releaseFirstProbe = r; });
+  let markFirstProbeEntered;
+  const firstProbeEntered = new Promise(r => { markFirstProbeEntered = r; });
   mgr.probeLiveOnceOverride = async (_target, _fetchImpl, opts) => {
     probeCalls.push({ identityOnly: Boolean(opts?.identityOnly), forceRefresh: Boolean(opts?.forceRefresh) });
     if (probeCalls.length === 1) {
+      markFirstProbeEntered();
       await firstProbeGate;
     }
     return {
@@ -3055,7 +3061,7 @@ test('v1.3.1 全量审计收口回归：并发刷新取消隔离、Controller �
     acc => ({ ok: true, acc }),
     err => ({ ok: false, err }),
   );
-  await new Promise(r => setTimeout(r, 25));
+  await firstProbeEntered;
   // Concurrent manual refresh joins inFlightRefreshes without external cancellation
   const manualPromise = mgr.refreshQuota('acc-iso-1', globalThis.fetch);
   autoAllow = false;
@@ -3077,7 +3083,7 @@ test('v1.3.1 全量审计收口回归：并发刷新取消隔离、Controller �
 
   const schedulersAuditSrc = await readFile(join(process.cwd(), 'src/background-schedulers.ts'), 'utf8');
   const remoteEnvAuditSrc = await readFile(join(process.cwd(), 'src/remote-env-coordinator.ts'), 'utf8');
-  assert.match(schedulersAuditSrc, /const scheduledEpoch = this\.autoQuotaRefreshEpoch;\s*const shouldContinue = \(\) =>\s*!this\.deps\.isStopping\(\) && this\.isAutoQuotaRefreshEnabled\(\) && this\.autoQuotaRefreshEpoch === scheduledEpoch;/);
+  assert.match(schedulersAuditSrc, /const scheduledEpoch = this\.autoQuotaRefreshEpoch;\s*const shouldContinue = \(\) =>\s*!this\.deps\.isStopping\(\) && !this\.isDisabledByEnv\(\) && this\.isAutoQuotaRefreshEnabled\(\) && this\.autoQuotaRefreshEpoch === scheduledEpoch;/);
   assert.match(remoteEnvAuditSrc, /const sshAutoRefreshIntervalMs = autoRefreshEnabled \? resolveSshAutoRefreshIntervalMs\(\) : 0/);
   assert.match(schedulersAuditSrc, /watcher\.on\('error'/);
 
@@ -3288,7 +3294,7 @@ try {
   const stageCopyIdx = nsisSrc.indexOf('File /r "${STAGE_DIR}\\*"');
   const setOutIdx = nsisSrc.indexOf('SetOutPath "$INSTDIR"', stageCopyIdx);
   assert.ok(stageCopyIdx > 0 && setOutIdx > stageCopyIdx && setOutIdx - stageCopyIdx < 200, 'NSIS must restore SetOutPath "$INSTDIR" right after staging files');
-  const noBackupAborts = nsisSrc.match(/\$\{Else\}\s+RMDir \/r "\$INSTDIR\\\.gb-upgrade-stage"\s+MessageBox MB_OK\|MB_ICONSTOP "\$\(ERR_AppRunning\)" \/SD IDOK\s+Abort\s+\$\{EndIf\}/g) || [];
+  const noBackupAborts = nsisSrc.match(/\$\{Else\}\s+RMDir \/r "\$GB_STAGE_DIR"\s+Call ReleaseInstallDirLock\s+MessageBox MB_OK\|MB_ICONSTOP "\$\(ERR_AppRunning\)" \/SD IDOK\s+Abort\s+\$\{EndIf\}/g) || [];
   assert.ok(noBackupAborts.length >= 2, `NSIS outer no-backup rollback paths must display MessageBox before Abort (found ${noBackupAborts.length})`);
 
   const scoopWfSrc = await readFile(join(process.cwd(), 'tools/scoop/sync-scoop-bucket.yml.example'), 'utf8');

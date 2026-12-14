@@ -17,7 +17,7 @@ import {
 } from '../coverage.js';
 import { readPluginCatalog } from '../plugin-catalog.js';
 import { sanitizeNativeMenus, deepMarkdown, type DeepReport } from '../deep-scan.js';
-import { isValidExecutionContextId } from '../cdp.js';
+import { isValidExecutionContextId, type CDP } from '../cdp.js';
 import { discover, type Endpoint } from '../discovery.js';
 import { compareLayers, type Dictionary } from '../dictionary.js';
 import {
@@ -123,8 +123,18 @@ export class LocalizationCoordinator {
     );
   }
 
+  public async verifyRemoteBundleHash(cdp: Pick<CDP, 'evaluate'>, contextId: number, appVersion: string): Promise<boolean> {
+    try {
+      const remoteBundle = await fetchRemoteBundleHashViaCdp(cdp, contextId);
+      return isSupportedBundleHash(appVersion, remoteBundle.hash);
+    } catch {
+      return false;
+    }
+  }
+
   public verifiedBundle(session?: PageSession): boolean {
     if (this.deps.getFixture()) return true;
+    if (session?.upstreamNativeLocalized === true) return true;
     if (session && session.verifiedBundle !== undefined) return session.verifiedBundle;
     const status = this.deps.getStatus();
     return isSupportedBundleHash(status.appVersion, status.bundleSha256);
@@ -143,7 +153,7 @@ export class LocalizationCoordinator {
     return [...pages.values()].every(s => this.verifiedBundle(s));
   }
 
-  public bootEngine(url: string, session?: PageSession): string {
+  public bootEngine(url: string, session?: PageSession, opts?: { shellValidated?: boolean }): string {
     const page = new URL(url);
     const effectiveHudLocale = this.deps.getEffectiveHudLocale();
     const paused = this.deps.isPaused();
@@ -153,8 +163,9 @@ export class LocalizationCoordinator {
     const languageMode = paused ? 'en' : (locale === 'zh-Hans' ? 'zh' : locale);
     const fullTranslation = this.shouldUseFullTranslation(session);
     const conservative = !fullTranslation;
+    const shellValidated = opts?.shellValidated === true;
     const normalizedPath = page.pathname === '/fixture' ? '/fixture' : '/';
-    const key = `engine:${page.origin}${normalizedPath}:${dictionary.version}:${conservative}:${hudEnabled}:${paused}:${effectiveHudLocale}:${this.runtimeId}`;
+    const key = `engine:${page.origin}${normalizedPath}:${dictionary.version}:${conservative}:${hudEnabled}:${paused}:${effectiveHudLocale}:${shellValidated}:${this.runtimeId}`;
     const cached = this.engineBootCache.get(key);
     if (cached) return cached;
     const source = `delete globalThis.__GRAVITYBOX_ATTACH_DEEP_SCAN__;globalThis.__GRAVITYBOX_BOOT__=${JSON.stringify({
@@ -168,7 +179,7 @@ export class LocalizationCoordinator {
       translationEnabled: !paused,
       languageMode,
       locale: effectiveHudLocale,
-      shellValidated: true,
+      shellValidated,
     })};\n${this.engine}`;
     if (this.engineBootCache.size < 32) this.engineBootCache.set(key, source);
     return source;
@@ -176,7 +187,14 @@ export class LocalizationCoordinator {
 
   public shouldInspectBundleInBackground(localSession?: PageSession): boolean {
     const endpoint = this.deps.getEndpoint();
-    if (this.deps.getFixture() || this.deps.isPaused() || !endpoint || !localSession || this.inspectingBundle) {
+    if (
+      this.deps.getFixture() ||
+      this.deps.isPaused() ||
+      !endpoint ||
+      !localSession ||
+      localSession.upstreamNativeLocalized === true ||
+      this.inspectingBundle
+    ) {
       return false;
     }
     return (
@@ -334,7 +352,7 @@ export class LocalizationCoordinator {
         );
       }
       if (hudEnabled) await evalIsolated('globalThis.__GRAVITYBOX_HUD_V1__?.setStandalone?.(false)').catch(() => {});
-      await evalIsolated(this.bootEngine(session.url, session));
+      await evalIsolated(this.bootEngine(session.url, session, { shellValidated: true }));
       session.bootedConservative = desiredConservative;
       if ((fixture || preservedManualEn) && !paused && (previous?.languageMode === 'en' || preservedManualEn)) {
         await evalIsolated('globalThis.__GRAVITYBOX_ENGINE_V1__?.toggleLanguage?.("en")');

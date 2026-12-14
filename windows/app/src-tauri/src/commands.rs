@@ -13,6 +13,11 @@ use crate::tray::{
     set_tray_autohide_suppressed as set_tray_autohide_flag, show_main_window_and_focus,
     update_tray_menu_language,
 };
+use crate::updater::{
+    clear_pending_receipt, detect_current_install_environment, launch_detached_nsis_upgrade,
+    resolve_update_cache_dir, take_post_update_notice, verify_cached_installer_production,
+    write_pending_receipt, PostUpdateNotice,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +34,8 @@ pub struct AppInfo {
     pub state_dir: String,
     pub pipe_name: String,
     pub os_label: String,
+    pub install_mode: String,
+    pub install_dir: Option<String>,
     pub antigravity: AntigravityInfo,
 }
 
@@ -42,6 +49,13 @@ fn is_backend_mutating_command(payload: &Value) -> Option<&str> {
             Some(cmd)
         } else {
             None
+        };
+    }
+    if cmd == "account_import_local_scan" {
+        return if payload.get("dryRun").and_then(|v| v.as_bool()) == Some(true) {
+            None
+        } else {
+            Some(cmd)
         };
     }
     let is_mutating = matches!(
@@ -64,11 +78,11 @@ fn is_backend_mutating_command(payload: &Value) -> Option<&str> {
             | "quota_refresh_all"
             | "quota_refresh_start"
             | "remote_quota_refresh"
-            | "maintenance_clean"
             | "maintenance_clear"
             | "maintenance_smart_clear"
             | "maintenance_restore"
             | "language_set"
+            | "translation_set"
             | "hud_set"
             | "set_application_channel"
             | "pause"
@@ -217,16 +231,97 @@ pub async fn get_app_info(backend: State<'_, Arc<BackendManager>>) -> Result<App
     tokio::task::spawn_blocking(move || {
         let ag = get_antigravity_info(mgr.resource_dir());
         let os_label = format!("Windows {}", std::env::consts::ARCH);
+        let install_env = detect_current_install_environment(mgr.is_isolated());
         AppInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             state_dir: mgr.state_dir.to_string_lossy().to_string(),
             pipe_name: mgr.current_pipe_name(),
             os_label,
+            install_mode: install_env.install_mode,
+            install_dir: install_env.install_dir,
             antigravity: ag,
         }
     })
     .await
     .map_err(|e| format!("读取环境信息失败: {}", e))
+}
+
+#[tauri::command]
+pub fn consume_post_update_notice() -> Option<PostUpdateNotice> {
+    take_post_update_notice()
+}
+
+/// Windows 全自动静默应用内更新交接：
+/// 仅接受严格 semver 版本号；由 Rust 在固定缓存目录二次全量校验 SHA-256 + PE 版本，
+/// 落盘待确认事务、优雅停止 Node 后端，再用 `raw_arg` 脱离托管拉起静默 NSIS 并退出自身。
+#[tauri::command]
+pub async fn install_windows_update(
+    app: AppHandle,
+    backend: State<'_, Arc<BackendManager>>,
+    version: String,
+    expected_sha256: Option<String>,
+) -> Result<(), String> {
+    let mgr = Arc::clone(backend.inner());
+    let state_dir = mgr.state_dir.clone();
+    let is_isolated = mgr.is_isolated();
+    let clean_version = version.trim().trim_start_matches(['v', 'V']).to_string();
+    let caller_expected = expected_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let (installer_path, install_dir) = tokio::task::spawn_blocking(move || {
+        let env = detect_current_install_environment(is_isolated);
+        if env.install_mode != "nsis" {
+            return Err("当前安装方式不支持应用内静默覆盖，请通过 Scoop 或 GitHub 下载页更新。".to_string());
+        }
+        let Some(install_dir) = env.install_dir else {
+            return Err("未能定位 GravityBox 安装目录。".to_string());
+        };
+        // B05-02: Query the running Node backend in-memory download state before stopping it,
+        // binding installation strictly to the authenticated expectedSha256 (never trust disk sidecar alone).
+        let dl_reply = mgr
+            .request(serde_json::json!({ "command": "release_update_download_status" }))
+            .map_err(|e| format!("无法核验下载状态与预期摘要：{}", e))?;
+        let state_obj = dl_reply
+            .get("state")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "下载状态缺失，请先重新下载并校验更新包。".to_string())?;
+        let phase = state_obj.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+        let dl_ver = state_obj.get("version").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let backend_expected = state_obj
+            .get("expectedSha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if phase != "ready" || dl_ver != clean_version || backend_expected.len() != 64 {
+            return Err("尚未完成更新包下载或版本摘要未就绪，请先重新校验后再安装。".to_string());
+        }
+        if let Some(ref c_exp) = caller_expected {
+            if c_exp != &backend_expected {
+                return Err("安装请求摘要与后端已验证下载摘要不一致，已停止安装。".to_string());
+            }
+        }
+
+        let cache_dir = resolve_update_cache_dir();
+        let installer_path =
+            verify_cached_installer_production(&cache_dir, &clean_version, &backend_expected)?;
+        write_pending_receipt(&state_dir, env!("CARGO_PKG_VERSION"), &clean_version, &install_dir)?;
+        // 先优雅停止随附 Node 后端，避免 NSIS 遇到 resources\runtime\node.exe 文件锁。
+        mgr.graceful_stop();
+        if let Err(err) = launch_detached_nsis_upgrade(&installer_path, std::process::id(), &install_dir) {
+            clear_pending_receipt(&state_dir);
+            mgr.resume_after_aborted_shutdown();
+            return Err(err);
+        }
+        Ok((installer_path, install_dir))
+    })
+    .await
+    .map_err(|e| format!("安装任务执行异常：{}", e))??;
+
+    let _ = (installer_path, install_dir);
+    cleanup_all_export_streams();
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -638,6 +733,14 @@ pub async fn save_ui_config(
 }
 
 #[tauri::command]
+pub fn broadcast_privacy_mask(app: AppHandle, masked: bool) {
+    let _ = app.emit(
+        "ui-privacy-mask-session",
+        serde_json::json!({ "privacyMaskAccounts": masked }),
+    );
+}
+
+#[tauri::command]
 pub fn show_main_window(app: AppHandle, page: Option<String>) {
     hide_tray_window(&app);
     show_main_window_and_focus(&app, page.as_deref());
@@ -648,41 +751,169 @@ pub fn hide_tray_window_cmd(app: AppHandle) {
     hide_tray_window(&app);
 }
 
+fn sanitize_query_token(raw: &str, max_len: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_len)
+        .collect()
+}
+
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+fn compute_annual_window_logical_size(screen_logical_h: f64) -> (f64, f64) {
+    let target_h = (screen_logical_h * 0.86).clamp(640.0, 840.0).floor();
+    // Top bar (42) + progress bar (14) + bottom inset (14) = 70px chrome overhead
+    let poster_h = (target_h - 70.0).max(540.0);
+    let poster_w = (poster_h * (3.0 / 4.0)).floor();
+    // Reserve outer left/right nav gutters (34px + 8px gap each side) + 14px window padding so arrows never cover poster text
+    let target_w = (poster_w + 112.0).max(540.0);
+    (target_w, target_h)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnnualWindowParamsEvent {
+    year: Option<i32>,
+    available_years: Vec<i32>,
+    account_id: String,
+    environment_id: String,
+    scope_label: Option<String>,
+}
+
+#[tauri::command]
+pub fn open_annual_report_window(
+    app: AppHandle,
+    year: Option<i32>,
+    available_years: Option<Vec<i32>>,
+    account_id: Option<String>,
+    environment_id: Option<String>,
+    scope_label: Option<String>,
+    is_dark: Option<bool>,
+) -> Result<bool, String> {
+    let safe_account = {
+        let v = sanitize_query_token(account_id.as_deref().unwrap_or("all"), 96);
+        if v.is_empty() { "all".to_string() } else { v }
+    };
+    let safe_env = {
+        let v = sanitize_query_token(environment_id.as_deref().unwrap_or("all"), 96);
+        if v.is_empty() { "all".to_string() } else { v }
+    };
+    let safe_scope = scope_label
+        .as_deref()
+        .map(|s| sanitize_query_token(s, 48))
+        .filter(|s| !s.is_empty());
+    let years: Vec<i32> = available_years
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|y| *y >= 2020 && *y <= 2100)
+        .take(12)
+        .collect();
+    let safe_year = year.filter(|y| *y >= 2020 && *y <= 2100);
+    let dark = is_dark.unwrap_or(false);
+
+    if let Some(existing) = app.get_webview_window("annual") {
+        let payload = AnnualWindowParamsEvent {
+            year: safe_year,
+            available_years: years,
+            account_id: safe_account,
+            environment_id: safe_env,
+            scope_label: safe_scope,
+        };
+        let _ = app.emit_to("annual", "gb:annual-report-params", payload);
+        let _ = crate::apply_window_theme_and_backdrop(&existing, false, dark);
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(true);
+    }
+
+    let screen_logical_h = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .map(|m| {
+            let scale = m.scale_factor().max(1.0);
+            (m.size().height as f64) / scale
+        })
+        .unwrap_or(900.0);
+    let (target_w, target_h) = compute_annual_window_logical_size(screen_logical_h);
+
+    let mut qs_parts: Vec<String> = Vec::new();
+    if let Some(y) = safe_year {
+        qs_parts.push(format!("year={}", y));
+    }
+    if !years.is_empty() {
+        let joined = years
+            .iter()
+            .map(|y| y.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        qs_parts.push(format!("years={}", joined));
+    }
+    qs_parts.push(format!("accountId={}", percent_encode_query_component(&safe_account)));
+    qs_parts.push(format!("environmentId={}", percent_encode_query_component(&safe_env)));
+    if let Some(scope) = safe_scope {
+        qs_parts.push(format!("scope={}", percent_encode_query_component(&scope)));
+    }
+    let url = format!("index.html?{}#annual", qs_parts.join("&"));
+
+    let win = WebviewWindowBuilder::new(&app, "annual", WebviewUrl::App(url.into()))
+        .title("Antigravity Replay")
+        .inner_size(target_w, target_h)
+        .resizable(false)
+        .decorations(false)
+        .shadow(true)
+        .center()
+        .visible(false)
+        .build()
+        .map_err(|e| format!("无法创建年度回顾窗口: {}", e))?;
+
+    #[cfg(windows)]
+    {
+        crate::apply_windows_rounded_corners(&win);
+    }
+    let _ = crate::apply_window_theme_and_backdrop(&win, false, dark);
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn close_annual_report_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("annual") {
+        let _ = win.close();
+    }
+}
+
 #[tauri::command]
 pub fn sync_tray_language(app: AppHandle, is_english: bool) {
     update_tray_menu_language(&app, is_english);
 }
 
 #[tauri::command]
-pub fn set_window_dark_mode(window: WebviewWindow, is_dark: bool) -> String {
-    let target_theme = if is_dark {
-        tauri::Theme::Dark
-    } else {
-        tauri::Theme::Light
-    };
-    let _ = window.set_theme(Some(target_theme));
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-        let value: i32 = if is_dark { 1 } else { 0 };
-        if let Ok(hwnd) = window.hwnd() {
-            unsafe {
-                DwmSetWindowAttribute(
-                    hwnd.0 as _,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    &value as *const i32 as *const _,
-                    std::mem::size_of::<i32>() as u32,
-                );
-            }
+pub fn set_window_dark_mode(app: AppHandle, window: WebviewWindow, is_dark: bool) -> String {
+    let is_tray = window.label() == "tray";
+    let res = crate::apply_window_theme_and_backdrop(&window, is_tray, is_dark).to_string();
+    if window.label() == "main" {
+        if let Some(annual_win) = app.get_webview_window("annual") {
+            let _ = crate::apply_window_theme_and_backdrop(&annual_win, false, is_dark);
         }
-        let is_tray = window.label() == "tray";
-        crate::apply_windows_backdrop_for_theme(&window, is_tray, is_dark).to_string()
     }
-    #[cfg(not(windows))]
-    {
-        "none".to_string()
-    }
+    res
 }
 
 #[tauri::command]
@@ -869,6 +1100,77 @@ pub async fn save_csv_file(
     tokio::task::spawn_blocking(move || save_csv_file_checked(&path, &content, &state_dir))
         .await
         .map_err(|e| format!("保存 CSV 文件任务失败: {}", e))?
+}
+
+fn save_binary_file_checked(path: &str, bytes: &[u8], format: &str, state_dir: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let normalized_ext = format.trim().to_ascii_lowercase();
+    if normalized_ext != "png" && normalized_ext != "pdf" {
+        return Err("仅允许导出 PNG 或 PDF 文件".to_string());
+    }
+    if bytes.is_empty() {
+        return Err("导出内容为空".to_string());
+    }
+    if bytes.len() > MAX_SINGLE_SAVE_BYTES {
+        return Err(format!("导出内容超出单次保存上限（{} MiB）", MAX_SINGLE_SAVE_BYTES / (1024 * 1024)));
+    }
+    let target = validate_export_save_path(path, state_dir, &normalized_ext)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录: {}", e))?;
+
+    let seq = EXPORT_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.bin");
+    let tmp = parent.join(format!(".{}.tmp.{}.{}.{}", file_name, std::process::id(), stamp, seq));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("文件写入失败: {}", err));
+    }
+
+    let verified_target = match validate_export_save_path(path, state_dir, &normalized_ext) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if let Err(err) = atomic_replace_file(&tmp, &verified_target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("文件保存失败: {}", err));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_binary_file(
+    backend: State<'_, Arc<BackendManager>>,
+    path: String,
+    bytes: Vec<u8>,
+    format: String,
+) -> Result<(), String> {
+    let state_dir = backend.state_dir.clone();
+    tokio::task::spawn_blocking(move || save_binary_file_checked(&path, &bytes, &format, &state_dir))
+        .await
+        .map_err(|e| format!("保存导出文件任务失败: {}", e))?
 }
 
 struct ExportStreamSession {
@@ -1447,6 +1749,9 @@ mod tests {
             "dictionary_sync_status",
             "api_pricing_revalue_preview",
             "release_update_check",
+            "release_update_download_start",
+            "release_update_download_status",
+            "release_update_download_cancel",
         ] {
             assert_eq!(
                 is_backend_mutating_command(&serde_json::json!({ "command": read_cmd })),
@@ -1471,8 +1776,8 @@ mod tests {
             "proxy_set",
             "auto_switch_set",
             "auto_switch_execute",
-            "maintenance_clean",
             "maintenance_clear",
+            "maintenance_smart_clear",
             "maintenance_restore",
             "config_set",
             "language_set",
@@ -1737,6 +2042,30 @@ mod tests {
         let fonts = super::list_system_fonts();
         assert!(!fonts.is_empty());
         assert!(fonts.iter().all(|f| !f.trim().is_empty() && !f.starts_with('@')));
+    }
+    #[test]
+    fn save_binary_file_allows_png_and_pdf_and_blocks_state_dir_and_bad_ext() {
+        let base = strip_verbatim_prefix(&std::env::temp_dir())
+            .join(format!("gb-bin-save-test-{}", std::process::id()));
+        let state_dir = base.join("state");
+        let export_dir = base.join("exports");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        let png_path = export_dir.join("poster.png");
+        let pdf_path = export_dir.join("report.pdf");
+        let bad_state_path = state_dir.join("poster.png");
+        let bad_ext_path = export_dir.join("payload.exe");
+
+        assert!(save_binary_file_checked(&png_path.to_string_lossy(), &[137, 80, 78, 71], "png", &state_dir).is_ok());
+        assert_eq!(std::fs::read(&png_path).unwrap(), vec![137, 80, 78, 71]);
+        assert!(save_binary_file_checked(&pdf_path.to_string_lossy(), b"%PDF-1.4\n", "pdf", &state_dir).is_ok());
+        assert!(save_binary_file_checked(&bad_state_path.to_string_lossy(), &[1, 2], "png", &state_dir).is_err());
+        assert!(save_binary_file_checked(&bad_ext_path.to_string_lossy(), &[1, 2], "exe", &state_dir).is_err());
+        assert!(save_binary_file_checked(&png_path.to_string_lossy(), &[], "png", &state_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
 }

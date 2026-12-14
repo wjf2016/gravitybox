@@ -50,7 +50,8 @@ export type RemoteRpcFailureReason =
   | 'context_unavailable'
   | 'timeout'
   | 'http_error'
-  | 'rpc_error';
+  | 'rpc_error'
+  | 'schema_mismatch';
 
 export type RemoteRpcPartialReason =
   | 'http_error'
@@ -58,7 +59,8 @@ export type RemoteRpcPartialReason =
   | 'rpc_error'
   | 'auth_expired'
   | 'page_limit'
-  | 'duplicate_page';
+  | 'duplicate_page'
+  | 'schema_mismatch';
 
 export type RemoteRpcCallResult<T> =
   | {
@@ -164,10 +166,14 @@ export interface RemoteStepRecord {
   childConversationIds?: string[];
 }
 
+export interface RemoteRpcCallOptions {
+  budgetMs?: number;
+}
+
 export interface RemoteRpcClientLike {
-  probeUserAndQuota(options?: { includeQuota?: boolean }): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>>;
-  getAllCascadeTrajectories(): Promise<RemoteRpcCallResult<RemoteTrajectorySummary[]>>;
-  getGeneratorMetadata(cascadeId: string, offset?: number): Promise<RemoteRpcCallResult<RemoteGenMetadataRecord[]>>;
-  getTrajectorySteps(cascadeId: string, stepOffset?: number, expectedTotal?: number): Promise<RemoteRpcCallResult<RemoteStepRecord[]>>;
-  getExecutorMetadata?(cascadeId: string): Promise<RemoteRpcCallResult<ParsedExecutorMetadata | null>>;
+  probeUserAndQuota(options?: { includeQuota?: boolean; budgetMs?: number }): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>>;
+  getAllCascadeTrajectories(options?: RemoteRpcCallOptions): Promise<RemoteRpcCallResult<RemoteTrajectorySummary[]>>;
+  getGeneratorMetadata(cascadeId: string, offset?: number, options?: RemoteRpcCallOptions): Promise<RemoteRpcCallResult<RemoteGenMetadataRecord[]>>;
+  getTrajectorySteps(cascadeId: string, stepOffset?: number, expectedTotal?: number, options?: RemoteRpcCallOptions): Promise<RemoteRpcCallResult<RemoteStepRecord[]>>;
+  getExecutorMetadata?(cascadeId: string, options?: RemoteRpcCallOptions): Promise<RemoteRpcCallResult<ParsedExecutorMetadata | null>>;
 }

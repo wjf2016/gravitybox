@@ -20,6 +20,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
     var proxyManualApplyBtn: NSButton!
     private weak var proxyTitleField: NSTextField?
     private var editingManualProxyMode = false
+    private var proxyManualFieldDirty = false
     private var proxyManualValidationError: String?
     private var renderedProxyPopupLocale = ""
     private let proxyInspectQueue = DispatchQueue(label: "local.gravitybox.proxy-inspect", qos: .utility)
@@ -210,7 +211,8 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         proxyManualField.isSelectable = true
         proxyManualField.font = .systemFont(ofSize: 12)
         proxyManualField.placeholderString = "http://127.0.0.1:7890"
-        proxyManualField.stringValue = app.configuration.value.antigravityProxyManualUrl
+        proxyManualField.stringValue = SystemProxyResolver.manualDisplayEndpoint(app.configuration.value.antigravityProxyManualUrl)
+        proxyManualFieldDirty = false
         proxyManualField.target = self
         proxyManualField.action = #selector(applyManualProxy)
         proxyManualField.delegate = self
@@ -334,8 +336,8 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 app.pendingLocalizedRebuildAfterMaintenance = false
                 app.cachePage = nil
                 app.preferencesController = nil
-                if app.currentPage == 3 {
-                    app.navigate(3, force: true)
+                if app.currentPage == 4 {
+                    app.navigate(4, force: true)
                 }
                 return
             }
@@ -495,10 +497,11 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         let displayedMode: AntigravityProxyMode = editingManualProxyMode ? .manual : app.effectiveProxyMode()
         proxyManualContainer.isHidden = (displayedMode != .manual)
         if !editingManualProxyMode && proxyManualField.currentEditor() == nil {
-            let savedUrl = app.configuration.value.antigravityProxyManualUrl
-            if proxyManualField.stringValue != savedUrl {
-                proxyManualField.stringValue = savedUrl
+            let savedEndpoint = SystemProxyResolver.manualDisplayEndpoint(app.configuration.value.antigravityProxyManualUrl)
+            if proxyManualField.stringValue != savedEndpoint {
+                proxyManualField.stringValue = savedEndpoint
             }
+            proxyManualFieldDirty = false
         }
 
         if editingManualProxyMode {
@@ -528,7 +531,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         }
 
         let currentMode = app.effectiveProxyMode()
-        let currentManualUrl = app.configuration.value.antigravityProxyManualUrl
+        let currentManualUrl = "\(app.configuration.value.antigravityProxyManualUrl)#\(app.configuration.value.antigravityProxyAuthRef ?? "")"
         let now = Date()
         let hasTestOverride = SystemProxyResolver.testSystemProxySettingsOverride != nil
             || SystemProxyResolver.testRunningProxyStateOverride != nil
@@ -603,7 +606,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                     guard self.proxyInspectGeneration == targetGeneration,
                           !self.editingManualProxyMode,
                           self.app.effectiveProxyMode() == expectedMode,
-                          self.app.configuration.value.antigravityProxyManualUrl == expectedManualUrl,
+                          "\(self.app.configuration.value.antigravityProxyManualUrl)#\(self.app.configuration.value.antigravityProxyAuthRef ?? "")" == expectedManualUrl,
                           (self.lastProxyResolution?.resolution ?? expectedResolution) == expectedResolution else {
                         return
                     }
@@ -721,17 +724,18 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
 
     func resetAbandonedManualProxyDraft() {
         guard editingManualProxyMode, app.effectiveProxyMode() != .manual else { return }
-        let saved = app.configuration.value.antigravityProxyManualUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedEndpoint = SystemProxyResolver.manualDisplayEndpoint(app.configuration.value.antigravityProxyManualUrl)
         let draft = proxyManualField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if draft.isEmpty || draft == saved {
+        if draft.isEmpty || draft == savedEndpoint {
             editingManualProxyMode = false
+            proxyManualFieldDirty = false
             proxyManualValidationError = nil
             refreshProxyRowState(force: true)
         }
     }
 
     func update() {
-        if view?.superview == nil || app.currentPage != 3 {
+        if view?.superview == nil || app.currentPage != 4 {
             resetAbandonedManualProxyDraft()
         }
         rebuildLanguagePopup()
@@ -778,7 +782,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             storageSubtitleLabel.stringValue = Self.defaultStorageSubtitle
         }
         refreshStorageRowState()
-        let hideDictionarySyncRow = !translationEffective && !isNativeUpstream && !isEnglishUI
+        let hideDictionarySyncRow = (!translationEffective && !isNativeUpstream) || isEnglishUI
         dictionarySyncDividerView?.isHidden = hideDictionarySyncRow
         dictionarySyncRowView?.isHidden = hideDictionarySyncRow
         dictionarySyncTitleField?.stringValue = L10n.t("settings.dictionary_sync.title", fallback: "自动同步汉化词典")
@@ -883,8 +887,8 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                             app.pendingLocalizedRebuildAfterMaintenance = false
                             app.cachePage = nil
                             app.preferencesController = nil
-                            if app.currentPage == 3 {
-                                app.navigate(3, force: true)
+                            if app.currentPage == 4 {
+                                app.navigate(4, force: true)
                             }
                         }
                     }
@@ -1015,7 +1019,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         dictionarySyncSwitch.isEnabled = false
         app.bridge.send(["command": "dictionary_sync_set", "enabled": enabled]) { [weak self] result in
             guard let self else { return }
-            self.dictionarySyncSwitch.isEnabled = self.app.reachable
+            self.dictionarySyncSwitch.isEnabled = self.app.reachable && !self.app.statusValue.isNativeUpstreamLocalized
             if case .success(let payload) = result {
                 self.app.configuration.value.autoDictionarySyncEnabled = enabled
                 try? self.app.configuration.save()
@@ -1037,7 +1041,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 appRef?.overview?.fetch()
             }
             guard let self else { return }
-            self.dictionarySyncCheckBtn?.setBusy(false, available: self.app.reachable)
+            self.dictionarySyncCheckBtn?.setBusy(false, available: self.app.reachable && !self.app.statusValue.isNativeUpstreamLocalized)
             switch result {
             case .success(let payload):
                 let ok = payload["synced"] as? Bool == true
@@ -1092,7 +1096,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 appRef?.overview?.fetch()
             }
             guard let self else { return }
-            self.dictionarySyncClearBtn?.isEnabled = self.app.reachable
+            self.dictionarySyncClearBtn?.isEnabled = self.app.reachable && !self.app.statusValue.isNativeUpstreamLocalized
             switch result {
             case .success(let payload):
                 let statusDict = payload["status"] as? [String: Any] ?? payload
@@ -1133,7 +1137,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             editingManualProxyMode = false
             proxyManualValidationError = nil
             do {
-                try app.applyProxyConfiguration(mode: mode, manualUrl: app.configuration.value.antigravityProxyManualUrl)
+                try app.applyProxyConfiguration(mode: mode, manualUrl: "", preserveCredentials: true)
             } catch {
                 showError(error)
             }
@@ -1143,7 +1147,9 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             }
         case .manual:
             let candidate = proxyManualField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if candidate.isEmpty {
+            let savedEndpoint = SystemProxyResolver.manualDisplayEndpoint(app.configuration.value.antigravityProxyManualUrl)
+            let preserveSavedCredentials = !proxyManualFieldDirty && !savedEndpoint.isEmpty && (candidate.isEmpty || candidate == savedEndpoint)
+            if candidate.isEmpty && !preserveSavedCredentials {
                 editingManualProxyMode = true
                 proxyManualValidationError = nil
                 refreshProxyRowState(force: true)
@@ -1167,10 +1173,15 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 return
             }
             do {
-                try app.applyProxyConfiguration(mode: .manual, manualUrl: candidate)
+                try app.applyProxyConfiguration(
+                    mode: .manual,
+                    manualUrl: preserveSavedCredentials ? savedEndpoint : candidate,
+                    preserveCredentials: preserveSavedCredentials
+                )
                 editingManualProxyMode = false
+                proxyManualFieldDirty = false
                 proxyManualValidationError = nil
-                proxyManualField.stringValue = app.configuration.value.antigravityProxyManualUrl
+                proxyManualField.stringValue = SystemProxyResolver.manualDisplayEndpoint(app.configuration.value.antigravityProxyManualUrl)
             } catch {
                 editingManualProxyMode = true
                 proxyManualValidationError = error.localizedDescription
@@ -1184,11 +1195,18 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
 
     @objc func applyManualProxy() {
         let raw = proxyManualField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedEndpoint = SystemProxyResolver.manualDisplayEndpoint(app.configuration.value.antigravityProxyManualUrl)
+        let preserveSavedCredentials = !proxyManualFieldDirty && !savedEndpoint.isEmpty && raw == savedEndpoint
         do {
-            try app.applyProxyConfiguration(mode: .manual, manualUrl: raw)
+            try app.applyProxyConfiguration(
+                mode: .manual,
+                manualUrl: preserveSavedCredentials ? savedEndpoint : raw,
+                preserveCredentials: preserveSavedCredentials
+            )
             editingManualProxyMode = false
+            proxyManualFieldDirty = false
             proxyManualValidationError = nil
-            proxyManualField.stringValue = app.configuration.value.antigravityProxyManualUrl
+            proxyManualField.stringValue = SystemProxyResolver.manualDisplayEndpoint(app.configuration.value.antigravityProxyManualUrl)
         } catch {
             editingManualProxyMode = true
             proxyManualValidationError = error.localizedDescription
@@ -1203,6 +1221,12 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
     func controlTextDidBeginEditing(_ obj: Notification) {
         if obj.object as? NSTextField === proxyManualField {
             proxyManualField.needsDisplay = true
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if obj.object as? NSTextField === proxyManualField {
+            proxyManualFieldDirty = true
         }
     }
 

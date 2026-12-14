@@ -2,12 +2,12 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowDownCircle,
   BarChart2,
+  ChartLine,
   ExternalLink,
   Info,
   LayoutGrid,
   Moon,
   Settings,
-  Star,
   Sun,
   Users,
 } from 'lucide-react';
@@ -15,13 +15,13 @@ import { BrandMark } from '../components/BrandMark';
 import { Modal } from '../components/Modal';
 import { ToastBanner } from '../components/Toast';
 import { useAppActions, useAppShell, useLiveStatus } from '../context/AppContext';
-import { formatReleaseNoteLines, recordUpdateModalStarShown, shouldShowUpdateModalStar } from '../lib/starPrompt';
-import { openExternalUrl } from '../lib/tauri';
-import type { PageKey } from '../lib/types';
+import type { InsightsRangeId, InsightsReportPayload, PageKey } from '../lib/types';
 import { OverviewPage } from '../pages/OverviewPage';
+import { UpdateSheetModal } from '../sheets/UpdateSheetModal';
 
 const AccountsPage = lazy(() => import('../pages/AccountsPage').then((m) => ({ default: m.AccountsPage })));
 const UsagePage = lazy(() => import('../pages/UsagePage').then((m) => ({ default: m.UsagePage })));
+const InsightsPage = lazy(() => import('../pages/InsightsPage').then((m) => ({ default: m.InsightsPage })));
 const SettingsPage = lazy(() => import('../pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const AboutPage = lazy(() => import('../pages/AboutPage').then((m) => ({ default: m.AboutPage })));
 
@@ -29,12 +29,10 @@ const NAV_ITEMS: Array<{ key: PageKey; labelKey: string; Icon: typeof LayoutGrid
   { key: 'overview', labelKey: 'nav.overview', Icon: LayoutGrid },
   { key: 'accounts', labelKey: 'nav.accounts', Icon: Users },
   { key: 'usage', labelKey: 'nav.usage', Icon: BarChart2 },
+  { key: 'insights', labelKey: 'nav.insights', Icon: ChartLine },
   { key: 'settings', labelKey: 'nav.settings', Icon: Settings },
   { key: 'about', labelKey: 'nav.about', Icon: Info },
 ];
-
-const REPO_URL = 'https://github.com/Enzoo404/gravitybox';
-const RELEASES_URL = 'https://github.com/Enzoo404/gravitybox/releases';
 
 export function MainWindow() {
   const {
@@ -43,8 +41,6 @@ export function MainWindow() {
     isDark,
     activePage,
     updateCheck,
-    updateModalOpen,
-    starPromptDismissed,
     maskText,
     toast,
     confirmDialog,
@@ -54,43 +50,30 @@ export function MainWindow() {
     setThemeMode,
     setActivePage,
     openUpdateModal,
-    closeUpdateModal,
-    markStarClicked,
     openAntigravity,
-    showToast,
     clearToast,
   } = useAppActions();
 
-  const [starWriteFailed, setStarWriteFailed] = useState(false);
-  const hasAvailableUpdate = updateCheck.status === 'available' && Boolean(updateCheck.latestVersion);
+  const [insightsFilter, setInsightsFilter] = useState<{
+    range: InsightsRangeId;
+    accountId: string;
+    environmentId: string;
+  }>({ range: '90d', accountId: 'all', environmentId: 'all' });
+  const [insightsSessionCache, setInsightsSessionCache] = useState<{
+    key: string;
+    report: InsightsReportPayload;
+    fetchedAt: number;
+  } | null>(null);
+
+  const hasAvailableUpdate = Boolean(
+    updateCheck.latestVersion &&
+      ['available', 'downloading', 'verifying', 'readyToInstall', 'installing'].includes(
+        updateCheck.status,
+      ),
+  );
   const latestTag = updateCheck.latestVersion
     ? (updateCheck.latestVersion.startsWith('v') ? updateCheck.latestVersion : `v${updateCheck.latestVersion}`)
     : '';
-  const showModalStar =
-    hasAvailableUpdate &&
-    !starWriteFailed &&
-    shouldShowUpdateModalStar(updateCheck.latestVersion, starPromptDismissed);
-
-  useEffect(() => {
-    if (updateModalOpen && showModalStar && updateCheck.latestVersion) {
-      const persisted = recordUpdateModalStarShown(updateCheck.latestVersion);
-      if (!persisted) {
-        setStarWriteFailed(true);
-      }
-    }
-  }, [updateModalOpen, showModalStar, updateCheck.latestVersion]);
-
-  const openReleasePage = () => {
-    const target = updateCheck.releaseUrl && updateCheck.releaseUrl.startsWith('https://github.com/')
-      ? updateCheck.releaseUrl
-      : RELEASES_URL;
-    void openExternalUrl(target).catch((e) => showToast(String(e), true));
-  };
-
-  const openStarRepo = () => {
-    markStarClicked();
-    void openExternalUrl(REPO_URL).catch((e) => showToast(String(e), true));
-  };
 
   const isConnectedByState =
     status.connectionState === 'connected' ||
@@ -120,7 +103,7 @@ export function MainWindow() {
   const syncPageScrollEdge = useCallback(() => {
     const el = pageScrollRef.current;
     if (!el) return;
-    if (activePage !== 'usage' && el.scrollTop > 2) {
+    if (activePage !== 'usage' && activePage !== 'insights' && el.scrollTop > 2) {
       el.dataset.fadeTop = '1';
     } else {
       delete el.dataset.fadeTop;
@@ -135,6 +118,25 @@ export function MainWindow() {
   useEffect(() => {
     syncPageScrollEdge();
   }, [activePage, syncPageScrollEdge]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((!e.ctrlKey && !e.metaKey) || e.altKey || e.shiftKey) return;
+      if (document.querySelector('.gb-modal-overlay')) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const digit = Number(e.key);
+      if (digit >= 1 && digit <= NAV_ITEMS.length) {
+        const target = NAV_ITEMS[digit - 1];
+        if (target) {
+          e.preventDefault();
+          setActivePage(target.key);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setActivePage]);
 
   return (
     <div className="gb-shell">
@@ -201,8 +203,10 @@ export function MainWindow() {
                   : status.mode === 'unsupported'
                   ? t('status.unsupported')
                   : status.mode === 'paused'
-                  ? isConnectedEnglish
-                    ? t('status.connected_english')
+                  ? status.localizationState === 'disabled_by_locale'
+                    ? isConnectedByState
+                      ? t('status.connected_english')
+                      : t('status.english_mode')
                     : isConnectedHudOnly
                     ? t('status.connected_hud_only')
                     : t('status.paused')
@@ -213,8 +217,8 @@ export function MainWindow() {
               type="button"
               className="gb-btn gb-btn-ghost gb-icon-btn"
               style={{ width: 24, height: 24 }}
-              title={locale === 'en' ? 'Toggle Light/Dark Theme' : '切换浅色/深色主题'}
-              aria-label={locale === 'en' ? 'Toggle Light/Dark Theme' : '切换浅色/深色主题'}
+              title={t('settings.theme.toggle_a11y')}
+              aria-label={t('settings.theme.toggle_a11y')}
               onClick={() => void setThemeMode(isDark ? 'light' : 'dark')}
             >
               {isDark ? <Sun size={13} /> : <Moon size={13} />}
@@ -258,6 +262,18 @@ export function MainWindow() {
             {activePage === 'overview' && <OverviewPage />}
             {activePage === 'accounts' && <AccountsPage />}
             {activePage === 'usage' && <UsagePage />}
+            {activePage === 'insights' && (
+              <InsightsPage
+                range={insightsFilter.range}
+                accountId={insightsFilter.accountId}
+                environmentId={insightsFilter.environmentId}
+                cachedSession={insightsSessionCache}
+                onRangeChange={(range) => setInsightsFilter((prev) => ({ ...prev, range }))}
+                onAccountChange={(accountId) => setInsightsFilter((prev) => ({ ...prev, accountId }))}
+                onEnvironmentChange={(environmentId) => setInsightsFilter((prev) => ({ ...prev, environmentId }))}
+                onCacheReport={setInsightsSessionCache}
+              />
+            )}
             {activePage === 'settings' && <SettingsPage />}
             {activePage === 'about' && <AboutPage />}
           </Suspense>
@@ -267,127 +283,8 @@ export function MainWindow() {
       <ToastBanner toast={toast} onClose={clearToast} maskText={maskText} />
 
       {/* Unified Release Update Sheet */}
-      <Modal
-        open={updateModalOpen && hasAvailableUpdate}
-        onClose={closeUpdateModal}
-        maxWidth={452}
-        ariaLabelledBy="gb-update-sheet-title"
-      >
-        {hasAvailableUpdate && (
-          <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                <div
-                  style={{
-                    width: 36,
-                    height: 36,
-                    borderRadius: 9.5,
-                    background: 'var(--pill-neutral-bg)',
-                    border: '0.75px solid var(--pill-neutral-border)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                  }}
-                >
-                  <BrandMark size={21} />
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                  <h3 id="gb-update-sheet-title" style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>
-                    {t('update.sheet.title_available')}
-                  </h3>
-                  <span className="gb-pill gb-pill-blue tabular">{latestTag}</span>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="gb-focusable"
-                onClick={openReleasePage}
-                style={{
-                  border: 'none',
-                  borderRadius: 4,
-                  background: 'transparent',
-                  color: 'var(--blue-text)',
-                  fontSize: 12,
-                  fontWeight: 500,
-                  cursor: 'pointer',
-                  padding: '2px 4px',
-                  flexShrink: 0,
-                }}
-              >
-                {t('update.sheet.full_notes')}
-              </button>
-            </div>
-
-            <div
-              className="gb-subcard"
-              style={{
-                padding: '12px 14px',
-                maxHeight: 224,
-                overflowY: 'auto',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-              }}
-            >
-              {formatReleaseNoteLines(updateCheck.changelog, t('update.default_changelog'), locale).map((item, idx) => (
-                <div
-                  key={idx}
-                  style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12.5, lineHeight: 1.5 }}
-                >
-                  <span
-                    style={{
-                      width: 5.5,
-                      height: 5.5,
-                      borderRadius: '50%',
-                      background: 'var(--text-tertiary)',
-                      marginTop: 7,
-                      flexShrink: 0,
-                    }}
-                  />
-                  <span>{item.text}</span>
-                </div>
-              ))}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div>
-                {showModalStar && (
-                  <button
-                    type="button"
-                    className="gb-btn gb-btn-sm"
-                    onClick={openStarRepo}
-                    style={{
-                      background: 'var(--warning-soft)',
-                      borderColor: 'var(--warning-border)',
-                      color: 'var(--warning)',
-                      fontWeight: 500,
-                    }}
-                  >
-                    <Star size={12} fill="currentColor" />
-                    <span>{t('update.sheet.star_cta')}</span>
-                  </button>
-                )}
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                <button type="button" className="gb-btn" onClick={closeUpdateModal}>
-                  {t('update.sheet.later')}
-                </button>
-                <button
-                  type="button"
-                  className="gb-btn gb-btn-primary"
-                  onClick={() => {
-                    openReleasePage();
-                    closeUpdateModal();
-                  }}
-                >
-                  {t('update.sheet.download_on_github')}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-      </Modal>
+      {/* Update Sheet Modal (Apple HIG Two-Phase In-App Updater) */}
+      <UpdateSheetModal />
 
       {/* Global Confirmation Dialog */}
       <Modal

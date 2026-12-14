@@ -193,9 +193,14 @@ export function TrayWindow() {
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
     return sshEnvironments
-      .map((env) => normalizeSshEnvironment(env, fallback))
+      .map((env) =>
+        normalizeSshEnvironment(env, fallback, {
+          masked: Boolean(config.privacyMaskAccounts),
+          locale,
+        }),
+      )
       .sort((a, b) => sshStateSortOrder(b.state) - sshStateSortOrder(a.state) || a.hostLabel.localeCompare(b.hostLabel));
-  }, [sshEnvironments, t]);
+  }, [config.privacyMaskAccounts, locale, sshEnvironments, t]);
   const onlineSshHosts = useMemo(
     () => normalizedSshHosts.filter((h) => h.state === 'online' || h.state === 'auth_expired'),
     [normalizedSshHosts],
@@ -454,11 +459,11 @@ export function TrayWindow() {
 
   const isNativeUpstream = status.localizationState === 'native_upstream';
   const translationOn = !isNativeUpstream && status.translationEnabled !== false && status.mode !== 'paused';
-  const showTrayLocalizationAction = !isNativeUpstream && locale !== 'en' && status.locale !== 'en' && (translationOn || config.translationEnabled !== false);
+  const showTrayLocalizationAction = !isNativeUpstream && locale !== 'en' && status.locale !== 'en';
   const masked = Boolean(config.privacyMaskAccounts);
   const privacyActionTitle = masked
-    ? t('accounts.privacy.show', undefined, locale === 'en' ? 'Show Account Info' : '显示账号信息')
-    : t('accounts.privacy.hide', undefined, locale === 'en' ? 'Hide Account Info' : '隐藏账号信息');
+    ? t('accounts.privacy.show')
+    : t('accounts.privacy.hide');
   const privacyLabel = `${privacyActionTitle} (Ctrl+Shift+M)`;
 
   const footerMainTarget: { page: string; label: string } =
@@ -607,13 +612,7 @@ export function TrayWindow() {
                 >
                   {isDark ? <Sun size={13} /> : <Moon size={13} />}
                   <span>
-                    {locale === 'en'
-                      ? isDark
-                        ? 'Light Theme'
-                        : 'Dark Theme'
-                      : isDark
-                      ? '切换浅色模式'
-                      : '切换深色模式'}
+                    {isDark ? t('settings.theme.switch_light') : t('settings.theme.switch_dark')}
                   </span>
                 </button>
                 <div className="gb-dropdown-sep" />

@@ -44,6 +44,8 @@ export interface IpcHandlerContext {
   readonly channel: ApplicationChannel;
   readonly target: ApplicationTarget;
   readonly fixture: { port: number; origin: string } | undefined;
+  /** Per-connection abort signal for cancellable concurrent read commands (never attached to serialized writes). */
+  readonly signal?: AbortSignal;
 
   // Core services
   readonly controller: Controller;
@@ -67,6 +69,11 @@ export interface IpcHandlerContext {
   getBackendLease: () => ProcessLease | undefined;
 
   // Shared helper operations
+  resolveInstalledChannels?: () => {
+    channels: ApplicationChannel[];
+    bothInstalled: boolean;
+    effectiveChannel: ApplicationChannel;
+  };
   probeLiveCached: (options?: { identityOnly?: boolean }) => Promise<any>;
   hasLocalOAuthClientConfigured: () => boolean;
   resolveActiveIdentityForIpc: () => Promise<ActiveIpcIdentity>;
@@ -98,12 +105,12 @@ export interface IpcHandlerContext {
   syncActiveOfficialModelsToUsageManager: () => Promise<void>;
   syncActiveAccountToUsageManager: (forceSync?: boolean) => Promise<void>;
   syncRemoteTargetStateAndMaybeTriggerSync: () => void;
-  runBoundedRemoteSyncForDemand: (maxWaitMs?: number) => Promise<void>;
+  runBoundedRemoteSyncForDemand: (maxWaitMs?: number, signal?: AbortSignal) => Promise<void>;
   buildPricingCatalogPayload: () => ReturnType<typeof buildPricingCatalogPayloadSnapshot>;
   startQuotaRefreshTask: (taskOptions?: { shouldContinue?: () => boolean }) => string;
   recommendationPreview: (config: any, cached: boolean) => Promise<any>;
   saveRuntimePreferences: (patch: { language?: string; translationEnabled?: boolean; hudEnabled?: boolean; persistTranslationPreference?: boolean; workspacePrefs?: WorkspaceLayoutPreferences }) => Promise<void>;
-  applyLocalePreference: (requested: string, resolved: ReturnType<typeof resolveLocale>) => Promise<unknown>;
+  applyLocalePreference: (requested: string, resolved: ReturnType<typeof resolveLocale>, options?: { persistTranslationPreference?: boolean }) => Promise<unknown>;
   ensureDictionaryReady: () => Promise<void>;
   ensureDictionaryFeedHydrated: () => Promise<void>;
   setExplicitTranslationPreference: (enabled: boolean) => void;

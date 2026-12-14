@@ -167,20 +167,14 @@ test('D04: 刷新途中取消 → 不落盘 token/配额/错误，也不继续�
     let probeCalls = 0;
     mgr.probeLiveLanguageServer = async () => {
       probeCalls++;
-      if (probeCalls >= 2) {
-        controller.abort();
-        throw new DOMException('aborted', 'AbortError');
-      }
-      return {
-        email: first.email,
-        tier: 'PRO',
-        quota: mgr.fuseQuota({ models: { 'gemini-test': { quotaInfo: { remainingFraction: 0.8 } } } }, { groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.8 }] }] }),
-      };
+      controller.abort();
+      throw new DOMException('aborted', 'AbortError');
     };
     const mockFetch = async () => {
       throw new Error('unexpected network');
     };
     await assert.rejects(mgr.refreshAllQuotas(mockFetch, { signal: controller.signal }));
+    assert.equal(probeCalls, 1, '取消后不得继续重复探测');
     assert.equal(await accountFile(dir, first.id), beforeFirst, '取消后不得写第一个账号文件');
     assert.equal(await accountFile(dir, second.id), beforeSecond, '取消后不得继续刷新第二个账号');
     const persisted = JSON.parse(await accountFile(dir, first.id));
@@ -264,12 +258,14 @@ test('两个账号写者保留各自更新，陈旧显式保存被拒绝，策�
  const children=['label','model'].map(kind=>spawn(process.execPath,['--input-type=module','-e',script,dir,account.id,kind],{stdio:'ignore'}));await Promise.all(children.map(c=>once(c,'exit')));assert.ok(children.every(c=>c.exitCode===0));const final=await manager.getAccount(account.id);assert.equal(final.custom_label,'retained label');assert.deepEqual(final.protected_models,['custom-model']);stale.custom_label='stale overwrite';await assert.rejects(manager.saveAccount(stale),/已在其他操作中更新/);const policy=await manager.getAutoSwitchConfig();assert.equal(policy.enabled,true);assert.equal(policy.monitored_model,'custom-model');
 }));
 
-test('恢复材料有7天期限，待完成事务不可清理，完成记录经摘要确认后脱敏',()=>fixture(async dir=>{
+test('恢复材料有7天期限，超期自动脱敏清理，待完成事务不可清理，完成记录经摘要确认后脱敏',()=>fixture(async dir=>{
  const manager=new AccountsManager(dir);await manager.init();const service=new AccountSwitchService(manager,{stateDir:dir,profile:dir,isRunning:async()=>false});
- const path=join(dir,'account-switch-journal-stable.json'), journal={version:1,status:'complete',at:new Date(Date.now()-10*86400000).toISOString(),before:{oauthToken:'synthetic-private-token'},after:{},files:[],keychainBefore:'synthetic-keychain',keychainAfter:''};await writeFile(path,JSON.stringify(journal));
- const info=await service.recoveryInfo();assert.equal(info.expired,true);assert.equal(info.pending,false);assert.equal(info.containsCredentials,true);assert.ok(!JSON.stringify(info).includes('synthetic-private-token'));await assert.rejects(service.rollback(),/超过 7 天/);await assert.rejects(service.clearRecovery('wrong'),/已变化/);assert.equal(JSON.parse(await readFile(path,'utf8')).before.oauthToken,'synthetic-private-token');
- await writeFile(path,JSON.stringify({...journal,status:'prepared'}));const pending=await service.recoveryInfo();assert.equal(pending.pending,true);assert.equal(pending.expired,false);await assert.rejects(service.clearRecovery(pending.digest),/不可清除/);
- await writeFile(path,JSON.stringify(journal));await service.clearRecovery((await service.recoveryInfo()).digest);const cleaned=await readFile(path,'utf8');assert.ok(!cleaned.includes('synthetic-private-token'));assert.ok(!cleaned.includes('synthetic-keychain'));assert.equal((await service.recoveryInfo()).available,false);
+ const path=join(dir,'account-switch-journal-stable.json'), expiredJournal={version:1,status:'complete',at:new Date(Date.now()-10*86400000).toISOString(),before:{oauthToken:'synthetic-private-token'},after:{},files:[],keychainBefore:'synthetic-keychain',keychainAfter:''};await writeFile(path,JSON.stringify(expiredJournal));
+ const info=await service.recoveryInfo();assert.equal(info.expired,true);assert.equal(info.pending,false);assert.equal(info.containsCredentials,false);assert.equal(info.available,false);assert.ok(!JSON.stringify(info).includes('synthetic-private-token'));assert.ok(!(await readFile(path,'utf8')).includes('synthetic-private-token'));await assert.rejects(service.rollback(),/超过 7 天/);
+ const activeJournal={...expiredJournal,at:new Date().toISOString()};await writeFile(path,JSON.stringify(activeJournal));
+ const activeInfo=await service.recoveryInfo();assert.equal(activeInfo.expired,false);assert.equal(activeInfo.containsCredentials,true);await assert.rejects(service.clearRecovery('wrong'),/已变化/);assert.equal(JSON.parse(await readFile(path,'utf8')).before.oauthToken,'synthetic-private-token');
+ await writeFile(path,JSON.stringify({...activeJournal,status:'prepared'}));const pending=await service.recoveryInfo();assert.equal(pending.pending,true);assert.equal(pending.expired,false);await assert.rejects(service.clearRecovery(pending.digest),/不可清除/);
+ await writeFile(path,JSON.stringify(activeJournal));await service.clearRecovery((await service.recoveryInfo()).digest);const cleaned=await readFile(path,'utf8');assert.ok(!cleaned.includes('synthetic-private-token'));assert.ok(!cleaned.includes('synthetic-keychain'));assert.equal((await service.recoveryInfo()).available,false);
 }));
 });
 
@@ -1067,6 +1063,20 @@ test('v1.1.3 Issue #20: JSON 批量导入、嵌套 token 解析、过期时间�
   assert.equal(rawBackup.accounts.length, 3);
   assert.ok(rawBackup.accounts.every(a => a.device_profile === undefined), '导出备份应剥离本机 device_profile');
 
+  // 5b. 测试按指定 accountIds 选择导出与空选择/异常选择校验
+  const allSummaries = (await mgr.loadIndex()).accounts;
+  const subsetPath = join(srcDir, 'exported-subset-backup.json');
+  await assert.rejects(mgr.exportAccountsBackup(subsetPath, true, []), /有效账号|no valid account/i);
+  await assert.rejects(mgr.exportAccountsBackup(subsetPath, true, /** @type {any} */ (null)), /有效账号|no valid account/i);
+  await assert.rejects(mgr.exportAccountsBackup(subsetPath, true, ['non-existent-account-id']), /有效账号|no valid account/i);
+  const subsetTarget = allSummaries.find(a => a.email === 'tools.user@example.test');
+  assert.ok(subsetTarget);
+  const subsetExportRes = await mgr.exportAccountsBackup(subsetPath, true, [subsetTarget.id, subsetTarget.id]);
+  assert.equal(subsetExportRes.count, 1);
+  const rawSubsetBackup = JSON.parse(await readFile(subsetPath, 'utf8'));
+  assert.equal(rawSubsetBackup.accounts.length, 1);
+  assert.equal(rawSubsetBackup.accounts[0].email, 'tools.user@example.test');
+
   // 6. 将导出的备份重新导入全新 AccountsManager，验证 100% 互通还原
   const restoreMgr = new AccountsManager(restoreDir);
   const restoreRes = await restoreMgr.importAccountsFromJson([backupPath]);
@@ -1161,24 +1171,24 @@ test('删号同步静默清理命中的切号恢复快照，并保护未完成�
 
   // 1) 无关账号 acc-other 即使出现在 accounts.json 列表里也不误清 A<->B 的恢复快照
   const unrelatedRes = await service.purgeRecoveryForDeletedAccount({ id: 'acc-other', email: 'other@example.invalid' });
-  assert.deepEqual(unrelatedRes, { cleared: false, reason: 'unmatched' });
+  assert.deepEqual(unrelatedRes, { cleared: false, pending: false, reason: 'unmatched' });
   assert.equal(JSON.parse(await readFile(journalPath, 'utf8')).status, 'complete');
 
   // 2) 若存在未完成回滚文件 .rollback.json，绝不擅自清除
   await writeFile(rollbackPath, JSON.stringify({ version: 1, phase: 'prepared' }));
   const rollbackPendingRes = await service.purgeRecoveryForDeletedAccount({ id: 'acc-victim', email: 'victim@example.invalid' });
-  assert.deepEqual(rollbackPendingRes, { cleared: false, reason: 'rollback_pending' });
+  assert.deepEqual(rollbackPendingRes, { cleared: false, pending: true, reason: 'rollback_pending' });
   await rm(rollbackPath);
 
   // 3) 若 journal 本身处于非稳态（如 prepared），也保持不动
   await writeFile(journalPath, JSON.stringify({ ...completedJournal, status: 'prepared' }, null, 2));
   const pendingRes = await service.purgeRecoveryForDeletedAccount({ id: 'acc-victim', email: 'victim@example.invalid' });
-  assert.deepEqual(pendingRes, { cleared: false, reason: 'pending' });
+  assert.deepEqual(pendingRes, { cleared: false, pending: true, reason: 'pending' });
 
   // 4) 恢复为 complete 状态，删除命中账号后应静默清空所有凭据与快照引用
   await writeFile(journalPath, JSON.stringify(completedJournal, null, 2));
   const purgedRes = await service.purgeRecoveryForDeletedAccount({ id: 'acc-victim', email: 'victim@example.invalid' });
-  assert.deepEqual(purgedRes, { cleared: true, reason: 'cleared' });
+  assert.deepEqual(purgedRes, { cleared: true, pending: false, reason: 'cleared' });
   const clearedRaw = await readFile(journalPath, 'utf8');
   const cleared = JSON.parse(clearedRaw);
   assert.equal(cleared.status, 'cleared');
@@ -1217,11 +1227,11 @@ test('删号同步静默清理命中的切号恢复快照，并保护未完成�
   await writeFile(journalPath, JSON.stringify(userStatusOnlyJournal, null, 2));
   assert.deepEqual(
     await service.purgeRecoveryForDeletedAccount({ id: 'acc-recreated', email: 'other@example.invalid' }),
-    { cleared: false, reason: 'unmatched' },
+    { cleared: false, pending: false, reason: 'unmatched' },
   );
   assert.deepEqual(
     await service.purgeRecoveryForDeletedAccount({ id: 'acc-recreated', email: 'victim@example.invalid' }),
-    { cleared: true, reason: 'cleared' },
+    { cleared: true, pending: false, reason: 'cleared' },
   );
   assert.equal(JSON.parse(await readFile(journalPath, 'utf8')).status, 'cleared');
 
@@ -1247,7 +1257,7 @@ test('删号同步静默清理命中的切号恢复快照，并保护未完成�
   await writeFile(journalPath, JSON.stringify(keychainOnlyJournal, null, 2));
   assert.deepEqual(
     await service.purgeRecoveryForDeletedAccount({ id: 'acc-recreated', email: 'victim@example.invalid' }),
-    { cleared: true, reason: 'cleared' },
+    { cleared: true, pending: false, reason: 'cleared' },
   );
   const clearedKeychainRaw = await readFile(journalPath, 'utf8');
   assert.equal(JSON.parse(clearedKeychainRaw).status, 'cleared');

@@ -1,5 +1,7 @@
-import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createWriteStream, readFileSync } from 'node:fs';
+import { unlink } from 'node:fs/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
@@ -552,10 +554,69 @@ export async function readSystemProxySnapshot(options?: {
   }
 }
 
+const REDACTED_MARKER = '[redacted]';
+
+function decodeProxyUserInfoPart(part: string): string {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
+}
+
+const PROXY_RFC3986_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//;
+
+function splitProxyScheme(trimmed: string): { hasScheme: boolean; rawScheme: string; schemePrefix: string; rest: string } {
+  const m = PROXY_RFC3986_SCHEME_RE.exec(trimmed);
+  if (!m || !m[1]) {
+    return { hasScheme: false, rawScheme: '', schemePrefix: '', rest: trimmed };
+  }
+  return {
+    hasScheme: true,
+    rawScheme: m[1],
+    schemePrefix: `${m[1].toLowerCase()}://`,
+    rest: trimmed.slice(m[0].length),
+  };
+}
+
+/**
+ * Check whether a proxy URL authority carries a redacted credential placeholder (`[REDACTED]` / `%5BREDACTED%5D`).
+ */
+export function containsRedactedProxyCredentials(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const { rest } = splitProxyScheme(trimmed);
+  const delimIdx = rest.search(/[/?#]/);
+  const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx < 0) return false;
+  const userInfo = authority.slice(0, atIdx);
+  const lowerRaw = userInfo.toLowerCase();
+  if (lowerRaw.includes(REDACTED_MARKER) || lowerRaw.includes('%5bredacted%5d')) {
+    return true;
+  }
+  const lowerDecoded = decodeProxyUserInfoPart(userInfo).toLowerCase();
+  return lowerDecoded.includes(REDACTED_MARKER);
+}
+
+/**
+ * Check whether a proxy URL contains embedded authentication credentials in its authority.
+ */
+export function proxyUrlHasCredentials(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const { rest } = splitProxyScheme(trimmed);
+  const delimIdx = rest.search(/[/?#]/);
+  const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
+  const atIdx = authority.lastIndexOf('@');
+  return atIdx > 0;
+}
+
 /**
  * Normalize and validate a manual proxy URL.
  * Accepts `http://host:port`, `https://host:port`, or bare `host:port` (normalized to `http://host:port`).
- * Rejects unsupported schemes, missing/invalid ports, empty hosts, paths, queries, and control chars.
+ * Rejects unsupported schemes, missing/invalid ports, empty hosts, paths, queries, control chars, and redacted placeholders.
  */
 export function normalizeManualProxyUrl(raw: unknown): string {
   if (typeof raw !== 'string') {
@@ -587,6 +648,10 @@ export function normalizeManualProxyUrl(raw: unknown): string {
     candidate = `http://${trimmed}`;
   }
 
+  if (containsRedactedProxyCredentials(candidate)) {
+    throw new Error(bt('proxy.err.redacted_credentials'));
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(candidate);
@@ -602,6 +667,11 @@ export function normalizeManualProxyUrl(raw: unknown): string {
   }
   if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
     throw new Error(bt('proxy.err.disallowed_path_query_fragment'));
+  }
+  const decodedUser = decodeProxyUserInfoPart(parsed.username).toLowerCase();
+  const decodedPass = decodeProxyUserInfoPart(parsed.password).toLowerCase();
+  if (decodedUser.includes(REDACTED_MARKER) || decodedPass.includes(REDACTED_MARKER)) {
+    throw new Error(bt('proxy.err.redacted_credentials'));
   }
 
   // Verify explicit numeric port in raw authority (also handles default ports :80 and :443).
@@ -641,11 +711,7 @@ export function redactProxyUrl(raw: string | null): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return raw;
 
-  const schemeIdx = trimmed.indexOf('://');
-  const hasScheme = schemeIdx >= 0;
-  const rawScheme = hasScheme ? trimmed.slice(0, schemeIdx) : '';
-  const schemePrefix = hasScheme ? `${rawScheme.toLowerCase()}://` : '';
-  const rest = hasScheme ? trimmed.slice(schemeIdx + 3) : trimmed;
+  const { hasScheme, schemePrefix, rest } = splitProxyScheme(trimmed);
 
   const delimIdx = rest.search(/[/?#]/);
   const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
@@ -661,7 +727,10 @@ export function redactProxyUrl(raw: string | null): string | null {
   const userInfo = authority.slice(0, atIdx);
   const hostPort = authority.slice(atIdx + 1);
   const colonIdx = userInfo.indexOf(':');
-  const authPart = colonIdx >= 0
+  // Empty password (`token:@host`) or token-only (`token@host`) redacts the entire userInfo;
+  // explicit `user:pass@host` keeps the non-empty username prefix per established proxy contract.
+  const hasExplicitPassword = colonIdx >= 0 && colonIdx < userInfo.length - 1;
+  const authPart = hasExplicitPassword
     ? `${userInfo.slice(0, colonIdx)}:[REDACTED]`
     : '[REDACTED]';
   return `${schemePrefix}${authPart}@${hostPort}`;
@@ -893,17 +962,40 @@ export function setRuntimeProxyConfig(input: {
   return { ...runtimeProxyConfig };
 }
 
+export function readMacProxyAuthFromKeychain(authRef: string): string | null {
+  const trimmed = authRef.trim();
+  if (process.platform !== 'darwin' || !/^[a-zA-Z0-9._-]{1,128}$/.test(trimmed)) return null;
+  if (process.env.GRAVITYBOX_DISABLE_KEYCHAIN_PROXY_READ === '1') return null;
+  try {
+    const out = execFileSync(
+      '/usr/bin/security',
+      ['find-generic-password', '-s', 'com.gravitybox.antigravity.proxy', '-a', trimmed, '-w'],
+      { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const secret = out.replace(/\r?\n$/, '');
+    return secret.length > 0 ? secret : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Load `antigravityProxyMode` and `antigravityProxyManualUrl` from `<stateDir>/config.json` on startup.
- * Fails safe to `'off'` if config is missing or unreadable; never crashes startup.
+ * Load `antigravityProxyMode`, `antigravityProxyManualUrl`, and optional macOS Keychain `antigravityProxyAuthRef`
+ * from `<stateDir>/config.json` on startup. Fails safe to `'off'` if config is missing or unreadable.
  */
-export function loadProxyConfigFromStateDir(stateDir: string): ProxyRuntimeConfig {
+export function loadProxyConfigFromStateDir(
+  stateDir: string,
+  options?: { readKeychainAuth?: (ref: string) => string | null },
+): ProxyRuntimeConfig {
   const configPath = join(stateDir, 'config.json');
   try {
     const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
     const rawMode = parsed?.antigravityProxyMode;
     const rawManual = typeof parsed?.antigravityProxyManualUrl === 'string'
       ? parsed.antigravityProxyManualUrl.trim()
+      : '';
+    const rawAuthRef = typeof parsed?.antigravityProxyAuthRef === 'string'
+      ? parsed.antigravityProxyAuthRef.trim()
       : '';
     const mode: ProxyMode = isProxyMode(rawMode) ? rawMode : 'off';
     let manualUrl = rawManual;
@@ -912,6 +1004,17 @@ export function loadProxyConfigFromStateDir(stateDir: string): ProxyRuntimeConfi
         manualUrl = normalizeManualProxyUrl(rawManual);
       } catch {
         manualUrl = rawManual;
+      }
+      if (rawAuthRef && !proxyUrlHasCredentials(manualUrl)) {
+        const reader = options?.readKeychainAuth ?? readMacProxyAuthFromKeychain;
+        const userInfo = reader(rawAuthRef);
+        const schemeIdx = manualUrl.indexOf('://');
+        if (userInfo && schemeIdx > 0) {
+          const assembled = `${manualUrl.slice(0, schemeIdx + 3)}${userInfo}@${manualUrl.slice(schemeIdx + 3)}`;
+          try {
+            manualUrl = normalizeManualProxyUrl(assembled);
+          } catch {}
+        }
       }
     }
     runtimeProxyConfig = { mode, manualUrl };
@@ -1633,6 +1736,13 @@ export function createProxyFetch(options?: ProxyFetchFactoryOptions): typeof glo
       return await getDirectFetch()(input, init);
     }
 
+    const withDirectTimeout = (reqInit?: RequestInit): RequestInit | undefined => {
+      if (!timeoutMs || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return reqInit;
+      const timeoutSig = AbortSignal.timeout(timeoutMs);
+      const mergedSig = reqInit?.signal ? AbortSignal.any([reqInit.signal, timeoutSig]) : timeoutSig;
+      return { ...(reqInit ?? {}), signal: mergedSig };
+    };
+
     const resolved = await resolveProxyFn();
     const initialProxyStr = currentUrl.protocol === 'https:' ? resolved.httpsUrl : resolved.httpUrl;
     if (
@@ -1640,7 +1750,7 @@ export function createProxyFetch(options?: ProxyFetchFactoryOptions): typeof glo
       !initialProxyStr ||
       shouldBypassProxy(currentUrl, resolved.exceptions)
     ) {
-      return await getDirectFetch()(input, init);
+      return await getDirectFetch()(input, withDirectTimeout(init));
     }
 
     const unbracketHost = (hostname: string): string => {
@@ -1669,7 +1779,7 @@ export function createProxyFetch(options?: ProxyFetchFactoryOptions): typeof glo
           ...(signal ? { signal } : {}),
           ...(currentBody !== null ? { body: new Uint8Array(currentBody) } : {}),
         };
-        response = await getDirectFetch()(currentUrl.href, directInit);
+        response = await getDirectFetch()(currentUrl.href, withDirectTimeout(directInit));
       } else {
         const proxyUrl = new URL(hopProxyStr);
         response = await sendSingleProxiedHttpRequest({
@@ -1747,4 +1857,353 @@ export function resolveOutboundFetch(
     return fetchWithProxy;
   }
   return fetchImpl;
+}
+
+export interface ProxyStreamDownloadOptions {
+  url: string;
+  destinationPath: string;
+  allowedHosts: ReadonlySet<string>;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  maxBytes?: number;
+  maxRedirects?: number;
+  allowCustomPort?: boolean;
+  tlsCa?: string | Buffer | Array<string | Buffer>;
+  resolveProxy?: () => Promise<EffectiveProxyResolution>;
+  onProgress?: (info: { downloadedBytes: number; totalBytes: number | null; percent: number | null }) => void;
+}
+
+export interface ProxyStreamDownloadResult {
+  finalUrl: string;
+  bytesWritten: number;
+  sha256: string;
+}
+
+const DEFAULT_STREAM_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024;
+const DEFAULT_STREAM_DOWNLOAD_TIMEOUT_MS = 180_000;
+const DEFAULT_STREAM_DOWNLOAD_MAX_REDIRECTS = 5;
+
+function isAllowedStreamDownloadUrl(
+  url: URL,
+  allowedHosts: ReadonlySet<string>,
+  allowCustomPort: boolean,
+): boolean {
+  if (url.protocol !== 'https:' || url.username || url.password) return false;
+  if (!allowCustomPort && url.port && url.port !== '443') return false;
+  const host = url.hostname.toLowerCase();
+  const unbracketed = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  return allowedHosts.has(unbracketed);
+}
+
+/**
+ * 零依赖代理感知 HTTPS 流式下载：
+ * 严格 HTTPS-only、每跳重定向强制域名白名单、跨源剥离敏感头、背压落盘并同步计算 SHA-256，
+ * 避免将数十 MB 安装包缓冲到内存中。
+ */
+export async function downloadFileWithProxy(
+  options: ProxyStreamDownloadOptions,
+): Promise<ProxyStreamDownloadResult> {
+  const {
+    destinationPath,
+    allowedHosts,
+    signal,
+    tlsCa,
+    onProgress,
+    allowCustomPort = false,
+  } = options;
+  const maxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : DEFAULT_STREAM_DOWNLOAD_MAX_BYTES;
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : DEFAULT_STREAM_DOWNLOAD_TIMEOUT_MS;
+  const maxRedirects =
+    typeof options.maxRedirects === 'number' && Number.isInteger(options.maxRedirects) && options.maxRedirects >= 0
+      ? Math.min(options.maxRedirects, MAX_REDIRECT_HOPS)
+      : DEFAULT_STREAM_DOWNLOAD_MAX_REDIRECTS;
+  const resolveProxyFn = options.resolveProxy ?? (() => resolveEffectiveProxy());
+
+  let currentUrl: URL;
+  try {
+    currentUrl = new URL(options.url);
+  } catch {
+    throw new Error('Invalid download URL');
+  }
+  if (!isAllowedStreamDownloadUrl(currentUrl, allowedHosts, allowCustomPort)) {
+    throw new Error('HTTPS allowlisted download URL required');
+  }
+
+  const unbracketHost = (hostname: string): string => {
+    const low = hostname.toLowerCase();
+    return low.startsWith('[') && low.endsWith(']') ? low.slice(1, -1) : low;
+  };
+  const initialIsLoopback = isMandatoryLoopbackHost(unbracketHost(currentUrl.hostname));
+  const resolved = await resolveProxyFn();
+  const currentHeaders: Record<string, string> = { ...(options.headers ?? {}) };
+
+  const sendHop = async (
+    targetUrl: URL,
+    headers: Record<string, string>,
+  ): Promise<{ redirectLocation?: string; result?: ProxyStreamDownloadResult }> => {
+    if (signal?.aborted) {
+      throw getAbortReason(signal);
+    }
+    const hopProxyStr = resolved.mode === 'off' ? null : resolved.httpsUrl;
+    const useProxy = Boolean(hopProxyStr && !shouldBypassProxy(targetUrl, resolved.exceptions));
+    const reqHeaders: Record<string, string> = { ...headers };
+    if (!hasHeaderCaseInsensitive(reqHeaders, 'host')) {
+      reqHeaders['Host'] = targetUrl.host;
+    }
+    if (!hasHeaderCaseInsensitive(reqHeaders, 'connection')) {
+      reqHeaders['Connection'] = 'close';
+    }
+
+    const targetPort = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : 443;
+    const targetHost = unbracketHost(targetUrl.hostname);
+
+    let tlsSocket: tls.TLSSocket | null = null;
+    if (useProxy && hopProxyStr) {
+      tlsSocket = await openConnectTunnel(
+        new URL(hopProxyStr),
+        targetUrl,
+        signal,
+        tlsCa,
+        Math.min(timeoutMs, DEFAULT_PROXY_TIMEOUT_MS),
+      );
+      if (tlsSocket.destroyed) {
+        throw new Error('Proxied TLS tunnel socket closed before download request');
+      }
+    }
+
+    return await new Promise((resolveHop, rejectHop) => {
+      let settled = false;
+      let req: http.ClientRequest | null = null;
+      let writeStream: ReturnType<typeof createWriteStream> | null = null;
+      let cleanupFile = false;
+
+      const cleanupListeners = () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        req?.setTimeout(0);
+        tlsSocket?.setTimeout(0);
+      };
+      const finishResolve = (value: { redirectLocation?: string; result?: ProxyStreamDownloadResult }) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolveHop(value);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        try {
+          req?.destroy();
+        } catch {}
+        try {
+          tlsSocket?.destroy();
+        } catch {}
+        const ws = writeStream;
+        writeStream = null;
+        if (ws) {
+          try {
+            ws.destroy();
+          } catch {}
+        }
+        if (cleanupFile) {
+          cleanupFile = false;
+          void unlink(destinationPath).catch(() => {});
+        }
+        rejectHop(err);
+      };
+
+      const onAbort = () => finishReject(getAbortReason(signal!));
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const handleResponse = (res: http.IncomingMessage) => {
+        const status = res.statusCode ?? 0;
+        if (isRedirectStatus(status)) {
+          const loc = typeof res.headers.location === 'string' ? res.headers.location.trim() : '';
+          res.resume();
+          tlsSocket?.destroy();
+          if (!loc) {
+            finishReject(new Error(`HTTP ${status}`));
+            return;
+          }
+          finishResolve({ redirectLocation: loc });
+          return;
+        }
+        if (status !== 200) {
+          res.resume();
+          tlsSocket?.destroy();
+          const err = new Error(`HTTP ${status}`) as Error & { statusCode?: number };
+          err.statusCode = status;
+          finishReject(err);
+          return;
+        }
+
+        const rawContentLength = typeof res.headers['content-length'] === 'string'
+          ? res.headers['content-length'].trim()
+          : '';
+        const declaredTotal = /^\d+$/.test(rawContentLength) ? Number(rawContentLength) : null;
+        const totalBytes = declaredTotal !== null && Number.isFinite(declaredTotal) && declaredTotal > 0
+          ? declaredTotal
+          : null;
+        if (totalBytes !== null && totalBytes > maxBytes) {
+          res.resume();
+          finishReject(new Error('RESPONSE_TOO_LARGE'));
+          return;
+        }
+
+        cleanupFile = true;
+        const ws = createWriteStream(destinationPath, { flags: 'w', mode: 0o600 });
+        writeStream = ws;
+        const hash = createHash('sha256');
+        let bytesWritten = 0;
+        let lastProgressAt = 0;
+        let lastReportedPct = -1;
+
+        const emitProgress = (force: boolean) => {
+          if (!onProgress) return;
+          const pct = totalBytes ? Math.max(0, Math.min(100, Math.floor((bytesWritten * 100) / totalBytes))) : null;
+          const now = Date.now();
+          if (force || (pct !== null && pct !== lastReportedPct) || now - lastProgressAt >= 150) {
+            lastProgressAt = now;
+            if (pct !== null) lastReportedPct = pct;
+            try {
+              onProgress({ downloadedBytes: bytesWritten, totalBytes, percent: pct });
+            } catch {}
+          }
+        };
+
+        ws.on('error', err => finishReject(err));
+        res.on('error', err => finishReject(err));
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            finishReject(new Error('Download response closed prematurely'));
+          }
+        });
+        res.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (buf.length === 0) return;
+          bytesWritten += buf.length;
+          if (bytesWritten > maxBytes) {
+            finishReject(new Error('RESPONSE_TOO_LARGE'));
+            return;
+          }
+          hash.update(buf);
+          const ok = ws.write(buf);
+          emitProgress(false);
+          if (!ok) {
+            res.pause();
+            ws.once('drain', () => {
+              if (!settled) res.resume();
+            });
+          }
+        });
+        res.on('end', () => {
+          if (settled) return;
+          if (!res.complete) {
+            finishReject(new Error('Download response closed prematurely'));
+            return;
+          }
+          if (totalBytes !== null && bytesWritten !== totalBytes) {
+            finishReject(new Error('Download content length mismatch'));
+            return;
+          }
+          emitProgress(true);
+          ws.end(() => {
+            if (settled) return;
+            cleanupFile = false;
+            tlsSocket?.destroy();
+            finishResolve({
+              result: {
+                finalUrl: targetUrl.href,
+                bytesWritten,
+                sha256: hash.digest('hex'),
+              },
+            });
+          });
+        });
+      };
+
+      if (tlsSocket) {
+        tlsSocket.on('error', err => finishReject(err));
+        req = http.request(
+          {
+            host: targetHost,
+            port: targetPort,
+            method: 'GET',
+            path: `${targetUrl.pathname}${targetUrl.search}`,
+            headers: reqHeaders,
+            createConnection: () => tlsSocket!,
+          },
+          handleResponse,
+        );
+      } else {
+        req = https.request(
+          {
+            host: targetHost,
+            port: targetPort,
+            method: 'GET',
+            path: `${targetUrl.pathname}${targetUrl.search}`,
+            headers: reqHeaders,
+            rejectUnauthorized: true,
+            agent: false,
+            ...(tlsCa ? { ca: tlsCa } : {}),
+          },
+          handleResponse,
+        );
+      }
+
+      req.setTimeout(timeoutMs, () => {
+        finishReject(new Error(`Download request timed out after ${timeoutMs}ms`));
+      });
+      tlsSocket?.setTimeout(timeoutMs, () => {
+        finishReject(new Error(`Download tunnel timed out after ${timeoutMs}ms`));
+      });
+      req.on('error', err => finishReject(err));
+      req.end();
+    });
+  };
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const outcome = await sendHop(currentUrl, currentHeaders);
+    if (outcome.result) {
+      return outcome.result;
+    }
+    if (hop >= maxRedirects) {
+      throw new Error(`Too many redirects (exceeded ${maxRedirects} hops)`);
+    }
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(outcome.redirectLocation!, currentUrl);
+    } catch {
+      throw new Error('Invalid redirect URL');
+    }
+    if (!isAllowedStreamDownloadUrl(nextUrl, allowedHosts, allowCustomPort)) {
+      throw new Error('HTTPS allowlisted redirect required');
+    }
+    if (!initialIsLoopback && isMandatoryLoopbackHost(unbracketHost(nextUrl.hostname))) {
+      throw new Error(`Blocked redirect to loopback host: ${nextUrl.hostname}`);
+    }
+    if (nextUrl.origin !== currentUrl.origin) {
+      deleteHeaderCaseInsensitive(currentHeaders, 'authorization');
+      deleteHeaderCaseInsensitive(currentHeaders, 'cookie');
+      deleteHeaderCaseInsensitive(currentHeaders, 'proxy-authorization');
+    }
+    deleteHeaderCaseInsensitive(currentHeaders, 'host');
+    currentUrl = nextUrl;
+  }
+
+  throw new Error(`Too many redirects (exceeded ${maxRedirects} hops)`);
 }

@@ -7,8 +7,9 @@ import {
   mergeLiveQuotaWithSaved,
   normalizeSubscriptionTier,
 } from '../../ipc-projections.js';
-import { redactProxyUrl, resolveEffectiveProxy } from '../../proxy.js';
+import { proxyUrlHasCredentials, redactProxyUrl, resolveEffectiveProxy } from '../../proxy.js';
 import { checkLatestGitHubRelease } from '../../release-update-checker.js';
+import { defaultReleaseUpdateDownloader } from '../../release-update-downloader.js';
 import type { AvailableEnvironmentUsageOption } from '../../usage-types.js';
 import { detectWincExeFromPath } from '../../winc-launcher.js';
 import { buildDashboardAggregate, resolveUnsavedLiveSubscriptionTier } from '../dashboard-aggregate.js';
@@ -30,7 +31,9 @@ export function tryHandleSyncSystemCommand(
         applicationLabel: ctx.target.label,
         accountSwitchSupported: ctx.target.supportsAccountSwitch,
         bothApplicationsInstalled: false,
-        availableChannels: detectInstalledChannels().channels,
+        availableChannels: (ctx.resolveInstalledChannels
+          ? ctx.resolveInstalledChannels()
+          : detectInstalledChannels(ctx.channel)).channels,
       });
     } catch (error) {
       reply({ ok: false, error: sanitizeErrorMessage(error) });
@@ -168,7 +171,9 @@ export async function handleSystemReadCommand(
     }
     const all = ctx.tasks.list();
     const revision = ctx.tasks.revision;
-    const installState = detectInstalledChannels(ctx.channel);
+    const installState = ctx.resolveInstalledChannels
+      ? ctx.resolveInstalledChannels()
+      : detectInstalledChannels(ctx.channel);
     const remoteSessions = await ctx.refreshRemoteSessionsSnapshot({ nonBlocking: true, nowMs: statusNowMs }).catch(() => undefined);
     const envSnapshot = ctx.buildUnifiedEnvironmentSnapshot({
       nowMs: statusNowMs,
@@ -300,6 +305,28 @@ export async function handleSystemReadCommand(
     return true;
   }
 
+  if (command === 'release_update_download_start') {
+    const result = defaultReleaseUpdateDownloader.startDownload({
+      version: typeof parsed.version === 'string' ? parsed.version : '',
+      tagName: typeof parsed.tagName === 'string' ? parsed.tagName : null,
+      installerUrl: typeof parsed.installerUrl === 'string' ? parsed.installerUrl : null,
+      sha256Url: typeof parsed.sha256Url === 'string' ? parsed.sha256Url : null,
+      silent: parsed.silent === true,
+    });
+    reply(result);
+    return true;
+  }
+
+  if (command === 'release_update_download_status') {
+    reply({ ok: true, state: defaultReleaseUpdateDownloader.getStatus() });
+    return true;
+  }
+
+  if (command === 'release_update_download_cancel') {
+    reply(defaultReleaseUpdateDownloader.cancelDownload());
+    return true;
+  }
+
   if (command === 'proxy_get') {
     const resolved = await resolveEffectiveProxy({ forceRefreshSystem: parsed.force === true });
     reply({
@@ -309,6 +336,7 @@ export async function handleSystemReadCommand(
         manualUrl: redactProxyUrl(resolved.manualUrl) ?? '',
         effectiveUrl: redactProxyUrl(resolved.effectiveUrl),
         source: resolved.source,
+        hasCredentials: proxyUrlHasCredentials(resolved.manualUrl),
       },
     });
     return true;

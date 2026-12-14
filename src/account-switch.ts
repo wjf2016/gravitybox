@@ -9,6 +9,7 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { atomicJson, atomicText, sanitizeError } from './files.js';
+import { ReentrantMutex } from './mutex.js';
 import { withProcessLease } from './process-lock.js';
 import { AccountsManager, SystemKeychainAdapter, buildGoOauthPayload, decodeKeychainOauthPayload, syncAccountToKeychain, type KeychainAdapter, type Account } from './accounts.js';
 import {
@@ -62,10 +63,14 @@ type Journal = {
   afterDigest?: string;
   files: SavedFile[];
   cliSnapshots?: CliSnapshot[];
+  cliSyncedPaths?: string[];
+  cliWarnings?: string[];
   keychainBefore: string | null;
   keychainAfter: string;
   keychainAfterDigest?: string;
   at: string;
+  clearedAt?: string;
+  expiredAt?: string;
 };
 type RollbackRecord = {
   version: 1;
@@ -76,6 +81,8 @@ type RollbackRecord = {
   rowsAfter: Rows;
   files: SavedFile[];
   cliSnapshots?: CliSnapshot[];
+  cliSyncedPaths?: string[];
+  cliWarnings?: string[];
   keychainBefore: string | null;
   keychainAfter: string | null;
   originalJournal: Journal;
@@ -519,22 +526,36 @@ function resolveManagedFileTarget(
       (curObj.current_target_ide ?? null) === (afterObj.current_target_ide ?? null)
     );
     if (!matchesIndexBefore && !matchesIndexAfter) return null;
-    if (targetDirection === 'after') return afterObj ? file.after : null;
+    const targetObj = targetDirection === 'after' ? afterObj : beforeObj;
+    if (!targetObj) return null;
 
     const merged: Record<string, any> = { ...curObj };
-    if ('current_account_id' in beforeObj) merged.current_account_id = beforeObj.current_account_id;
+    if ('current_account_id' in targetObj) merged.current_account_id = targetObj.current_account_id;
     else delete merged.current_account_id;
-    if ('current_target_ide' in beforeObj) merged.current_target_ide = beforeObj.current_target_ide;
+    if ('current_target_ide' in targetObj) merged.current_target_ide = targetObj.current_target_ide;
     else delete merged.current_target_ide;
 
-    const targetAccountId = typeof afterObj?.current_account_id === 'string' ? afterObj.current_account_id : null;
-    if (targetAccountId && Array.isArray(curObj.accounts) && Array.isArray(beforeObj.accounts)) {
-      const prevEntry = beforeObj.accounts.find((a: any) => a && typeof a === 'object' && a.id === targetAccountId);
-      if (prevEntry) {
+    const targetAccountIds = new Set<string>();
+    if (typeof beforeObj.current_account_id === 'string' && beforeObj.current_account_id) {
+      targetAccountIds.add(beforeObj.current_account_id);
+    }
+    if (typeof afterObj?.current_account_id === 'string' && afterObj.current_account_id) {
+      targetAccountIds.add(afterObj.current_account_id);
+    }
+    if (targetAccountIds.size > 0 && Array.isArray(curObj.accounts) && Array.isArray(targetObj.accounts)) {
+      const targetEntriesById = new Map<string, Record<string, any>>();
+      for (const a of targetObj.accounts) {
+        if (a && typeof a === 'object' && typeof a.id === 'string' && targetAccountIds.has(a.id)) {
+          targetEntriesById.set(a.id, a);
+        }
+      }
+      if (targetEntriesById.size > 0) {
         merged.accounts = curObj.accounts.map((a: any) => {
-          if (!a || typeof a !== 'object' || a.id !== targetAccountId) return a;
+          if (!a || typeof a !== 'object' || typeof a.id !== 'string') return a;
+          const targetEntry = targetEntriesById.get(a.id);
+          if (!targetEntry) return a;
           const nextEntry = { ...a };
-          if ('last_used' in prevEntry) nextEntry.last_used = prevEntry.last_used;
+          if ('last_used' in targetEntry) nextEntry.last_used = targetEntry.last_used;
           else delete nextEntry.last_used;
           return nextEntry;
         });
@@ -553,9 +574,10 @@ function resolveManagedFileTarget(
   ) {
     return null;
   }
-  if (targetDirection === 'after') return file.after;
+  const targetAccountObj = targetDirection === 'after' ? tryParseJsonRecord(file.after) : beforeObj;
+  if (!targetAccountObj) return null;
   const mergedAccount: Record<string, any> = { ...curObj };
-  if ('last_used' in beforeObj) mergedAccount.last_used = beforeObj.last_used;
+  if ('last_used' in targetAccountObj) mergedAccount.last_used = targetAccountObj.last_used;
   else delete mergedAccount.last_used;
   return JSON.stringify(mergedAccount, null, 2) + '\n';
 }
@@ -564,9 +586,13 @@ export class AccountSwitchService {
   private keychain: KeychainAdapter;
   private journalPath: string;
   private target: ApplicationTarget;
+  private purgeQueueMutex = new ReentrantMutex();
+  private preflightTokens = new Map<string, { targetAccountId: string; targetRevision: string; expiresAt: number }>();
   constructor(private manager: AccountsManager, private options: {
     stateDir: string; profile: string; keychain?: KeychainAdapter; channel?: ApplicationChannel; target?: ApplicationTarget;
     homeDir?: string; geminiDir?: string;
+    now?: () => number; // Isolated tests only; never accepted over IPC.
+    writeCliText?: (path: string, content: string) => Promise<void>; // Fault injection, never accepted over IPC.
     isRunning?: () => Promise<boolean>; // Isolated tests only; never accepted over IPC.
     inspectProcesses?: () => Promise<AntigravityProcessClassification>; // Isolated tests only; never accepted over IPC.
     databaseFactory?: (path: string) => DatabaseTransaction; // Fault injection, never accepted over IPC.
@@ -574,6 +600,62 @@ export class AccountSwitchService {
     this.keychain = options.keychain ?? new SystemKeychainAdapter();
     this.target = options.target ?? applicationTarget(options.channel ?? 'stable', undefined, { profile: options.profile });
     this.journalPath = join(options.stateDir, 'account-switch-journal-stable.json');
+  }
+
+  private nowMs(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  private computeTargetRevision(acc: Account): string {
+    return sha256(JSON.stringify({
+      id: acc.id,
+      email: acc.email,
+      disabled: Boolean(acc.disabled),
+      validation_blocked: Boolean(acc.validation_blocked),
+      refresh_token: acc.token?.refresh_token ?? '',
+      access_token: acc.token?.access_token ?? '',
+      expiry_timestamp: acc.token?.expiry_timestamp ?? 0,
+      project_id: acc.token?.project_id ?? null,
+    }));
+  }
+
+  async issuePreflightToken(targetAccountId: string): Promise<{ token: string; targetRevision: string; expiresAt: number } | null> {
+    const id = targetAccountId.trim();
+    if (!id) return null;
+    const acc = await this.manager.getAccount(id).catch(() => null);
+    if (!acc) return null;
+    const now = this.nowMs();
+    for (const [key, item] of this.preflightTokens) {
+      if (item.expiresAt <= now) this.preflightTokens.delete(key);
+    }
+    while (this.preflightTokens.size >= 32) {
+      const oldest = this.preflightTokens.keys().next().value;
+      if (!oldest) break;
+      this.preflightTokens.delete(oldest);
+    }
+    const token = randomUUID();
+    const targetRevision = this.computeTargetRevision(acc);
+    const expiresAt = now + 5 * 60_000;
+    this.preflightTokens.set(token, { targetAccountId: id, targetRevision, expiresAt });
+    return { token, targetRevision, expiresAt };
+  }
+
+  async consumeAndVerifyPreflightToken(token: string, targetAccountId: string): Promise<void> {
+    const trimmed = token.trim();
+    const id = targetAccountId.trim();
+    const now = this.nowMs();
+    const record = trimmed ? this.preflightTokens.get(trimmed) : undefined;
+    if (trimmed) this.preflightTokens.delete(trimmed);
+    if (!record || record.expiresAt <= now || record.targetAccountId !== id) {
+      throw new Error(bt('switch.err.preflight_invalid'));
+    }
+    const acc = await this.manager.getAccount(id).catch(() => null);
+    if (!acc || acc.disabled || acc.validation_blocked) {
+      throw new Error(bt('switch.err.preflight_target_changed'));
+    }
+    if (this.computeTargetRevision(acc) !== record.targetRevision) {
+      throw new Error(bt('switch.err.preflight_target_changed'));
+    }
   }
 
   private getCliCredentialPaths(): string[] {
@@ -678,23 +760,32 @@ export class AccountSwitchService {
   private async restoreCliSnapshots(
     snapshots: CliSnapshot[] | undefined,
     fallbackJournal?: Journal
-  ): Promise<{ syncedPaths: string[]; warnings: string[] }> {
+  ): Promise<{
+    syncedPaths: string[];
+    warnings: string[];
+    retryableSnapshots: CliSnapshot[];
+    externalConflictPaths: string[];
+  }> {
+    const writeCli = this.options.writeCliText ?? atomicText;
     if (Array.isArray(snapshots)) {
       if (snapshots.length === 0) {
-        return { syncedPaths: [], warnings: [] };
+        return { syncedPaths: [], warnings: [], retryableSnapshots: [], externalConflictPaths: [] };
       }
     } else if (fallbackJournal) {
       const fallbackPayload = await this.resolveRollbackCliPayload(fallbackJournal);
-      if (!fallbackPayload) return { syncedPaths: [], warnings: [] };
+      if (!fallbackPayload) return { syncedPaths: [], warnings: [], retryableSnapshots: [], externalConflictPaths: [] };
       const indexSnap = (fallbackJournal.files || []).find(f => isNonSensitiveIndexFile(f.path));
       const afterIndex = indexSnap?.after ? tryParseJsonRecord(indexSnap.after) : null;
       const afterAcc = Array.isArray(afterIndex?.accounts)
         ? afterIndex.accounts.find((a: any) => a?.id === afterIndex.current_account_id)
         : null;
       const switchedToEmail = typeof afterAcc?.email === 'string' ? afterAcc.email.trim().toLowerCase() : '';
-      if (!switchedToEmail) return { syncedPaths: [], warnings: [] };
+      if (!switchedToEmail) return { syncedPaths: [], warnings: [], retryableSnapshots: [], externalConflictPaths: [] };
       const syncedPaths: string[] = [];
       const warnings: string[] = [];
+      const retryableSnapshots: CliSnapshot[] = [];
+      const externalConflictPaths: string[] = [];
+      const payloadWithNl = fallbackPayload.endsWith('\n') ? fallbackPayload : `${fallbackPayload}\n`;
       for (const cliPath of this.getCliCredentialPaths()) {
         try {
           const info = await lstat(cliPath).catch((err: NodeJS.ErrnoException) => (err?.code === 'ENOENT' ? null : Promise.reject(err)));
@@ -702,21 +793,30 @@ export class AccountSwitchService {
           const cur = tryParseJsonRecord(await readFile(cliPath, 'utf8'));
           const curEmail = String(cur?.token?.email ?? cur?.id_token_email ?? '').trim().toLowerCase();
           if (curEmail !== switchedToEmail) {
+            externalConflictPaths.push(cliPath);
             warnings.push(`${cliPath}: skipped restore due to external CLI credential change`);
             continue;
           }
-          await atomicText(cliPath, fallbackPayload.endsWith('\n') ? fallbackPayload : `${fallbackPayload}\n`);
+          await writeCli(cliPath, payloadWithNl);
           syncedPaths.push(cliPath);
         } catch (error) {
+          retryableSnapshots.push({
+            path: cliPath,
+            existedBefore: true,
+            before: payloadWithNl,
+            afterEmail: switchedToEmail,
+          });
           warnings.push(sanitizeError((error as Error)?.message ?? String(error)));
         }
       }
-      return { syncedPaths, warnings };
+      return { syncedPaths, warnings, retryableSnapshots, externalConflictPaths };
     } else {
-      return { syncedPaths: [], warnings: [] };
+      return { syncedPaths: [], warnings: [], retryableSnapshots: [], externalConflictPaths: [] };
     }
     const syncedPaths: string[] = [];
     const warnings: string[] = [];
+    const retryableSnapshots: CliSnapshot[] = [];
+    const externalConflictPaths: string[] = [];
     for (const snap of snapshots) {
       if (!snap.existedBefore || snap.before === null || snap.before === '[REDACTED_CLI]') continue;
       try {
@@ -725,10 +825,12 @@ export class AccountSwitchService {
           throw err;
         });
         if (!info) {
+          externalConflictPaths.push(snap.path);
           warnings.push(`${snap.path}: skipped restore (file missing)`);
           continue;
         }
         if (!info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser(info)) {
+          externalConflictPaths.push(snap.path);
           warnings.push(`${snap.path}: skipped non-regular or non-user file`);
           continue;
         }
@@ -752,16 +854,18 @@ export class AccountSwitchService {
           }
         }
         if (!matchesAfterDigest && !matchesSameAccountRefresh) {
+          externalConflictPaths.push(snap.path);
           warnings.push(`${snap.path}: skipped restore due to external CLI credential change`);
           continue;
         }
-        await atomicText(snap.path, snap.before);
+        await writeCli(snap.path, snap.before);
         syncedPaths.push(snap.path);
       } catch (error) {
+        retryableSnapshots.push(snap);
         warnings.push(sanitizeError((error as Error)?.message ?? String(error)));
       }
     }
-    return { syncedPaths, warnings };
+    return { syncedPaths, warnings, retryableSnapshots, externalConflictPaths };
   }
 
   private completedRollback(journal: Journal): Journal {
@@ -772,11 +876,41 @@ export class AccountSwitchService {
       keychainAfter: '', keychainAfterDigest: undefined, status: 'rolled-back' };
   }
 
+  private pendingCliRollback(journal: Journal, retryableSnapshots: CliSnapshot[]): Journal {
+    return {
+      ...journal,
+      before: sanitizeJournalRows(journal.before),
+      after: sanitizeJournalRows(journal.after),
+      afterDigest: undefined,
+      files: sanitizeJournalFiles(journal.files),
+      cliSnapshots: retryableSnapshots,
+      keychainBefore: null,
+      keychainAfter: '',
+      keychainAfterDigest: undefined,
+      status: 'cli-rollback-pending',
+    };
+  }
+
+  private expiredJournal(journal: Journal): Journal {
+    return {
+      version: 1,
+      status: 'expired',
+      at: journal.at,
+      expiredAt: new Date(this.nowMs()).toISOString(),
+      before: {},
+      after: {},
+      files: [],
+      cliSnapshots: [],
+      keychainBefore: null,
+      keychainAfter: '',
+    };
+  }
+
   /** Reconcile an interrupted undo using the committed database as the decision point.
    * All resources are compared against both recorded states before any overwrite.
    * The durable record survives a compensation failure and can be retried after restart.
    */
-  private async reconcileRollback(): Promise<'none' | 'restored' | 'rolled-back'> {
+  private async reconcileRollback(): Promise<'none' | 'restored' | 'rolled-back' | 'cli-rollback-pending'> {
     let record: RollbackRecord;
     try { await this.regular(this.rollbackPath); record = JSON.parse(await readFile(this.rollbackPath, 'utf8')); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'none'; throw error; }
@@ -794,9 +928,53 @@ export class AccountSwitchService {
       throw new Error(bt('switch.err.rollback_identity'));
     }
     const currentJournal = JSON.parse(await readFile(this.journalPath, 'utf8')) as Journal;
+    const isOptionalStringArray = (value: unknown): boolean =>
+      value === undefined || (Array.isArray(value) && value.every(item => typeof item === 'string'));
+    if (!isOptionalStringArray(currentJournal.cliSyncedPaths) || !isOptionalStringArray(currentJournal.cliWarnings)) {
+      throw new Error(bt('switch.err.journal_modified'));
+    }
+    // R2-P1-01: Strip controlled CLI outcome metadata when comparing journal identity so rollback's
+    // own completed journal (with cliSyncedPaths/cliWarnings) is always accepted on retry/recovery.
+    const stripControlledCliMeta = (j: Journal): Journal => {
+      const copy: Journal = { ...j };
+      delete copy.cliSyncedPaths;
+      delete copy.cliWarnings;
+      return copy;
+    };
     const original = record.originalJournal;
-    const knownJournals = [original, { ...original, status: 'rolling-back' }, this.completedRollback(original)];
-    if (!knownJournals.some(value => JSON.stringify(value) === JSON.stringify(currentJournal))) throw new Error(bt('switch.err.journal_modified'));
+    const knownJournals = [
+      stripControlledCliMeta(original),
+      stripControlledCliMeta({ ...original, status: 'rolling-back' }),
+      stripControlledCliMeta(this.completedRollback(original)),
+    ];
+    const canonicalCurrent = JSON.stringify(stripControlledCliMeta(currentJournal));
+    let journalMatchesKnown = knownJournals.some(value => JSON.stringify(value) === canonicalCurrent);
+    // 10-handoff: Also accept cli-rollback-pending written right before rollbackPath unlinks,
+    // verifying desktop fields match pendingCliRollback(original, []) and every remaining CLI
+    // snapshot belongs verbatim to the original transaction's snapshot set.
+    if (!journalMatchesKnown && currentJournal.status === 'cli-rollback-pending') {
+      const allowedCliSet = new Set(
+        (record.cliSnapshots ?? original.cliSnapshots ?? []).map(snap => JSON.stringify(snap)),
+      );
+      const currentCliList = Array.isArray(currentJournal.cliSnapshots) ? currentJournal.cliSnapshots : null;
+      const cliSubsetValid = Boolean(
+        currentCliList &&
+        currentCliList.length > 0 &&
+        currentCliList.every(snap => allowedCliSet.has(JSON.stringify(snap))),
+      );
+      const expectedPendingBase = JSON.stringify(
+        stripControlledCliMeta(this.pendingCliRollback(original, [])),
+      );
+      const currentPendingBase = JSON.stringify(
+        stripControlledCliMeta({ ...currentJournal, cliSnapshots: [] }),
+      );
+      if (cliSubsetValid && currentPendingBase === expectedPendingBase) {
+        journalMatchesKnown = true;
+      }
+    }
+    if (!journalMatchesKnown) {
+      throw new Error(bt('switch.err.journal_modified'));
+    }
     if (await this.optionalRegular(dbPath) !== record.hadDatabase) throw new Error(bt('switch.err.db_changed_rollback_kept'));
     const tx = record.hadDatabase ? this.database(dbPath) : undefined;
     try {
@@ -804,7 +982,12 @@ export class AccountSwitchService {
       const rows = tx ? await tx.rows() : {};
       const isBefore = rowsDigest(rows) === rowsDigest(record.rowsBefore), isAfter = rowsDigest(rows) === rowsDigest(record.rowsAfter);
       if (!isBefore && !isAfter) throw new Error(bt('switch.err.db_external_modified'));
-      const committed = isAfter && (!isBefore || record.phase === 'committed' || currentJournal.status === 'rolled-back');
+      const committed = isAfter && (
+        !isBefore ||
+        record.phase === 'committed' ||
+        currentJournal.status === 'rolled-back' ||
+        currentJournal.status === 'cli-rollback-pending'
+      );
       for (const file of record.files) {
         await this.regular(file.path);
         const value = await readFile(file.path, 'utf8');
@@ -828,14 +1011,35 @@ export class AccountSwitchService {
       }
       // No database rewrite: its observed committed state selected which file/keychain state to keep.
       await tx?.finish(false);
-      await atomicJson(this.journalPath, committed ? this.completedRollback(original) : original);
+      // R2-P1-01 & P1-03 & S01: Converge agy CLI snapshots BEFORE marking rolled-back and unlinking rollbackPath.
+      // If any CLI snapshot fails with a retryable I/O error, persist cli-rollback-pending instead of terminal rolled-back.
+      let cliStillPending = false;
+      if (committed) {
+        const cliSnapshots =
+          currentJournal.status === 'cli-rollback-pending' && Array.isArray(currentJournal.cliSnapshots)
+            ? currentJournal.cliSnapshots
+            : (record.cliSnapshots ?? original.cliSnapshots);
+        const cliSync = await this.restoreCliSnapshots(cliSnapshots, original);
+        if (cliSync.retryableSnapshots.length > 0) {
+          cliStillPending = true;
+          await atomicJson(this.journalPath, {
+            ...this.pendingCliRollback(original, cliSync.retryableSnapshots),
+            ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
+            ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+          });
+        } else {
+          await atomicJson(this.journalPath, {
+            ...this.completedRollback(original),
+            ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
+            ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+          });
+        }
+      } else {
+        await atomicJson(this.journalPath, original);
+      }
       await unlinkWithRetry(this.rollbackPath);
       this.manager.invalidateRuntimeCaches?.();
-      if (committed) {
-        const cliSnapshots = record.cliSnapshots ?? original.cliSnapshots;
-        await this.restoreCliSnapshots(cliSnapshots, original);
-      }
-      return committed ? 'rolled-back' : 'restored';
+      return committed ? (cliStillPending ? 'cli-rollback-pending' : 'rolled-back') : 'restored';
     } finally { await tx?.close(); }
   }
   private async guardStopped() {
@@ -969,7 +1173,7 @@ export class AccountSwitchService {
       await this.reconcileRollback();
       let previous: Journal | undefined;
       try { previous = JSON.parse(await readFile(this.journalPath, 'utf8')); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(bt('switch.err.journal_unreadable')); }
-      if (previous && !['complete', 'rolled-back', 'cleared'].includes(previous.status)) throw new Error(bt('switch.err.previous_incomplete'));
+      if (previous && !['complete', 'rolled-back', 'cleared', 'expired'].includes(previous.status)) throw new Error(bt('switch.err.previous_incomplete'));
       const acc = await this.manager.getAccount(id);
       if (!acc || acc.disabled || acc.validation_blocked) throw new Error(bt('switch.err.account_unavailable'));
       if (!acc.token?.refresh_token) throw new Error(bt('switch.err.refresh_credentials_first'));
@@ -990,6 +1194,8 @@ export class AccountSwitchService {
       const finalizeCommittedSwitch = async (activeJournal: Journal, activeAfter: Rows, activeFilesWithDigest: SavedFile[], activeCliPayload: ReturnType<typeof buildGoOauthPayload>) => {
         this.manager.invalidateRuntimeCaches?.();
         await this.manager.recordAutoSwitchChoice(acc.id).catch(() => {});
+        // P1-03: 先执行同源 agy CLI 凭据同步，再将事务日志置为 complete，防止中途中断导致终态失真。
+        const cliSync = await this.syncExistingCliCredentials(activeCliPayload);
         await atomicJson(this.journalPath, {
           ...activeJournal,
           status: 'complete',
@@ -1001,8 +1207,9 @@ export class AccountSwitchService {
             after: !isNonSensitiveIndexFile(f.path) ? '[REDACTED_ACCOUNT]' : f.after,
             afterDigest: f.afterDigest,
           })),
+          ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
+          ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
         });
-        const cliSync = await this.syncExistingCliCredentials(activeCliPayload);
         return {
           switchedTo: acc.email,
           message: bt('switch.msg.switched'),
@@ -1111,18 +1318,71 @@ export class AccountSwitchService {
       } finally { if (!transactionClosed) await transaction?.close(); }
     });
   }
+  async pruneExpiredRecovery(): Promise<{ pruned: boolean }> {
+    try {
+      return await this.locked(async () => {
+        if (await this.optionalRegular(this.rollbackPath)) return { pruned: false };
+        let raw: string;
+        try {
+          raw = await readFile(this.journalPath, 'utf8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { pruned: false };
+          return { pruned: false };
+        }
+        const journal = tryParseJsonRecord(raw) as Journal | null;
+        if (!journal || journal.status !== 'complete') return { pruned: false };
+        const at = Date.parse(journal.at);
+        if (Number.isFinite(at) && this.nowMs() - at <= 7 * 86400000) return { pruned: false };
+        await atomicJson(this.journalPath, this.expiredJournal(journal));
+        return { pruned: true };
+      });
+    } catch {
+      return { pruned: false };
+    }
+  }
+
   async recoveryInfo() {
     try {
-      const raw=await readFile(this.journalPath,'utf8'), journal=JSON.parse(raw) as Journal;
-      const at=Date.parse(journal.at), expiresAt=Number.isFinite(at)?new Date(at+7*86400000).toISOString():null;
+      let raw = await readFile(this.journalPath, 'utf8');
+      let journal = JSON.parse(raw) as Journal;
       const interruptedUndo = await this.optionalRegular(this.rollbackPath);
-      const pending=interruptedUndo||!['complete','rolled-back','cleared'].includes(journal.status);
+      const at = Date.parse(journal.at);
+      const isCompleteExpired = !interruptedUndo && journal.status === 'complete' && (!Number.isFinite(at) || this.nowMs() - at > 7 * 86400000);
+      if (isCompleteExpired) {
+        const pruned = await this.pruneExpiredRecovery();
+        if (pruned.pruned) {
+          raw = await readFile(this.journalPath, 'utf8');
+          journal = JSON.parse(raw) as Journal;
+        }
+      }
+      const parsedAt = Date.parse(journal.at);
+      const expiresAt = Number.isFinite(parsedAt) ? new Date(parsedAt + 7 * 86400000).toISOString() : null;
+      const pending = interruptedUndo || !['complete', 'rolled-back', 'cleared', 'expired'].includes(journal.status);
       const hasCliCreds = Boolean(journal.cliSnapshots?.some(s => s.existedBefore && s.before !== null && s.before !== '[REDACTED_CLI]'));
-      return {available:journal.status!=='cleared'||interruptedUndo,status:interruptedUndo?'rollback-pending':journal.status,createdAt:journal.at,expiresAt,pending,expired:!pending&&(!expiresAt||Date.parse(expiresAt)<Date.now()),digest:sha256(raw),containsCredentials:interruptedUndo||!!Object.keys(journal.before??{}).length||!!journal.keychainBefore||hasCliCreds};
+      const hasBeforeCreds = Object.values(journal.before ?? {}).some(
+        v => typeof v === 'string' && v.length > 0 && v !== '[REDACTED_OAUTH_TOKEN]' && v !== '[REDACTED_STATE_ROW]' && v !== '[REDACTED]'
+      );
+      const hasFileCreds = Boolean(journal.files?.some(f => {
+        if (isNonSensitiveIndexFile(f.path)) return false;
+        const beforeRaw = typeof f.before === 'string' && f.before.length > 0 && f.before !== '[REDACTED_ACCOUNT]';
+        const afterRaw = typeof f.after === 'string' && f.after.length > 0 && f.after !== '[REDACTED_ACCOUNT]';
+        return beforeRaw || afterRaw;
+      }));
+      const isTerminalHidden = journal.status === 'cleared' || journal.status === 'expired';
+      return {
+        available: !isTerminalHidden || interruptedUndo,
+        status: interruptedUndo ? 'rollback-pending' : journal.status,
+        createdAt: journal.at,
+        expiresAt,
+        pending,
+        expired: !pending && (journal.status === 'expired' || !expiresAt || Date.parse(expiresAt) < this.nowMs()),
+        digest: sha256(raw),
+        containsCredentials: interruptedUndo || hasBeforeCreds || hasFileCreds || !!journal.keychainBefore || hasCliCreds,
+      };
     } catch(error) {if((error as NodeJS.ErrnoException).code==='ENOENT')return{available:false}; throw new Error(bt('switch.err.recovery_unreadable'));}
   }
   async clearRecovery(expectedDigest: string) {
-    return this.locked(async()=>{
+    const result = await this.locked(async()=>{
       if (await this.optionalRegular(this.rollbackPath)) throw new Error(bt('switch.err.rollback_unfinished_clear'));
       const raw=await readFile(this.journalPath,'utf8'), journal=JSON.parse(raw) as Journal;
       if(sha256(raw)!==expectedDigest)throw new Error(bt('switch.err.recovery_changed_repreview'));
@@ -1130,59 +1390,346 @@ export class AccountSwitchService {
       await atomicJson(this.journalPath,{version:1,status:'cleared',at:journal.at,clearedAt:new Date().toISOString(),before:{},after:{},files:[],cliSnapshots:[],keychainBefore:null,keychainAfter:''});
       return {message:bt('switch.msg.recovery_cleared')};
     });
+    await this.drainPendingRecoveryPurges().catch(() => {});
+    return result;
   }
-  async purgeRecoveryForDeletedAccount(
-    target: { id: string; email?: string | null }
-  ): Promise<{ cleared: boolean; reason: 'cleared' | 'missing' | 'unreadable' | 'already_cleared' | 'rollback_pending' | 'pending' | 'unmatched' }> {
-    return this.locked(async () => {
-      if (await this.optionalRegular(this.rollbackPath)) {
-        return { cleared: false, reason: 'rollback_pending' };
-      }
-      let raw: string;
+  private get pendingPurgesPath() {
+    return join(this.options.stateDir, 'pending-recovery-purges.json');
+  }
+
+  /**
+   * H-34: Coordinate account deletion with any pending `.rollback.json` transaction.
+   * Attempts safe convergence if Antigravity is stopped; if a pending rollback still depends
+   * on the account being deleted (or cannot safely converge), refuses deletion rather than
+   * stranding subsequent switch/rollback operations in ENOENT deadlock.
+   */
+  async guardAccountDeletion(id: string): Promise<void> {
+    const targetId = id.trim();
+    if (!targetId) return;
+    await this.locked(async () => {
+      if (!(await this.optionalRegular(this.rollbackPath))) return;
+      let canReconcile = false;
       try {
-        raw = await readFile(this.journalPath, 'utf8');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          return { cleared: false, reason: 'missing' };
+        await this.guardStopped();
+        canReconcile = true;
+      } catch {
+        canReconcile = false;
+      }
+      if (canReconcile) {
+        try {
+          await this.reconcileRollback();
+          if (!(await this.optionalRegular(this.rollbackPath))) {
+            return;
+          }
+        } catch {
+          // Fall through to dependency check below.
         }
-        return { cleared: false, reason: 'unreadable' };
       }
-      const journal = tryParseJsonRecord(raw) as Journal | null;
-      if (!journal || typeof journal.status !== 'string') {
-        return { cleared: false, reason: 'unreadable' };
+      const targetAccountFile = join(this.options.stateDir, 'accounts', `${targetId}.json`);
+      let dependsOnAccount = true;
+      try {
+        const record = JSON.parse(await readFile(this.rollbackPath, 'utf8')) as RollbackRecord;
+        if (Array.isArray(record?.files)) {
+          dependsOnAccount = record.files.some(
+            file => typeof file?.path === 'string' && pathsEqual(file.path, targetAccountFile)
+          );
+        }
+      } catch {
+        dependsOnAccount = true;
       }
-      if (journal.status === 'cleared') {
-        return { cleared: false, reason: 'already_cleared' };
+      if (dependsOnAccount) {
+        throw new Error(bt('switch.err.rollback_unfinished_clear'));
       }
-      if (!['complete', 'rolled-back'].includes(journal.status)) {
-        return { cleared: false, reason: 'pending' };
-      }
-      if (!journalReferencesAccount(journal, target)) {
-        return { cleared: false, reason: 'unmatched' };
-      }
-      await atomicJson(this.journalPath, {
-        version: 1,
-        status: 'cleared',
-        at: journal.at,
-        clearedAt: new Date().toISOString(),
-        before: {},
-        after: {},
-        files: [],
-        cliSnapshots: [],
-        keychainBefore: null,
-        keychainAfter: '',
-      });
-      return { cleared: true, reason: 'cleared' };
     });
   }
+
+  private async withPurgeQueueLock<T>(action: () => Promise<T>): Promise<T> {
+    return this.purgeQueueMutex.run(
+      () => withProcessLease(join(this.options.stateDir, 'pending-recovery-purges.lock'), action),
+      { label: 'AccountSwitchService.purgeQueue' },
+    );
+  }
+
+  private async readPendingPurges(): Promise<Array<{ id: string; email?: string; queuedAt: string }>> {
+    let raw: string;
+    try {
+      raw = await readFile(this.pendingPurgesPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      throw new Error('pending-recovery-purges.json has invalid format');
+    }
+    return parsed.filter(
+      (item): item is { id: string; email?: string; queuedAt: string } =>
+        Boolean(item && typeof item === 'object' && typeof item.id === 'string' && item.id.trim().length > 0),
+    );
+  }
+
+  private async writePendingPurges(
+    entries: Array<{ id: string; email?: string; queuedAt: string }>,
+    writeQueue: (path: string, value: unknown) => Promise<void> = atomicJson,
+  ): Promise<void> {
+    if (entries.length === 0) {
+      try {
+        await unlinkWithRetry(this.pendingPurgesPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      return;
+    }
+    await mkdir(this.options.stateDir, { recursive: true, mode: 0o700 });
+    await writeQueue(this.pendingPurgesPath, entries.slice(-200));
+  }
+
+  /**
+   * 03: Persist recovery-purge intent durably BEFORE committing account deletion.
+   * Unlike best-effort helpers, read/write errors propagate so deletion cannot silently drop or overwrite purge intent.
+   */
+  async preparePendingRecoveryPurge(
+    target: { id: string; email?: string | null },
+    options?: { writeQueue?: (path: string, value: unknown) => Promise<void> },
+  ): Promise<void> {
+    const id = target.id.trim();
+    if (!id) return;
+    const email = typeof target.email === 'string' && target.email.trim() ? target.email.trim().toLowerCase() : undefined;
+    await this.withPurgeQueueLock(async () => {
+      const current = await this.readPendingPurges();
+      const filtered = current.filter(item => item.id !== id && (!email || (item.email || '').toLowerCase() !== email));
+      filtered.push({ id, ...(email ? { email } : {}), queuedAt: new Date().toISOString() });
+      await this.writePendingPurges(filtered, options?.writeQueue ?? atomicJson);
+    });
+  }
+
+  private async upsertPendingRecoveryPurge(
+    target: { id: string; email?: string | null },
+    options?: { writeQueue?: (path: string, value: unknown) => Promise<void> },
+  ): Promise<boolean> {
+    try {
+      await this.preparePendingRecoveryPurge(target, options);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async removePendingRecoveryPurge(target: { id: string; email?: string | null }): Promise<void> {
+    const id = target.id.trim();
+    const email = typeof target.email === 'string' && target.email.trim() ? target.email.trim().toLowerCase() : '';
+    await this.withPurgeQueueLock(async () => {
+      let current: Array<{ id: string; email?: string; queuedAt: string }>;
+      try {
+        current = await this.readPendingPurges();
+      } catch {
+        return;
+      }
+      const next = current.filter(item => item.id !== id && (!email || (item.email || '').toLowerCase() !== email));
+      if (next.length !== current.length) {
+        await this.writePendingPurges(next).catch(() => {});
+      }
+    });
+  }
+
+  async purgeRecoveryForDeletedAccount(
+    target: { id: string; email?: string | null },
+    options?: {
+      persistOnFailure?: boolean;
+      writeJournal?: (path: string, value: unknown) => Promise<void>;
+      writeQueue?: (path: string, value: unknown) => Promise<void>;
+    },
+  ): Promise<{
+    cleared: boolean;
+    pending: boolean;
+    reason: 'cleared' | 'missing' | 'unreadable' | 'already_cleared' | 'rollback_pending' | 'pending' | 'unmatched' | 'write_failed' | 'lock_busy';
+  }> {
+    const shouldPersist = options?.persistOnFailure !== false;
+    const writeJournal = options?.writeJournal ?? atomicJson;
+    if (shouldPersist) {
+      await this.upsertPendingRecoveryPurge(target, options);
+    }
+    try {
+      const result = await this.locked(async () => {
+        if (await this.optionalRegular(this.rollbackPath)) {
+          return { cleared: false, pending: true, reason: 'rollback_pending' as const };
+        }
+        let raw: string;
+        try {
+          raw = await readFile(this.journalPath, 'utf8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            return { cleared: false, pending: false, reason: 'missing' as const };
+          }
+          return { cleared: false, pending: true, reason: 'unreadable' as const };
+        }
+        const journal = tryParseJsonRecord(raw) as Journal | null;
+        if (!journal || typeof journal.status !== 'string') {
+          return { cleared: false, pending: true, reason: 'unreadable' as const };
+        }
+        if (journal.status === 'cleared' || journal.status === 'expired') {
+          return { cleared: false, pending: false, reason: 'already_cleared' as const };
+        }
+        if (!['complete', 'rolled-back'].includes(journal.status)) {
+          return { cleared: false, pending: true, reason: 'pending' as const };
+        }
+        if (!journalReferencesAccount(journal, target)) {
+          return { cleared: false, pending: false, reason: 'unmatched' as const };
+        }
+        try {
+          await writeJournal(this.journalPath, {
+            version: 1,
+            status: 'cleared',
+            at: journal.at,
+            clearedAt: new Date().toISOString(),
+            before: {},
+            after: {},
+            files: [],
+            cliSnapshots: [],
+            keychainBefore: null,
+            keychainAfter: '',
+          });
+        } catch {
+          return { cleared: false, pending: true, reason: 'write_failed' as const };
+        }
+        return { cleared: true, pending: false, reason: 'cleared' as const };
+      });
+      if (!result.pending && shouldPersist) {
+        await this.removePendingRecoveryPurge(target);
+      }
+      return result;
+    } catch {
+      return { cleared: false, pending: true, reason: 'lock_busy' };
+    }
+  }
+
+  async drainPendingRecoveryPurges(options?: {
+    writeJournal?: (path: string, value: unknown) => Promise<void>;
+  }): Promise<{ processed: number; cleared: number; remaining: number }> {
+    let entries: Array<{ id: string; email?: string; queuedAt: string }>;
+    try {
+      entries = await this.withPurgeQueueLock(() => this.readPendingPurges());
+    } catch {
+      // Queue file temporarily unreadable — leave it untouched so queued purges are never lost.
+      return { processed: 0, cleared: 0, remaining: 1 };
+    }
+    if (entries.length === 0) {
+      return { processed: 0, cleared: 0, remaining: 0 };
+    }
+    let cleared = 0;
+    const completedEntries: Array<{ id: string; queuedAt: string }> = [];
+    for (const entry of entries) {
+      // H-27: Three-state account existence probe — distinguish exists, absent, and unknown (read error).
+      // Only scrub recovery data when the account is definitively absent.
+      let accountPresence: 'exists' | 'absent' | 'unknown';
+      try {
+        const found = await this.manager.getAccount(entry.id);
+        accountPresence = found ? 'exists' : 'absent';
+      } catch {
+        accountPresence = 'unknown';
+      }
+      if (accountPresence === 'unknown') {
+        continue;
+      }
+      if (accountPresence === 'exists') {
+        completedEntries.push({ id: entry.id, queuedAt: entry.queuedAt });
+        continue;
+      }
+      const res = await this.purgeRecoveryForDeletedAccount(
+        { id: entry.id, email: entry.email ?? null },
+        { persistOnFailure: false, ...(options?.writeJournal ? { writeJournal: options.writeJournal } : {}) },
+      );
+      if (res.cleared) cleared += 1;
+      if (!res.pending) {
+        completedEntries.push({ id: entry.id, queuedAt: entry.queuedAt });
+      }
+    }
+    // H-32: Re-read the latest queue under lock and remove only confirmed-completed (id, queuedAt) pairs
+    // so tasks enqueued concurrently during draining are never overwritten or dropped.
+    const remainingCount = await this.withPurgeQueueLock(async () => {
+      let latest: Array<{ id: string; email?: string; queuedAt: string }>;
+      try {
+        latest = await this.readPendingPurges();
+      } catch {
+        return entries.length;
+      }
+      const next = latest.filter(
+        item => !completedEntries.some(done => done.id === item.id && done.queuedAt === item.queuedAt),
+      );
+      if (next.length !== latest.length) {
+        try {
+          await this.writePendingPurges(next);
+          return next.length;
+        } catch {
+          // Persist/unlink failed — report actual on-disk queue count rather than falsely returning 0.
+          return latest.length;
+        }
+      }
+      return latest.length;
+    });
+    return { processed: entries.length, cleared, remaining: remainingCount };
+  }
   async rollback() {
-    return this.locked(async () => {
+    const result = await this.locked(async () => {
       await this.guardStopped();
-      if (await this.reconcileRollback() === 'rolled-back') return { message: bt('switch.msg.interrupted_restored') };
+      const reconcileOutcome = await this.reconcileRollback();
+      if (reconcileOutcome === 'rolled-back') return { message: bt('switch.msg.interrupted_restored') };
+      if (reconcileOutcome === 'cli-rollback-pending') {
+        const latest = JSON.parse(await readFile(this.journalPath, 'utf8')) as Journal;
+        const pendingCount = latest.cliSnapshots?.length ?? 1;
+        return {
+          message: bt('switch.msg.restored_cli_pending', { count: pendingCount }),
+          partial: true,
+          cliPending: pendingCount,
+          ...(latest.cliSyncedPaths?.length ? { cliSynced: latest.cliSyncedPaths.length } : {}),
+          ...(latest.cliWarnings?.length ? { cliWarnings: latest.cliWarnings } : {}),
+        };
+      }
       const journal = JSON.parse(await readFile(this.journalPath, 'utf8')) as Journal;
       if (journal.status === 'rolled-back') throw new Error(bt('switch.err.already_rolled_back'));
       if (journal.status === 'cleared') throw new Error(bt('switch.err.already_cleared'));
-      if (journal.status === 'complete' && (!Number.isFinite(Date.parse(journal.at)) || Date.now()-Date.parse(journal.at)>7*86400000)) throw new Error(bt('switch.err.expired_7d'));
+      if (journal.status === 'expired') throw new Error(bt('switch.err.expired_7d'));
+      if (journal.status === 'cli-rollback-pending') {
+        // S01: Desktop was already rolled back; retry only the pending agy CLI snapshot writes.
+        const cliSync = await this.restoreCliSnapshots(journal.cliSnapshots, journal);
+        if (cliSync.retryableSnapshots.length > 0) {
+          await atomicJson(this.journalPath, {
+            ...this.pendingCliRollback(journal, cliSync.retryableSnapshots),
+            ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
+            ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+          });
+          return {
+            message: bt('switch.msg.restored_cli_pending', { count: cliSync.retryableSnapshots.length }),
+            partial: true,
+            cliPending: cliSync.retryableSnapshots.length,
+            ...(cliSync.syncedPaths.length ? { cliSynced: cliSync.syncedPaths.length } : {}),
+            ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+          };
+        }
+        await atomicJson(this.journalPath, {
+          ...this.completedRollback(journal),
+          ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
+          ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+        });
+        if (cliSync.externalConflictPaths.length > 0) {
+          return {
+            message: bt('switch.msg.restored_cli_external_changed'),
+            partial: true,
+            cliExternalConflicts: cliSync.externalConflictPaths.length,
+            ...(cliSync.syncedPaths.length ? { cliSynced: cliSync.syncedPaths.length } : {}),
+            ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+          };
+        }
+        return {
+          message: bt('switch.msg.restored_previous'),
+          ...(cliSync.syncedPaths.length ? { cliSynced: cliSync.syncedPaths.length } : {}),
+          ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+        };
+      }
+      if (journal.status === 'complete' && (!Number.isFinite(Date.parse(journal.at)) || this.nowMs() - Date.parse(journal.at) > 7 * 86400000)) {
+        await atomicJson(this.journalPath, this.expiredJournal(journal));
+        throw new Error(bt('switch.err.expired_7d'));
+      }
       const db = join(this.options.profile, 'User', 'globalStorage', 'state.vscdb');
       const hasDb = await this.optionalRegular(db);
       const transaction = hasDb ? this.database(db) : undefined;
@@ -1220,9 +1767,38 @@ export class AccountSwitchService {
         if (transaction) await transaction.finish(true);
         this.manager.invalidateRuntimeCaches?.();
         record.phase = 'committed'; await atomicJson(this.rollbackPath, record);
-        await atomicJson(this.journalPath, this.completedRollback(journal));
-        await unlinkWithRetry(this.rollbackPath);
+        // P1-03 & S01: 先恢复同源 agy CLI 凭据快照；若遭遇可重试写入错误则落盘 cli-rollback-pending 保留待重试快照，绝不提前标记已撤销。
         const cliSync = await this.restoreCliSnapshots(journal.cliSnapshots, journal);
+        if (cliSync.retryableSnapshots.length > 0) {
+          await atomicJson(this.journalPath, {
+            ...this.pendingCliRollback(journal, cliSync.retryableSnapshots),
+            ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
+            ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+          });
+          await unlinkWithRetry(this.rollbackPath);
+          return {
+            message: bt('switch.msg.restored_cli_pending', { count: cliSync.retryableSnapshots.length }),
+            partial: true,
+            cliPending: cliSync.retryableSnapshots.length,
+            ...(cliSync.syncedPaths.length ? { cliSynced: cliSync.syncedPaths.length } : {}),
+            ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+          };
+        }
+        await atomicJson(this.journalPath, {
+          ...this.completedRollback(journal),
+          ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
+          ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+        });
+        await unlinkWithRetry(this.rollbackPath);
+        if (cliSync.externalConflictPaths.length > 0) {
+          return {
+            message: bt('switch.msg.restored_cli_external_changed'),
+            partial: true,
+            cliExternalConflicts: cliSync.externalConflictPaths.length,
+            ...(cliSync.syncedPaths.length ? { cliSynced: cliSync.syncedPaths.length } : {}),
+            ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+          };
+        }
         return {
           message: bt('switch.msg.restored_previous'),
           ...(cliSync.syncedPaths.length ? { cliSynced: cliSync.syncedPaths.length } : {}),
@@ -1233,8 +1809,20 @@ export class AccountSwitchService {
         await transaction?.close();
         if (record) {
           try {
-            if (await this.reconcileRollback() === 'rolled-back') {
+            const reconcileOutcome = await this.reconcileRollback();
+            if (reconcileOutcome === 'rolled-back') {
               return { message: bt('switch.msg.restored_previous') };
+            }
+            if (reconcileOutcome === 'cli-rollback-pending') {
+              const latest = JSON.parse(await readFile(this.journalPath, 'utf8')) as Journal;
+              const pendingCount = latest.cliSnapshots?.length ?? 1;
+              return {
+                message: bt('switch.msg.restored_cli_pending', { count: pendingCount }),
+                partial: true,
+                cliPending: pendingCount,
+                ...(latest.cliSyncedPaths?.length ? { cliSynced: latest.cliSyncedPaths.length } : {}),
+                ...(latest.cliWarnings?.length ? { cliWarnings: latest.cliWarnings } : {}),
+              };
             }
           } catch {
             throw new Error(bt('switch.err.rollback_blocked'));
@@ -1243,5 +1831,7 @@ export class AccountSwitchService {
         throw error;
       } finally { await transaction?.close(); }
     });
+    await this.drainPendingRecoveryPurges().catch(() => {});
+    return result;
   }
 }

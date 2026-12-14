@@ -17,6 +17,8 @@
   --ease-press: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-slide: cubic-bezier(0.2, 0.9, 0.25, 1);
   --ease-spring: cubic-bezier(0.18, 0.95, 0.32, 1);
+  --insight-accent-border: var(--blue-border);
+  --i: 0;
 }
 
 :root,
@@ -103,6 +105,9 @@
   --icon-indigo: #525ee0;
   --icon-indigo-bg: rgba(82, 94, 224, 0.095);
   --icon-indigo-border: rgba(82, 94, 224, 0.16);
+  --icon-purple: #8445c8;
+  --icon-purple-bg: rgba(132, 69, 200, 0.095);
+  --icon-purple-border: rgba(132, 69, 200, 0.16);
   --icon-emerald: #218c5b;
   --icon-emerald-bg: rgba(33, 140, 91, 0.095);
   --icon-emerald-border: rgba(33, 140, 91, 0.16);
@@ -198,6 +203,9 @@
   --icon-indigo: #8a94ff;
   --icon-indigo-bg: rgba(138, 148, 255, 0.15);
   --icon-indigo-border: rgba(138, 148, 255, 0.25);
+  --icon-purple: #b987f5;
+  --icon-purple-bg: rgba(185, 135, 245, 0.15);
+  --icon-purple-border: rgba(185, 135, 245, 0.25);
   --icon-emerald: #4cd495;
   --icon-emerald-bg: rgba(76, 212, 149, 0.15);
   --icon-emerald-border: rgba(76, 212, 149, 0.25);
@@ -242,17 +250,27 @@
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  [data-theme="light"] {
+  [data-theme="light"],
+  [data-backdrop][data-theme="light"] {
     --shell-bg: #f3f5f9;
+    --sidebar-bg: #eef1f7;
     --card: #ffffff;
+    --card-hover: #ffffff;
     --surface: #ffffff;
     --sticky-header-bg: #f3f5f9;
+    --tray-bg: #f3f5f9;
+    --tray-card: #ffffff;
   }
 
-  [data-theme="dark"] {
+  [data-theme="dark"],
+  [data-backdrop][data-theme="dark"] {
     --shell-bg: #1d1e22;
+    --sidebar-bg: #18191d;
     --card: #25262c;
+    --card-hover: #2c2d35;
     --surface: #25262c;
     --sticky-header-bg: #1d1e22;
+    --tray-bg: #1e1f24;
+    --tray-card: #26272e;
   }
 }

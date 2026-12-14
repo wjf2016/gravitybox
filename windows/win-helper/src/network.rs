@@ -14,8 +14,9 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 use crate::error::HelperError;
 use crate::process::{
-    open_process_for_inspect, query_pid_exe_path, query_process_exe_path,
-    read_peb_cmdline_and_csrf, resolve_descendant_csrf_token, snapshot_processes,
+    ZeroizingString, open_process_for_inspect, query_pid_exe_path, query_process_exe_path,
+    read_peb_cmdline_and_csrf, redact_sensitive_cmd_line, resolve_descendant_csrf_token,
+    snapshot_processes,
 };
 use crate::util::{
     TokenUserBuffer, exe_matches_filter, path_file_name_lower, process_has_same_user_sid,
@@ -253,9 +254,26 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
     if let Ok(v6_rows) = query_ipv6_listeners() {
         tcp_rows.extend(v6_rows);
     }
+    // P1-18: Only accept exclusive exact-127.0.0.1 (or IPv4-mapped ::ffff:127.0.0.1) listeners;
+    // reject ports shared across multiple PIDs or also exposed on wildcard/non-127.0.0.1 addresses.
+    let mut pids_by_port: HashMap<u16, std::collections::HashSet<u32>> = HashMap::new();
+    let mut unsafe_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    for row in &tcp_rows {
+        pids_by_port.entry(row.port).or_default().insert(row.pid);
+        let exact_v4_loopback =
+            row.local_address == "127.0.0.1" || row.local_address.eq_ignore_ascii_case("::ffff:127.0.0.1");
+        if !exact_v4_loopback {
+            unsafe_ports.insert(row.port);
+        }
+    }
     let mut loopback_ports_by_pid: HashMap<u32, Vec<u16>> = HashMap::new();
     for row in tcp_rows {
-        if row.is_loopback {
+        let exact_v4_loopback =
+            row.local_address == "127.0.0.1" || row.local_address.eq_ignore_ascii_case("::ffff:127.0.0.1");
+        let unique_pid = pids_by_port
+            .get(&row.port)
+            .is_some_and(|set| set.len() == 1);
+        if exact_v4_loopback && unique_pid && !unsafe_ports.contains(&row.port) {
             loopback_ports_by_pid.entry(row.pid).or_default().push(row.port);
         }
     }
@@ -296,11 +314,14 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
         }
 
         let ports = loopback_ports_by_pid.remove(&pid).unwrap_or_default();
-        let (cmd_line, mut csrf_token) = if has_vm_read {
+        let (raw_cmd_owned, mut csrf_token) = if has_vm_read {
             read_peb_cmdline_and_csrf(handle.as_raw(), true)
         } else {
             (String::new(), None)
         };
+        let raw_cmd_line = ZeroizingString::new(raw_cmd_owned);
+        let cmd_line = redact_sensitive_cmd_line(raw_cmd_line.as_str());
+        drop(raw_cmd_line);
         if csrf_token.is_none() {
             let ls_creation_time = query_process_creation_time(handle.as_raw());
             csrf_token = resolve_descendant_csrf_token(

@@ -2,10 +2,18 @@ import { cleanHostLabel, sanitizeHostLabel } from './ssh-context.js';
 import type { LiveLanguageServerStatus } from './accounts.js';
 import {
   isPlannerStepType,
+  mapCortexStepTypeToNumeric,
   normalizeTokenInt,
   parseConnectDurationSeconds,
   parseConnectTimestampSeconds,
 } from './upstream/connect-codec.js';
+import { mapCortexStepStatusToNumeric } from './upstream/cortex-status.js';
+import {
+  computeTurnTasksFromSteps,
+  MODEL_STEP_TYPE,
+  type NormalizedTurnStep,
+  type TurnGenerationDurationHint,
+} from './turn-task.js';
 import type {
   RemoteGenMetadataRecord,
   RemoteRpcClientLike,
@@ -16,10 +24,13 @@ import { extractThinkingEffort, type ThinkingEffortLevel } from './model-identit
 import { resolveDatabaseModelFullName } from './usage-types.js';
 import {
   RemoteAccountObservationStore,
+  areSameKeyEventsCompatible,
   buildRemoteEnvironmentId,
   buildRemoteTrajectorySourceId,
   buildRemoteEventKey,
+  isGenericRemoteHostLabel,
   normalizeRemoteAccountType,
+  resolveSessionRemoteEnvironmentId,
   type RemoteAccountConfidence,
   type RemoteAccountType,
   type RemoteObservationSegment,
@@ -39,6 +50,7 @@ export type {
 export {
   RemoteAccountObservationStore,
   buildRemoteEnvironmentId,
+  resolveSessionRemoteEnvironmentId,
   buildRemoteTrajectorySourceId,
   buildRemoteEventKey,
 };
@@ -52,6 +64,8 @@ export interface RemoteUsageSyncReceipt {
   step_count: number;
   committed_at: number;
   incomplete?: boolean;
+  /** P1-08: 记录最早一个待回补时间戳（timestamp_seconds <= 0）的 generation_index，供强刷或冷却后回补。 */
+  unresolved_ts_offset?: number;
 }
 
 export interface RemoteGenerationEvent {
@@ -70,6 +84,9 @@ export interface RemoteGenerationEvent {
   timestamp_seconds: number;
   streaming_duration_seconds?: number;
   ttft_seconds?: number;
+  turn_index?: number;
+  turn_active_seconds?: number;
+  turn_tool_calls?: number;
   account_id?: string;
   account_email?: string;
   account_type?: RemoteAccountType;
@@ -84,6 +101,7 @@ export interface RemoteRpcTargetLike {
   remoteKey: string;
   hostLabel: string;
   environmentId?: string;
+  machineId?: string;
   origin?: string;
   rpcClient: RemoteRpcClientLike;
   email?: string;
@@ -180,8 +198,8 @@ export interface RemoteSyncRoundResult {
 
 const DEFAULT_MAX_TRAJECTORIES = 20;
 const DEFAULT_CONCURRENCY = 3;
-const DEFAULT_BUDGET_MS = 12_000;
-const DEFAULT_PER_TARGET_BUDGET_MS = 4_000;
+const DEFAULT_BUDGET_MS = 15_000;
+const DEFAULT_PER_TARGET_BUDGET_MS = 15_000;
 const DEFAULT_TARGET_CONCURRENCY = 2;
 const DEFAULT_IDENTITY_VERIFY_COOLDOWN_MS = 15_000;
 const MIN_VALID_UNIX_SECONDS = 946684800; // 2000-01-01T00:00:00Z
@@ -204,16 +222,23 @@ function pickNonEmptyString(...candidates: unknown[]): string {
   return '';
 }
 
-function extractStepTimestampSeconds(step: RemoteStepRecord | undefined): number | null {
+function extractStepTimestampWithKind(step: RemoteStepRecord | undefined): { seconds: number; kind: 'start' | 'end' } | null {
   const meta = step?.metadata;
   if (!meta) return null;
-  return (
+  const startTs =
     parseConnectTimestampSeconds(meta.createdAt) ??
-    parseConnectTimestampSeconds(meta.startedAt) ??
+    parseConnectTimestampSeconds(meta.startedAt);
+  if (startTs !== null) return { seconds: startTs, kind: 'start' };
+  const endTs =
     parseConnectTimestampSeconds(meta.viewableAt) ??
     parseConnectTimestampSeconds(meta.finishedGeneratingAt) ??
-    parseConnectTimestampSeconds(meta.completedAt)
-  );
+    parseConnectTimestampSeconds(meta.completedAt);
+  if (endTs !== null) return { seconds: endTs, kind: 'end' };
+  return null;
+}
+
+function extractStepTimestampSeconds(step: RemoteStepRecord | undefined): number | null {
+  return extractStepTimestampWithKind(step)?.seconds ?? null;
 }
 
 function resolveEventModelInfo(
@@ -257,8 +282,7 @@ function resolveEventModelInfo(
 function normalizeRemoteDurationSeconds(raw: unknown): number | undefined {
   const sec = parseConnectDurationSeconds(raw);
   if (sec === null || !Number.isFinite(sec) || sec <= 0 || sec > 86400) return undefined;
-  const rounded = Math.round(sec * 1e6) / 1e6;
-  return rounded > 0 ? rounded : undefined;
+  return sec;
 }
 
 function resolveLinkedStep(
@@ -404,6 +428,36 @@ function extractGenRecordTimestampSeconds(rec: RemoteGenMetadataRecord): number 
   );
 }
 
+function hasInlineGenModelInfo(rec: RemoteGenMetadataRecord): boolean {
+  if (
+    pickNonEmptyString(
+      rec.responseModel,
+      typeof rec.model === 'string' ? rec.model : undefined,
+      typeof rec.usage?.model === 'string' ? rec.usage.model : undefined,
+      rec.plannerModel?.modelName,
+      rec.modelDisplayName
+    )
+  ) {
+    return true;
+  }
+  return (
+    (typeof rec.model === 'number' && rec.model > 0) ||
+    (typeof rec.usage?.model === 'number' && rec.usage.model > 0)
+  );
+}
+
+function hasPositiveUsageTokens(rec: RemoteGenMetadataRecord): boolean {
+  if (!rec.usage) return false;
+  const inputTokens = normalizeTokenInt(rec.usage.inputTokens ?? rec.usage.rawInputTokens);
+  const outputTokens = normalizeTokenInt(rec.usage.outputTokens);
+  const cachedTokens = normalizeTokenInt(rec.usage.cacheReadTokens ?? rec.usage.cachedReadTokens);
+  const cacheWriteTokens = normalizeTokenInt(
+    rec.usage.cacheCreationInputTokens ?? rec.usage.cacheWriteTokens
+  );
+  const totalTokens = inputTokens + cachedTokens + cacheWriteTokens + outputTokens;
+  return Number.isSafeInteger(totalTokens) && totalTokens > 0;
+}
+
 function isGenerationBeforeOrAtForkCutoff(
   rec: RemoteGenMetadataRecord,
   forkStepIndex: number
@@ -432,16 +486,58 @@ function isPermanentParentNotFoundResult(res: {
   return /\bnot[_\s-]?found\b|\b404\b|does not exist|no such (?:cascade|trajectory)/i.test(text);
 }
 
+const UNRESOLVED_TS_BACKFILL_COOLDOWN_SEC = 300;
+const MAX_BACKFILL_CLOCK_ENTRIES = 4000;
+// R3-P1-06: Track per-trajectory last backfill attempt independently from `receipt.committed_at`
+// so continuously active trajectories do not reset the 300s backfill cooldown on every incremental sync.
+const lastUnresolvedBackfillAttemptSecBySource = new Map<string, number>();
+
+function resolveUnresolvedBackfillAnchorSec(
+  clockKey: string,
+  prevReceipt: RemoteUsageSyncReceipt | undefined,
+  nowSec: number
+): number {
+  const recorded = lastUnresolvedBackfillAttemptSecBySource.get(clockKey);
+  if (recorded !== undefined && recorded <= nowSec) {
+    return recorded;
+  }
+  return prevReceipt?.committed_at ?? 0;
+}
+
+function recordUnresolvedBackfillAttempt(clockKey: string, nowSec: number): void {
+  if (lastUnresolvedBackfillAttemptSecBySource.has(clockKey)) {
+    lastUnresolvedBackfillAttemptSecBySource.delete(clockKey);
+  }
+  lastUnresolvedBackfillAttemptSecBySource.set(clockKey, nowSec);
+  if (lastUnresolvedBackfillAttemptSecBySource.size > MAX_BACKFILL_CLOCK_ENTRIES) {
+    const oldest = lastUnresolvedBackfillAttemptSecBySource.keys().next().value;
+    if (oldest !== undefined) lastUnresolvedBackfillAttemptSecBySource.delete(oldest);
+  }
+}
+
 function shouldSyncTrajectory(
   prevReceipt: RemoteUsageSyncReceipt | undefined,
   lastModifiedSec: number,
   stepCount: number,
-  force: boolean
+  force: boolean,
+  nowSec = Math.floor(Date.now() / 1000),
+  backfillClockKey?: string
 ): boolean {
   if (force || !prevReceipt || prevReceipt.incomplete === true) return true;
   if (lastModifiedSec > 0 && lastModifiedSec > prevReceipt.last_modified_sec) return true;
   if (lastModifiedSec > 0 && prevReceipt.last_modified_sec === 0) return true;
   if (stepCount !== prevReceipt.step_count) return true;
+  if (
+    typeof prevReceipt.unresolved_ts_offset === 'number' &&
+    prevReceipt.unresolved_ts_offset >= 0
+  ) {
+    const anchorSec = backfillClockKey
+      ? resolveUnresolvedBackfillAnchorSec(backfillClockKey, prevReceipt, nowSec)
+      : (prevReceipt.committed_at ?? 0);
+    if (nowSec - anchorSec >= UNRESOLVED_TS_BACKFILL_COOLDOWN_SEC) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -525,11 +621,15 @@ export async function syncRemoteSessionUsage(
     identityCooldownElapsed ||
     (!effectiveEmail && Boolean(observationStore));
 
+  const remainingBudgetMs = (): number => Math.max(0, deadlineAt - Date.now());
+
   if (shouldVerifyIdentity && typeof target.rpcClient.probeUserAndQuota === 'function') {
     const includeQuota = options.includeQuotaInIdentityProbe !== false;
-    const probeCall = includeQuota
-      ? target.rpcClient.probeUserAndQuota()
-      : target.rpcClient.probeUserAndQuota({ includeQuota: false });
+    const budgetMs = remainingBudgetMs();
+    if (budgetMs <= 0 || options.signal?.aborted) {
+      return emptyFailure(false, true, 'aborted_by_budget');
+    }
+    const probeCall = target.rpcClient.probeUserAndQuota({ includeQuota, budgetMs });
     const probeRaced = await raceWithRemainingBudget(probeCall);
     if (probeRaced.timedOut) {
       return emptyFailure(false, true, 'aborted_by_budget');
@@ -556,7 +656,11 @@ export async function syncRemoteSessionUsage(
     effectiveLocalAccountId = options.resolveMatchedLocalAccountId(effectiveEmail);
   }
 
-  const trajRaced = await raceWithRemainingBudget(target.rpcClient.getAllCascadeTrajectories());
+  const trajBudgetMs = remainingBudgetMs();
+  if (trajBudgetMs <= 0 || options.signal?.aborted) {
+    return emptyFailure(false, true, 'aborted_by_budget');
+  }
+  const trajRaced = await raceWithRemainingBudget(target.rpcClient.getAllCascadeTrajectories({ budgetMs: trajBudgetMs }));
   if (trajRaced.timedOut) {
     return emptyFailure(false, true, 'aborted_by_budget');
   }
@@ -605,12 +709,29 @@ export async function syncRemoteSessionUsage(
       const trajectoryId = typeof summary.trajectoryId === 'string' ? summary.trajectoryId.trim() : '';
       const trajectoryAnchor = trajectoryId || `${environmentId}:${summary.cascadeId}`;
       const remoteSourceId = buildRemoteTrajectorySourceId(trajectoryAnchor);
-      const prevReceipt = receipts[remoteSourceId];
+      // P0-02: Scope sync cursor per (environmentId, sourceId); only fall back to legacy unscoped receipt
+      // when its recorded environment_id explicitly matches this environment (or is absent/local).
+      const envScopedReceipt = receipts[`${environmentId}::${remoteSourceId}`];
+      const legacyReceipt = receipts[remoteSourceId];
+      const prevReceipt =
+        envScopedReceipt ??
+        (legacyReceipt && (!legacyReceipt.environment_id || legacyReceipt.environment_id === environmentId)
+          ? legacyReceipt
+          : undefined);
       const lastModifiedSec = parseConnectTimestampSeconds(summary.lastModifiedTime) ?? 0;
       const stepCount = normalizeNonNegativeInt(summary.stepCount);
       return { summary, trajectoryId, remoteSourceId, prevReceipt, lastModifiedSec, stepCount };
     })
-    .filter(item => shouldSyncTrajectory(item.prevReceipt, item.lastModifiedSec, item.stepCount, force));
+    .filter(item =>
+      shouldSyncTrajectory(
+        item.prevReceipt,
+        item.lastModifiedSec,
+        item.stepCount,
+        force,
+        nowSec,
+        `${environmentId}::${item.remoteSourceId}`
+      )
+    );
 
   changed.sort(
     (a, b) =>
@@ -687,9 +808,43 @@ export async function syncRemoteSessionUsage(
     const { summary, trajectoryId, remoteSourceId, prevReceipt, lastModifiedSec, stepCount } = item;
     const prevCursor = prevReceipt?.cursor_offset ?? 0;
     const prevStepOffset = prevReceipt?.step_offset ?? 0;
+    const prevUnresolvedTsOffset =
+      typeof prevReceipt?.unresolved_ts_offset === 'number' &&
+      Number.isSafeInteger(prevReceipt.unresolved_ts_offset) &&
+      prevReceipt.unresolved_ts_offset >= 0
+        ? prevReceipt.unresolved_ts_offset
+        : undefined;
+    const backfillClockKey = `${environmentId}::${remoteSourceId}`;
+    if (prevUnresolvedTsOffset !== undefined && !lastUnresolvedBackfillAttemptSecBySource.has(backfillClockKey)) {
+      recordUnresolvedBackfillAttempt(backfillClockKey, prevReceipt?.committed_at ?? nowSec);
+    }
+    const lastBackfillAnchorSec = resolveUnresolvedBackfillAnchorSec(backfillClockKey, prevReceipt, nowSec);
     const trajectoryShortened = Boolean(prevReceipt && stepCount < prevReceipt.step_count);
-    let genFetchOffset = trajectoryShortened ? 0 : Math.max(0, prevCursor - 1);
-    let rescannedFromZero = trajectoryShortened;
+    const hasPendingTailPagination = Boolean(prevReceipt?.incomplete === true && prevCursor > 0);
+    const shouldBackfillUnresolved =
+      !hasPendingTailPagination &&
+      prevUnresolvedTsOffset !== undefined &&
+      (force || nowSec - lastBackfillAnchorSec >= UNRESOLVED_TS_BACKFILL_COOLDOWN_SEC);
+    // R2-P1-04: Prioritize advancing main cursor_offset while tail pagination is incomplete so a
+    // permanently timestamp-less older record can never starve subsequent pages. Once caught up,
+    // perform bounded backfill from prevUnresolvedTsOffset (or 0 on force).
+    let genFetchOffset = trajectoryShortened
+      ? 0
+      : hasPendingTailPagination
+        ? prevCursor
+        : shouldBackfillUnresolved
+          ? Math.min(prevUnresolvedTsOffset!, Math.max(0, prevCursor - 1))
+          : force
+            ? 0
+            : Math.max(0, prevCursor - 1);
+    const isBoundedHistoricalBackfill = Boolean(
+      !trajectoryShortened &&
+      !hasPendingTailPagination &&
+      prevCursor > 0 &&
+      genFetchOffset < prevCursor - 1 &&
+      (shouldBackfillUnresolved || force)
+    );
+    let rescannedFromZero = trajectoryShortened || genFetchOffset === 0;
     const sideQuestion = isSideQuestionTrajectory(summary);
     const forkCutoff = resolveRemoteForkCutoff(summary);
     const parentCascadeIds = sideQuestion
@@ -697,7 +852,12 @@ export async function syncRemoteSessionUsage(
       : [];
     const cascadeIdLower = summary.cascadeId.trim().toLowerCase();
 
-    let genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, genFetchOffset);
+    const genBudgetMs = remainingBudgetMs();
+    if (genBudgetMs <= 0 || options.signal?.aborted) {
+      abortedByBudget = true;
+      return;
+    }
+    let genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, genFetchOffset, { budgetMs: genBudgetMs });
     if (finalized || abortedByBudget || options.signal?.aborted) return;
     if (!genRes.ok) {
       if (isAuthExpiredResult(genRes)) {
@@ -712,6 +872,33 @@ export async function syncRemoteSessionUsage(
 
     let genRecords = Array.isArray(genRes.data) ? genRes.data : [];
     let genComplete = genRes.complete !== false;
+    const hitDuplicatePage = genRes.partialReason === 'duplicate_page';
+    // P1-16: When the remote language_server ignores generatorMetadataOffset and returns a duplicate page
+    // while resuming from genFetchOffset > 0, accepting those records at offset + i would mint fresh event_keys
+    // and double-count usage every 45s. Discard the duplicate replay and clear incomplete pagination.
+    if (hitDuplicatePage && genFetchOffset > 0) {
+      const stableReceipt: RemoteUsageSyncReceipt = {
+        source_id: remoteSourceId,
+        environment_id: environmentId,
+        cursor_offset: prevCursor,
+        step_offset: Math.max(prevStepOffset, stepCount),
+        last_modified_sec: Math.max(prevReceipt?.last_modified_sec ?? 0, lastModifiedSec),
+        step_count: Math.max(prevReceipt?.step_count ?? 0, stepCount),
+        committed_at: Math.max(nowSec, prevReceipt?.committed_at ?? 0),
+        ...(prevUnresolvedTsOffset !== undefined ? { unresolved_ts_offset: prevUnresolvedTsOffset } : {}),
+      };
+      trajectoriesScanned++;
+      scannedBatches.push({
+        sourceId: remoteSourceId,
+        isSideQuestion: sideQuestion,
+        hasForkCutoff: forkCutoff !== null,
+        parentCascadeIds,
+        events: [],
+        receipt: stableReceipt,
+        isComplete: true,
+      });
+      return;
+    }
     if (
       genFetchOffset > 0 &&
       prevReceipt &&
@@ -720,13 +907,14 @@ export async function syncRemoteSessionUsage(
       genRecords.length === 0 &&
       (stepCount < prevReceipt.step_count || lastModifiedSec > prevReceipt.last_modified_sec)
     ) {
-      if (Date.now() >= deadlineAt) {
+      const retryBudgetMs = remainingBudgetMs();
+      if (retryBudgetMs <= 0 || options.signal?.aborted) {
         abortedByBudget = true;
         return;
       }
       genFetchOffset = 0;
       rescannedFromZero = true;
-      genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, 0);
+      genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, 0, { budgetMs: retryBudgetMs });
       if (finalized || abortedByBudget || options.signal?.aborted) return;
       if (!genRes.ok) {
         if (isAuthExpiredResult(genRes)) {
@@ -762,11 +950,21 @@ export async function syncRemoteSessionUsage(
 
     let steps: RemoteStepRecord[] = [];
     let minReferencedStepIdx: number | undefined;
-    let hasIncludedGenRecords = false;
+    let needsStepsForMetadata = false;
     for (let i = 0; i < genRecords.length; i++) {
       if (excludedByForkCutoff.has(i)) continue;
-      hasIncludedGenRecords = true;
       const rec = genRecords[i]!;
+      if (!hasPositiveUsageTokens(rec)) continue;
+      const inlineTs = extractGenRecordTimestampSeconds(rec);
+      const hasValidInlineTs =
+        inlineTs !== null &&
+        Number.isFinite(inlineTs) &&
+        Math.floor(inlineTs) >= MIN_VALID_UNIX_SECONDS &&
+        Math.floor(inlineTs) <= maxValidTs;
+      const hasInlineModel = hasInlineGenModelInfo(rec);
+      if (!hasValidInlineTs || !hasInlineModel) {
+        needsStepsForMetadata = true;
+      }
       if (!Array.isArray(rec.stepIndices)) continue;
       for (const sIdx of rec.stepIndices) {
         if (Number.isSafeInteger(sIdx) && sIdx >= 0) {
@@ -782,31 +980,41 @@ export async function syncRemoteSessionUsage(
         : Math.max(0, prevStepOffset - 1);
 
     let stepsComplete = true;
-    if (hasIncludedGenRecords) {
-      if (authExpired || abortedByBudget || options.signal?.aborted || Date.now() >= deadlineAt) {
-        if (Date.now() >= deadlineAt) abortedByBudget = true;
+    let stepsDegradedByBudget = false;
+    if (needsStepsForMetadata) {
+      if (authExpired || finalized || options.signal?.aborted) {
         return;
       }
-      const stepsRes = await target.rpcClient.getTrajectorySteps(summary.cascadeId, stepFetchOffset);
-      if (finalized || abortedByBudget || options.signal?.aborted) return;
-      if (!stepsRes.ok) {
-        if (isAuthExpiredResult(stepsRes)) {
-          authExpired = true;
-          firstError = firstError ?? 'auth_expired';
-        } else {
-          trajectoriesFailed++;
-          firstError = firstError ?? stepsRes.reason;
-        }
-        return;
-      }
-      if (stepsRes.authExpired) {
-        authExpired = true;
-        firstError = firstError ?? 'auth_expired';
-      }
-      if (stepsRes.complete === false) {
+      if (abortedByBudget || Date.now() >= deadlineAt) {
+        abortedByBudget = true;
         stepsComplete = false;
+        stepsDegradedByBudget = true;
+        firstError = firstError ?? 'aborted_by_budget';
+      } else {
+        const stepsBudgetMs = remainingBudgetMs();
+        const stepsRes = await target.rpcClient.getTrajectorySteps(summary.cascadeId, stepFetchOffset, undefined, { budgetMs: stepsBudgetMs });
+        if (finalized || options.signal?.aborted) return;
+        if (!stepsRes.ok) {
+          if (isAuthExpiredResult(stepsRes)) {
+            authExpired = true;
+            firstError = firstError ?? 'auth_expired';
+            return;
+          }
+          // 步骤拉取超时或瞬时失败时降级保留已拉回的 genRecords，
+          // 交由下方 unresolved_ts_offset + incomplete 机制在后续轮次自动回补精确时间戳。
+          stepsComplete = false;
+          firstError = firstError ?? stepsRes.reason ?? 'rpc_error';
+        } else {
+          if (stepsRes.authExpired) {
+            authExpired = true;
+            firstError = firstError ?? 'auth_expired';
+          }
+          if (stepsRes.complete === false) {
+            stepsComplete = false;
+          }
+          steps = Array.isArray(stepsRes.data) ? stepsRes.data : [];
+        }
       }
-      steps = Array.isArray(stepsRes.data) ? stepsRes.data : [];
     }
 
     const stepsByIdx = new Map<number, RemoteStepRecord>();
@@ -844,6 +1052,13 @@ export async function syncRemoteSessionUsage(
     }
 
     const localEvents: RemoteGenerationEvent[] = [];
+    const remoteTurnAttribution: Array<{
+      event: RemoteGenerationEvent;
+      stepIndices?: number[];
+      executionId?: string;
+    }> = [];
+    const remoteGenDurByStepIdx = new Map<number, TurnGenerationDurationHint>();
+    const remoteGenDurByExecId = new Map<string, TurnGenerationDurationHint>();
     for (let i = 0; i < genRecords.length; i++) {
       if (excludedByForkCutoff.has(i)) continue;
       const rec = genRecords[i]!;
@@ -859,11 +1074,14 @@ export async function syncRemoteSessionUsage(
 
       const genIdx = genFetchOffset + i;
       const linkedStep = resolveLinkedStep(rec, stepsByIdx, stepsByExecId);
-      const isLatestRecord = genComplete && i === genRecords.length - 1;
-      const rawTs =
-        extractGenRecordTimestampSeconds(rec) ??
-        extractStepTimestampSeconds(linkedStep) ??
-        (isLatestRecord && lastModifiedSec > 0 ? lastModifiedSec : null);
+      // P0-04: Only trust verified generation or linked-step timestamps.
+      // Never synthesize a request timestamp from trajectory summary lastModifiedTime,
+      // which drifts on later edits/title updates and bypasses unresolved_ts_offset backfill.
+      const genTs = extractGenRecordTimestampSeconds(rec);
+      const stepTsInfo = genTs === null ? extractStepTimestampWithKind(linkedStep) : null;
+      const rawTs = genTs ?? stepTsInfo?.seconds ?? null;
+      const timestampKind: 'start' | 'end' | undefined =
+        genTs !== null ? 'start' : stepTsInfo?.kind;
       let tsSec = rawTs !== null && Number.isFinite(rawTs) ? Math.floor(rawTs) : 0;
       if (tsSec < MIN_VALID_UNIX_SECONDS || tsSec > maxValidTs) {
         tsSec = 0;
@@ -874,7 +1092,7 @@ export async function syncRemoteSessionUsage(
       const { model, thinkingEffort } = resolveEventModelInfo(rec, linkedStep, summary, siblingModelIds);
       const ttftSeconds = normalizeRemoteDurationSeconds(rec.timeToFirstToken);
       const streamingDurationSeconds = normalizeRemoteDurationSeconds(rec.streamingDuration);
-      const eventKey = buildRemoteEventKey(remoteSourceId, genIdx, executionId);
+      const eventKey = buildRemoteEventKey(remoteSourceId, genIdx, executionId, environmentId);
 
       let attribution: RemoteAttributionResult;
       if (observationStore) {
@@ -890,7 +1108,7 @@ export async function syncRemoteSessionUsage(
         attribution = { account_confidence: 'unknown' };
       }
 
-      localEvents.push({
+      const remoteEvent: RemoteGenerationEvent = {
         event_key: eventKey,
         source_id: remoteSourceId,
         source_observed_at: nowMs,
@@ -904,6 +1122,7 @@ export async function syncRemoteSessionUsage(
         ...(cacheWriteTokens > 0 ? { cache_write_tokens: cacheWriteTokens } : {}),
         total_tokens: totalTokens,
         timestamp_seconds: tsSec,
+        ...(tsSec > 0 && timestampKind ? { timestamp_kind: timestampKind } : {}),
         ...(streamingDurationSeconds !== undefined ? { streaming_duration_seconds: streamingDurationSeconds } : {}),
         ...(ttftSeconds !== undefined ? { ttft_seconds: ttftSeconds } : {}),
         ...(attribution.account_id ? { account_id: attribution.account_id } : {}),
@@ -914,21 +1133,96 @@ export async function syncRemoteSessionUsage(
         environment_label: hostLabel,
         trajectory_id: trajectoryId || summary.cascadeId,
         ...(executionId ? { execution: executionId } : {}),
+      };
+      localEvents.push(remoteEvent);
+      remoteTurnAttribution.push({
+        event: remoteEvent,
+        stepIndices: Array.isArray(rec.stepIndices) ? rec.stepIndices : undefined,
+        executionId,
       });
+      if (ttftSeconds !== undefined || streamingDurationSeconds !== undefined) {
+        const hint: TurnGenerationDurationHint = {
+          ...(ttftSeconds !== undefined ? { ttftSeconds } : {}),
+          ...(streamingDurationSeconds !== undefined ? { streamingDurationSeconds } : {}),
+        };
+        if (Array.isArray(rec.stepIndices)) {
+          for (const sIdx of rec.stepIndices) {
+            if (!remoteGenDurByStepIdx.has(sIdx)) remoteGenDurByStepIdx.set(sIdx, hint);
+          }
+        }
+        if (executionId) {
+          const execKey = executionId.toLowerCase();
+          if (!remoteGenDurByExecId.has(execKey)) remoteGenDurByExecId.set(execKey, hint);
+        }
+      }
     }
 
-    if (finalized || abortedByBudget || options.signal?.aborted) return;
+    if (steps.length > 0 && remoteTurnAttribution.length > 0) {
+      const normalizedRemoteSteps: NormalizedTurnStep[] = [];
+      for (const step of steps) {
+        if (!Number.isSafeInteger(step.idx) || step.idx < 0) continue;
+        const stepType = mapCortexStepTypeToNumeric(step.type);
+        const status = mapCortexStepStatusToNumeric(step.status);
+        const createdSec = parseConnectTimestampSeconds(step.metadata?.createdAt);
+        const startedSec = parseConnectTimestampSeconds(step.metadata?.startedAt);
+        const finishedSec = parseConnectTimestampSeconds(step.metadata?.finishedGeneratingAt);
+        const completedSec = parseConnectTimestampSeconds(step.metadata?.completedAt);
+        let startSec: number | null;
+        let endSec: number | null;
+        if (stepType === MODEL_STEP_TYPE) {
+          startSec = createdSec ?? startedSec;
+          endSec = finishedSec ?? completedSec;
+        } else {
+          endSec = completedSec ?? finishedSec;
+          if (
+            startedSec !== null &&
+            (createdSec === null || startedSec >= createdSec) &&
+            (endSec === null || startedSec <= endSec)
+          ) {
+            startSec = startedSec;
+          } else {
+            startSec = createdSec ?? startedSec;
+          }
+        }
+        normalizedRemoteSteps.push({
+          idx: step.idx,
+          stepType,
+          status: status > 0 ? status : 3,
+          startSec,
+          endSec,
+          ...(typeof step.metadata?.toolCallName === 'string' && step.metadata.toolCallName.trim()
+            ? { toolCallName: step.metadata.toolCallName.trim() }
+            : {}),
+          ...(typeof step.metadata?.executionId === 'string' && step.metadata.executionId.trim()
+            ? { executionId: step.metadata.executionId.trim() }
+            : {}),
+        });
+      }
+      const remoteTurnLookup = computeTurnTasksFromSteps(normalizedRemoteSteps, {
+        ...(forkCutoff ? { minStepIdxExclusive: forkCutoff.forkStepIndex } : {}),
+        genDurationsByStepIdx: remoteGenDurByStepIdx,
+        genDurationsByExecId: remoteGenDurByExecId,
+      });
+      for (const item of remoteTurnAttribution) {
+        const matched = remoteTurnLookup.resolveForGeneration(item.stepIndices, item.executionId);
+        if (matched) {
+          item.event.turn_index = matched.turnIndex;
+          item.event.turn_active_seconds = matched.activeSeconds;
+          item.event.turn_tool_calls = matched.toolCalls;
+        }
+      }
+    }
+
+    if (finalized || (abortedByBudget && !stepsDegradedByBudget) || options.signal?.aborted) return;
 
     const isComplete = genComplete && stepsComplete && !genRes.authExpired;
     let firstUnresolvedTsGenIdx: number | undefined;
-    if (!stepsComplete) {
-      for (const ev of localEvents) {
-        if (ev.timestamp_seconds <= 0) {
-          firstUnresolvedTsGenIdx =
-            firstUnresolvedTsGenIdx === undefined
-              ? ev.generation_index
-              : Math.min(firstUnresolvedTsGenIdx, ev.generation_index);
-        }
+    for (const ev of localEvents) {
+      if (ev.timestamp_seconds <= 0) {
+        firstUnresolvedTsGenIdx =
+          firstUnresolvedTsGenIdx === undefined
+            ? ev.generation_index
+            : Math.min(firstUnresolvedTsGenIdx, ev.generation_index);
       }
     }
     const confirmedGenEnd =
@@ -936,9 +1230,35 @@ export async function syncRemoteSessionUsage(
         ? genRes.nextOffset
         : genFetchOffset + genRecords.length;
     const boundedGenEnd =
-      firstUnresolvedTsGenIdx !== undefined
+      !stepsComplete && firstUnresolvedTsGenIdx !== undefined
         ? Math.min(confirmedGenEnd, firstUnresolvedTsGenIdx)
         : confirmedGenEnd;
+    // R2-P1-04: When running a bounded backfill pass over older history on an already-caught-up
+    // trajectory, hitting the page limit before reaching prevCursor must not regress the trajectory
+    // back into an endless `incomplete` loop.
+    const backfillStoppedBeforeHead = isBoundedHistoricalBackfill && !genComplete && confirmedGenEnd < prevCursor;
+    const effectiveIncomplete = !isComplete && !backfillStoppedBeforeHead;
+    const nextUnresolvedTsOffset = (() => {
+      if (firstUnresolvedTsGenIdx !== undefined) {
+        return prevUnresolvedTsOffset !== undefined && genFetchOffset > prevUnresolvedTsOffset
+          ? Math.min(prevUnresolvedTsOffset, firstUnresolvedTsGenIdx)
+          : firstUnresolvedTsGenIdx;
+      }
+      if (prevUnresolvedTsOffset !== undefined && genFetchOffset > prevUnresolvedTsOffset) {
+        return prevUnresolvedTsOffset;
+      }
+      // If a bounded backfill resolved every record in [genFetchOffset, confirmedGenEnd) but stopped
+      // before prevCursor due to page limit, advance the backfill bookmark to confirmedGenEnd.
+      if (backfillStoppedBeforeHead && prevUnresolvedTsOffset !== undefined) {
+        return confirmedGenEnd;
+      }
+      return undefined;
+    })();
+    if (nextUnresolvedTsOffset === undefined) {
+      lastUnresolvedBackfillAttemptSecBySource.delete(backfillClockKey);
+    } else if (shouldBackfillUnresolved || prevUnresolvedTsOffset === undefined) {
+      recordUnresolvedBackfillAttempt(backfillClockKey, nowSec);
+    }
     const resetWatermarkOnShortened = rescannedFromZero && isComplete;
     const nextCursorOffset = resetWatermarkOnShortened
       ? boundedGenEnd
@@ -955,19 +1275,22 @@ export async function syncRemoteSessionUsage(
       step_offset: nextStepOffset,
       last_modified_sec: resetWatermarkOnShortened
         ? (lastModifiedSec > 0 ? lastModifiedSec : (prevReceipt?.last_modified_sec ?? 0))
-        : isComplete
+        : (!effectiveIncomplete || hitDuplicatePage)
           ? Math.max(prevReceipt?.last_modified_sec ?? 0, lastModifiedSec)
           : (prevReceipt?.last_modified_sec ?? 0),
       step_count: resetWatermarkOnShortened
         ? stepCount
-        : isComplete
+        : (!effectiveIncomplete || hitDuplicatePage)
           ? Math.max(prevReceipt?.step_count ?? 0, stepCount)
           : (prevReceipt?.step_count ?? 0),
-      committed_at: nowSec,
-      ...(isComplete ? {} : { incomplete: true }),
+      committed_at: resetWatermarkOnShortened
+        ? Math.max(nowSec, (prevReceipt?.committed_at ?? 0) + 1)
+        : Math.max(nowSec, prevReceipt?.committed_at ?? 0),
+      ...(effectiveIncomplete && !hitDuplicatePage ? { incomplete: true } : {}),
+      ...(nextUnresolvedTsOffset !== undefined ? { unresolved_ts_offset: nextUnresolvedTsOffset } : {}),
     };
 
-    if (!isComplete) {
+    if (effectiveIncomplete) {
       trajectoriesFailed++;
       firstError = firstError ?? genRes.partialReason ?? 'incomplete_pagination';
     } else {
@@ -1016,11 +1339,12 @@ export async function syncRemoteSessionUsage(
 
     for (const [parentCidLower, parentCid] of pendingParentCascadeIds) {
       if (authExpired || abortedByBudget || finalized) break;
-      if (options.signal?.aborted || Date.now() >= deadlineAt) {
+      const parentBudgetMs = remainingBudgetMs();
+      if (options.signal?.aborted || parentBudgetMs <= 0) {
         abortedByBudget = true;
         break;
       }
-      const parentGenRes = await target.rpcClient.getGeneratorMetadata(parentCid, 0);
+      const parentGenRes = await target.rpcClient.getGeneratorMetadata(parentCid, 0, { budgetMs: parentBudgetMs });
       if (finalized || abortedByBudget || options.signal?.aborted) break;
       if (!parentGenRes.ok) {
         if (isAuthExpiredResult(parentGenRes)) {
@@ -1204,6 +1528,20 @@ export class RemoteUsageSyncCoordinator {
   private readonly lastIdentityVerifiedAtByEnv = new Map<string, number>();
   private readonly knownExecutionIdsByEnv = new Map<string, Set<string>>();
   private readonly orphanParentNotFoundCountsByEnv = new Map<string, Map<string, number>>();
+  private static readonly MAX_TRACKED_ENV_MAPS = 64;
+
+  private pruneBoundedEnvMaps(): void {
+    const pruneMap = <V>(map: Map<string, V>) => {
+      while (map.size > RemoteUsageSyncCoordinator.MAX_TRACKED_ENV_MAPS) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+      }
+    };
+    pruneMap(this.lastIdentityVerifiedAtByEnv);
+    pruneMap(this.knownExecutionIdsByEnv);
+    pruneMap(this.orphanParentNotFoundCountsByEnv);
+  }
   private inFlight?: Promise<RemoteSyncRoundResult>;
   private revision = 0;
   private stopped = false;
@@ -1258,6 +1596,10 @@ export class RemoteUsageSyncCoordinator {
       ? hostLabelOrEnvId
       : buildRemoteEnvironmentId(hostLabelOrEnvId);
     this.observationStore.markDisconnected(envId, disconnectedAtSec);
+    this.lastIdentityVerifiedAtByEnv.delete(envId);
+    this.knownExecutionIdsByEnv.delete(envId);
+    this.orphanParentNotFoundCountsByEnv.delete(envId);
+    this.pruneBoundedEnvMaps();
   }
 
   /**
@@ -1344,16 +1686,43 @@ export class RemoteUsageSyncCoordinator {
     const rawTargets = this.getTargets();
     const stateRank = (s?: RemoteRpcTargetLike['state']) =>
       s === 'connected' || s === undefined ? 3 : s === 'unverified' ? 2 : s === 'auth_expired' ? 1 : 0;
-    const dedupByEnv = new Map<string, RemoteRpcTargetLike>();
+    const dedupByTargetKey = new Map<
+      string,
+      RemoteRpcTargetLike & { hasVerifiedEnvIdentity: boolean }
+    >();
     for (const target of rawTargets) {
       const hostLabel = cleanHostLabel(target.hostLabel) || 'ssh-host';
-      const envId = target.environmentId || buildRemoteEnvironmentId(hostLabel);
-      const existing = dedupByEnv.get(envId);
+      const explicitEnvId = target.environmentId?.trim() || '';
+      const cleanMachineId = target.machineId?.trim() || '';
+      const hasVerifiedEnvIdentity = Boolean(explicitEnvId || cleanMachineId);
+      const rawEnvId =
+        explicitEnvId ||
+        (cleanMachineId
+          ? buildRemoteEnvironmentId(hostLabel, cleanMachineId)
+          : isGenericRemoteHostLabel(target.hostLabel) && target.remoteKey
+            ? buildRemoteEnvironmentId(hostLabel, `conn:${target.remoteKey}`)
+            : buildRemoteEnvironmentId(hostLabel));
+      const targetKey = explicitEnvId || (cleanMachineId ? rawEnvId : target.remoteKey?.trim() || target.origin?.trim() || rawEnvId);
+      const existing = dedupByTargetKey.get(targetKey);
       if (!existing || stateRank(target.state) > stateRank(existing.state)) {
-        dedupByEnv.set(envId, { ...target, hostLabel, environmentId: envId });
+        dedupByTargetKey.set(targetKey, { ...target, hostLabel, environmentId: rawEnvId, hasVerifiedEnvIdentity });
       }
     }
-    const targets = [...dedupByEnv.values()];
+    const envTargetCounts = new Map<string, number>();
+    for (const target of dedupByTargetKey.values()) {
+      const envId = target.environmentId!;
+      envTargetCounts.set(envId, (envTargetCounts.get(envId) ?? 0) + 1);
+    }
+    const targets = [...dedupByTargetKey.values()].map(({ hasVerifiedEnvIdentity, ...target }) => {
+      const envId = target.environmentId!;
+      if (!hasVerifiedEnvIdentity && (envTargetCounts.get(envId) ?? 0) > 1 && target.remoteKey) {
+        return {
+          ...target,
+          environmentId: buildRemoteEnvironmentId(target.hostLabel || 'ssh-host', `conn:${target.remoteKey}`),
+        };
+      }
+      return target;
+    });
     if (targets.length === 0) {
       return {
         ok: true,
@@ -1367,7 +1736,9 @@ export class RemoteUsageSyncCoordinator {
       };
     }
 
-    const existingReceipts = this.ledger ? await this.ledger.receipts() : {};
+    const existingReceipts = this.ledger
+      ? await (this.ledger as { receipts: (opts?: { scopedByEnvironment?: boolean }) => Promise<Record<string, RemoteUsageSyncReceipt>> }).receipts({ scopedByEnvironment: true })
+      : {};
     const receiptsSnapshot: Readonly<Record<string, RemoteUsageSyncReceipt>> = { ...existingReceipts };
     const results: SyncRemoteSessionUsageResult[] = new Array(targets.length);
     const workerCount = Math.min(this.targetConcurrency, targets.length);
@@ -1430,8 +1801,8 @@ export class RemoteUsageSyncCoordinator {
       })
     );
 
-    const eventsByKey = new Map<string, RemoteGenerationEvent>();
-    const receiptsBySourceId = new Map<string, RemoteUsageSyncReceipt>();
+    const eventBucketsByKey = new Map<string, RemoteGenerationEvent[]>();
+    const receiptsByEnvSource = new Map<string, RemoteUsageSyncReceipt>();
     const authExpiredTargets: string[] = [];
     const errors: string[] = [];
     let abortedByBudget = false;
@@ -1448,15 +1819,46 @@ export class RemoteUsageSyncCoordinator {
         errors.push(`${res.hostLabel}: ${res.error}`);
       }
       for (const ev of res.events) {
-        eventsByKey.set(ev.event_key, ev);
+        const bucket = eventBucketsByKey.get(ev.event_key);
+        if (!bucket) {
+          eventBucketsByKey.set(ev.event_key, [ev]);
+          continue;
+        }
+        // 在批内仅对兼容事件（如同机多 SSH 别名重复观测）做去重合并；
+        // 对不兼容的跨环境冲突事件保留原始逻辑 event_key，统一交由账本层按既有实体顺序无关归并。
+        const compatIdx = bucket.findIndex((prev) => areSameKeyEventsCompatible(prev, ev));
+        if (compatIdx >= 0) {
+          const prev = bucket[compatIdx]!;
+          const prevObs = prev.source_observed_at ?? 0;
+          const nextObs = ev.source_observed_at ?? 0;
+          if (nextObs >= prevObs) {
+            bucket[compatIdx] = ev;
+          }
+        } else {
+          bucket.push(ev);
+        }
       }
       for (const receipt of res.receipts) {
-        receiptsBySourceId.set(receipt.source_id, receipt);
+        const receiptKey = `${receipt.environment_id}::${receipt.source_id}`;
+        const prev = receiptsByEnvSource.get(receiptKey);
+        if (
+          !prev ||
+          receipt.committed_at > prev.committed_at ||
+          (receipt.committed_at === prev.committed_at && (
+            receipt.cursor_offset > prev.cursor_offset ||
+            (receipt.cursor_offset === prev.cursor_offset && Number(Boolean(receipt.incomplete)) < Number(Boolean(prev.incomplete)))
+          ))
+        ) {
+          receiptsByEnvSource.set(receiptKey, receipt);
+        }
       }
     }
 
-    const allEvents = [...eventsByKey.values()];
-    const allReceipts = [...receiptsBySourceId.values()];
+    const allEvents: RemoteGenerationEvent[] = [];
+    for (const bucket of eventBucketsByKey.values()) {
+      for (const ev of bucket) allEvents.push(ev);
+    }
+    const allReceipts = [...receiptsByEnvSource.values()];
 
     if (this.ledger && (allEvents.length > 0 || allReceipts.length > 0)) {
       const billingPrices = this.getBillingPrices ? await this.getBillingPrices() : undefined;

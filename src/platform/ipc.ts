@@ -174,9 +174,17 @@ export async function readIpcSession(stateDir: string): Promise<WindowsIpcSessio
     throw new Error(bt('main.socket_mismatch'));
   }
 
+  let raw: string;
+  try {
+    raw = await readFile(targetPath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await readFile(targetPath, 'utf8'));
+    parsed = JSON.parse(raw);
   } catch {
     return null;
   }
@@ -220,13 +228,22 @@ export async function cleanupIpcSession(stateDir: string, expectedPid?: number):
   if (!info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser(info)) return;
 
   if (expectedPid !== undefined) {
+    let raw: string;
     try {
-      const parsed = JSON.parse(await readFile(targetPath, 'utf8')) as { pid?: unknown };
+      raw = await readFile(targetPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      // Transient/real I/O read failure — keep the session file intact so we never delete
+      // an active newer instance's descriptor while ownership cannot be verified.
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw) as { pid?: unknown };
       if (typeof parsed?.pid === 'number' && parsed.pid !== expectedPid) {
         return;
       }
     } catch {
-      // Corrupt/stale file — safe to remove below
+      // Confirmed unreadable/corrupt JSON — safe to remove below
     }
   }
   await unlinkWithRetry(targetPath).catch(() => {});
@@ -340,6 +357,8 @@ export async function resolveClientIpcTarget(
     helperPath?: string;
     resolveHelperPathImpl?: (overridePath?: string) => string | null;
     verifyPipeServerImpl?: typeof verifyPipeServer;
+    /** Skip the pre-connect probe when the caller verifies peer identity on the same duplex pipe handle. */
+    deferPipeVerification?: boolean;
   } = {},
 ): Promise<ClientIpcTarget | null> {
   const platform = options.platform ?? process.platform;
@@ -357,7 +376,10 @@ export async function resolveClientIpcTarget(
     if (!identity || !identity.sameUserSid || identity.serverPid !== session.pid) {
       throw new Error(bt('main.socket_mismatch'));
     }
-  } else if (process.platform === 'win32' || options.resolveHelperPathImpl || options.verifyPipeServerImpl) {
+  } else if (
+    !options.deferPipeVerification &&
+    (process.platform === 'win32' || options.resolveHelperPathImpl || options.verifyPipeServerImpl)
+  ) {
     const resolveHelper = options.resolveHelperPathImpl ?? resolveWin32HelperPath;
     const verifyPipe = options.verifyPipeServerImpl ?? verifyPipeServer;
     const helperPath = resolveHelper(options.helperPath);

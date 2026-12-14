@@ -1329,7 +1329,7 @@ final class AccountsPage: NSObject {
         )
 
         let quotaContract = QuotaPresentation.contract(host.rawSession)
-        let hasQuotaGroups = !(quotaContract.coreGroups.isEmpty && quotaContract.standaloneGroups.isEmpty)
+        let hasQuotaGroups = quotaContract.hasReportedQuota
         let summaryText = Self.formatCollapsedQuotaSummary(quotaContract)
         if card.collapsedSummaryLabel.stringValue != summaryText {
             card.collapsedSummaryLabel.stringValue = summaryText
@@ -2125,7 +2125,7 @@ final class AccountsPage: NSObject {
     var addAccountSheet: AddAccountSheet?
     @objc func addAccount() {
         guard let window = app.window, window.activeSheetWindow == nil else { return }
-        let sheet = AddAccountSheet(app: app, accountCount: accounts.count) { [weak app = self.app] in app?.accountsPage?.fetch(); app?.refresh() }
+        let sheet = AddAccountSheet(app: app, accountCount: accounts.count, accounts: accounts) { [weak app = self.app] in app?.accountsPage?.fetch(); app?.refresh() }
         addAccountSheet = sheet
         sheet.show(in: window) { [weak self] in self?.addAccountSheet = nil }
     }
@@ -2161,7 +2161,8 @@ final class AccountsPage: NSObject {
                 self.rollbackButton.isEnabled = true
                 switch response {
                 case .success(let value):
-                    self.app.showMessage(value["message"] as? String ?? L10n.t("accounts.rollback.restored"))
+                    let isPartial = (value["partial"] as? Bool == true) || ((value["cliPending"] as? Int ?? 0) > 0) || ((value["cliExternalConflicts"] as? Int ?? 0) > 0)
+                    self.app.showMessage(value["message"] as? String ?? L10n.t("accounts.rollback.restored"), error: isPartial)
                     self.fetch()
                     self.app.refresh()
                 case .failure(let error):
@@ -2369,8 +2370,19 @@ final class AccountsPage: NSObject {
                 guard let self else { return }
                 self.deletingAccountIds.remove(id)
                 switch res {
-                case .success:
-                    self.app.showMessage(L10n.t("accounts.delete.success"))
+                case .success(let payload):
+                    let purge = payload["recoveryPurge"] as? [String: Any]
+                    let purgePending = (purge?["pending"] as? Bool == true) || ((purge?["status"] as? String) == "pending")
+                    if purgePending {
+                        let pendingMsg = (purge?["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                            ?? L10n.t(
+                                "accounts.delete.success_recovery_pending",
+                                fallback: "账号已删除，关联恢复材料待清理（将在重启或恢复完成后自动重试）"
+                            )
+                        self.app.showMessage(pendingMsg, error: true)
+                    } else {
+                        self.app.showMessage(L10n.t("accounts.delete.success"))
+                    }
                     self.fetch()
                     self.app.refresh()
                 case .failure(let error):

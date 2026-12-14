@@ -72,7 +72,7 @@ import type { SyncReceipt } from './usage-types.js';
 import { atomicJson, readOptionalJson, sanitizeError } from './files.js';
 import { discover } from './discovery.js';
 import { Tasks } from './tasks.js';
-import { acquireProcessLease, type ProcessLease } from './process-lock.js';
+import { acquireProcessLease, withProcessLease, type ProcessLease } from './process-lock.js';
 import { createHash } from 'node:crypto';
 import { IdempotencyStore, canonicalPayload } from './ipc-idempotency.js';
 export { canonicalPayload } from './ipc-idempotency.js';
@@ -84,6 +84,12 @@ import {
   checkLatestGitHubRelease,
   type ReleaseUpdateCheckResult,
 } from './release-update-checker.js';
+import {
+  ReleaseUpdateDownloader,
+  parseSha256SidecarText,
+  resolveWindowsUpdateCacheDir,
+  type ReleaseUpdateDownloadStatus,
+} from './release-update-downloader.js';
 import { sendIpcRequestToEndpoint, request } from './ipc/client.js';
 import {
   resolveUnsavedLiveSubscriptionTier,
@@ -105,6 +111,9 @@ export {
   GITHUB_LATEST_RELEASE_URL,
   GITHUB_RELEASES_PAGE_URL,
   checkLatestGitHubRelease,
+  ReleaseUpdateDownloader,
+  parseSha256SidecarText,
+  resolveWindowsUpdateCacheDir,
   sendIpcRequestToEndpoint,
   request,
   resolveUnsavedLiveSubscriptionTier,
@@ -112,7 +121,12 @@ export {
   buildDashboardAggregate,
   detectActivePbConversationWrite,
 };
-export type { ReleaseUpdateCheckResult, DashboardAggregateDeps, DashboardAggregate };
+export type {
+  ReleaseUpdateCheckResult,
+  ReleaseUpdateDownloadStatus,
+  DashboardAggregateDeps,
+  DashboardAggregate,
+};
 import {
   cleanupIpcEndpoint,
   cleanupIpcSession,
@@ -146,11 +160,12 @@ async function run() {
     }
   }
   const args = process.argv.slice(2);
-  const option = (name: string, fallback?: string) => cliOption(args, name, fallback);
+  const option = (name: string, fallback?: string) =>
+    fallback === undefined ? cliOption(args, name) : cliOption(args, name, fallback);
   const command = option('--command');
   if (command) { console.log(JSON.stringify(await request(command))); return; }
   if (args.includes('--heal')) throw new Error(bt('main.heal_unsupported'));
-  const stateDir = resolve(option('--state-dir', defaultGravityBoxStateDir())!);
+  const stateDir = resolve(cliOption(args, '--state-dir', defaultGravityBoxStateDir()));
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   const stateInfo = await lstat(stateDir);
   if (!stateInfo.isDirectory() || stateInfo.isSymbolicLink() || !isOwnedByCurrentUser(stateInfo)) throw new Error(bt('main.state_dir_mismatch'));
@@ -175,6 +190,7 @@ async function run() {
   let configuredAutoPricingSync: unknown;
   let configuredAutoDictionarySync: unknown;
   let configuredWorkspaceRaw: Record<string, unknown> = {};
+  let configuredPrivacyMaskAccounts: unknown;
   try {
     const parsedCfg = JSON.parse(readFileSync(join(stateDir, 'config.json'), 'utf8'));
     configuredChannel = parsedCfg.applicationChannel;
@@ -215,6 +231,7 @@ async function run() {
         ? { wincExePath: parsedCfg.workspaceWincExePath }
         : {}),
     };
+    configuredPrivacyMaskAccounts = parsedCfg.privacyMaskAccounts;
   }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(bt('main.channel_config_unreadable')); }
   loadProxyConfigFromStateDir(stateDir);
@@ -228,24 +245,52 @@ async function run() {
   const explicitAppArg = option('--app');
   const explicitProfileArg = option('--profile');
   const requestedChannel = explicitChannelArg !== undefined ? applicationChannel(explicitChannelArg) : savedApplicationChannel(configuredChannel);
-  const initialInstallInfo = detectInstalledChannels(requestedChannel);
+  const hasExplicitAppAndProfile = Boolean(explicitAppArg && explicitProfileArg);
+  const explicitInstallState = hasExplicitAppAndProfile
+    ? { channels: [requestedChannel] as ApplicationChannel[], bothInstalled: false, effectiveChannel: requestedChannel }
+    : null;
   let channel: ApplicationChannel = (explicitChannelArg || explicitAppArg || explicitProfileArg)
     ? requestedChannel
-    : initialInstallInfo.effectiveChannel;
-  let selectedTarget = applicationTarget(channel);
-  let appPath = explicitAppArg ?? selectedTarget.appPath;
-  let profile = explicitProfileArg ?? selectedTarget.profile;
+    : detectInstalledChannels(requestedChannel).effectiveChannel;
+  let appPath: string;
+  let profile: string;
+  if (hasExplicitAppAndProfile) {
+    appPath = explicitAppArg!;
+    profile = explicitProfileArg!;
+  } else {
+    const selectedTarget = applicationTarget(channel);
+    appPath = explicitAppArg ?? selectedTarget.appPath;
+    profile = explicitProfileArg ?? selectedTarget.profile;
+  }
   let target: ApplicationTarget = applicationTarget(channel, undefined, { appPath, profile });
   let channelStateDir = stateDir;
   if (args.includes('--diagnose')) {
     const endpoint = await discover(appPath, profile);
     console.log(JSON.stringify(endpoint ? { found: true, pid: endpoint.pid, appVersion: endpoint.appVersion, legacyPatch: endpoint.legacyPatch, loopback: true } : { found: false })); return;
   }
+  const backendLease: ProcessLease = await acquireProcessLease(join(stateDir, 'backend.lock'), 0);
+  const earlySignalExit = () => { backendLease.releaseSync(); process.exit(0); };
+  process.once('exit', () => backendLease.releaseSync());
+  process.once('SIGTERM', earlySignalExit);
+  process.once('SIGINT', earlySignalExit);
+  let stopping = false;
+  let storeHandle: DictionaryStore | undefined;
+  let controllerHandle: Controller | undefined;
+  let tasksHandle: Tasks | undefined;
+  let serverHandle: ReturnType<typeof createServer> | undefined;
+  let cleanupIpcHandle: (() => Promise<void>) | undefined;
+  let pricingSyncScheduler: PricingSyncScheduler | undefined;
+  let dictionarySyncScheduler: DictionarySyncScheduler | undefined;
+  let quotaRefreshScheduler: QuotaRefreshScheduler | undefined;
+  let remoteEnvCoordinator: RemoteEnvCoordinator | undefined;
+  let accountLoginHandle: GoogleAccountLogin | undefined;
+  let usageManagerHandle: UsageStatsManager | undefined;
+  let liveSnapshotWriteChain = Promise.resolve();
+  try {
   const geminiDir = option('--gemini-dir', process.env.GRAVITYBOX_GEMINI_DIR || process.env.GEMINI_DIR || join(homedir(), '.gemini'))!;
   const cacheMaintenance = new CacheMaintenance(profile, isWindows() ? undefined : join(homedir(), '.Trash'), undefined, { stateDir: channelStateDir, geminiDir, appPath });
   const accountsManager = new AccountsManager(stateDir, { target });
   const liveIdeModelsPath = join(stateDir, 'live-ide-models.json');
-  let liveSnapshotWriteChain = Promise.resolve();
   let lastLiveSnapshotDedupKey = '';
   async function persistLiveIdeModelsIfPresent(live: Parameters<typeof sanitizeLiveIdeModelsSnapshot>[0]): Promise<void> {
     if (!live?.quota?.models?.length) return;
@@ -280,11 +325,17 @@ async function run() {
     }
     return live;
   }
-  const accountLogin = new GoogleAccountLogin((token, signal) => accountsManager.addAccountFromOAuth(token, signal));
+  const accountLogin = new GoogleAccountLogin((token, signal, beforeCommit) =>
+    accountsManager.addAccountFromOAuth(token, signal, globalThis.fetch, { beforeCommit })
+  );
+  accountLoginHandle = accountLogin;
   const homeDir = option('--home-dir', process.env.GRAVITYBOX_HOME_DIR || homedir())!;
   const appSupportDir = option('--app-support-dir', process.env.GRAVITYBOX_APP_SUPPORT_DIR || defaultAppSupportDir())!;
   const switchService = new AccountSwitchService(accountsManager, { stateDir, profile, channel, homeDir, geminiDir });
+  void switchService.drainPendingRecoveryPurges().catch(() => {});
+  void switchService.pruneExpiredRecovery().catch(() => {});
   const usageManager = new UsageStatsManager({ stateDir, geminiDir });
+  usageManagerHandle = usageManager;
   cacheMaintenance.setHooks({
     archiveDatabases: dbPaths => usageManager.archiveDatabasesBeforeClear(dbPaths),
     onMutated: () => usageManager.invalidateCache(),
@@ -340,10 +391,6 @@ async function run() {
       accountsManager,
     });
 
-  let pricingSyncScheduler: PricingSyncScheduler | undefined;
-  let dictionarySyncScheduler: DictionarySyncScheduler | undefined;
-  let quotaRefreshScheduler: QuotaRefreshScheduler | undefined;
-  let remoteEnvCoordinator: RemoteEnvCoordinator | undefined;
   const maybeScheduleAutoPricingSync = (
     reason: 'startup' | 'timer' | 'unpriced' | 'enabled' | 'proxy_updated',
     unpricedKeys?: string[],
@@ -378,8 +425,28 @@ async function run() {
       registerObservedModelsFromSource(snap.models);
     }
   })().catch(() => {});
-  const idempotencyStore = new IdempotencyStore();
-  let backendLease: ProcessLease | undefined;
+  const PERSISTABLE_IDEMPOTENCY_COMMANDS = new Set<string>([
+    'account_upsert',
+    'account_rename',
+    'account_reorder',
+    'account_delete',
+    'account_switch',
+    'account_switch_rollback',
+    'account_recovery_clear',
+    'account_import_json',
+    'account_import_local_scan',
+    'account_import_cockpit',
+    'auto_switch_set',
+    'language_set',
+    'translation_set',
+    'proxy_set',
+    'privacy_mask_set',
+    'maintenance_clear',
+    'maintenance_restore',
+  ]);
+  const idempotencyStore = new IdempotencyStore({
+    persistPath: join(stateDir, 'ipc-idempotency-cache.json'),
+  });
 
   function projectAccountForIpcNormalized(
     account: Parameters<typeof projectAccountNormalizedWithManager>[0],
@@ -410,28 +477,18 @@ async function run() {
     }
     return Boolean(!identity.activeEmailLower && account.id && identity.activeId === account.id);
   };
-  backendLease = await acquireProcessLease(join(stateDir, 'backend.lock'), 0);
-  const earlySignalExit = () => { backendLease?.releaseSync(); process.exit(0); };
-  process.once('exit', () => backendLease?.releaseSync());
-  process.once('SIGTERM', earlySignalExit);
-  process.once('SIGINT', earlySignalExit);
-  let stopping = false;
-  let storeHandle: DictionaryStore | undefined;
-  let controllerHandle: Controller | undefined;
-  let tasksHandle: Tasks | undefined;
-  let serverHandle: ReturnType<typeof createServer> | undefined;
-  let cleanupIpcHandle: (() => Promise<void>) | undefined;
-  try {
   // Preserve the original config once before migrating the retired channel.
   if (configuredChannel === 'insiders') {
     const configPath = join(stateDir, 'config.json');
-    const original = await readFile(configPath, 'utf8');
-    const document = JSON.parse(original);
-    if (document.applicationChannel === 'insiders') {
-      await writeFile(join(stateDir, 'config-before-stable-only.json'), original, { mode: 0o600, flag: 'wx' })
-        .catch(error => { if (error.code !== 'EEXIST') throw error; });
-      await atomicJson(configPath, { ...document, applicationChannel: 'stable' });
-    }
+    await withProcessLease(join(stateDir, 'config.json.lock'), async () => {
+      const original = await readFile(configPath, 'utf8');
+      const document = JSON.parse(original);
+      if (document.applicationChannel === 'insiders') {
+        await writeFile(join(stateDir, 'config-before-stable-only.json'), original, { mode: 0o600, flag: 'wx' })
+          .catch(error => { if (error.code !== 'EEXIST') throw error; });
+        await atomicJson(configPath, { ...document, applicationChannel: 'stable' });
+      }
+    }, { timeoutMs: 5000 });
   }
   if (isWindows()) {
     windowsIpcSession = await prepareWindowsIpcForListen(stateDir);
@@ -517,7 +574,11 @@ async function run() {
         );
         latestRemoteDictEntries = hydratedRemoteDict.entries;
         if (hydratedRemoteDict.entries && store.baseDir === baseDir) {
-          store.setInitialRemoteLayer(hydratedRemoteDict.entries);
+          if (store.isLoaded) {
+            await store.setRemoteLayer(hydratedRemoteDict.entries);
+          } else {
+            store.setInitialRemoteLayer(hydratedRemoteDict.entries);
+          }
         }
       })().catch((err) => {
         dictionaryFeedHydratePromise = null;
@@ -559,7 +620,7 @@ async function run() {
   const onStatus = (status: AssistantStatus) => {
     remoteEnvCoordinator?.syncRemoteTargetStateAndMaybeTriggerSync();
     const envSnapshot = buildUnifiedEnvironmentSnapshot();
-    const installState = detectInstalledChannels(channel);
+    const installState = explicitInstallState ?? detectInstalledChannels(channel);
     const oauthClientConfigured = Boolean(getGoogleClientId() && getGoogleClientSecret());
     const snapshot = {
       ...status,
@@ -627,31 +688,33 @@ async function run() {
       if (typeof patch.hudEnabled === 'boolean') hudEnabled = patch.hudEnabled;
       const configPath = join(stateDir, 'config.json');
       try {
-        const cfg = JSON.parse(await readFile(configPath, 'utf8'));
-        if (cfg && typeof cfg === 'object' && !Array.isArray(cfg) && (cfg.schema === undefined || cfg.schema === 2)) {
-          await atomicJson(configPath, {
-            ...cfg,
-            ...(typeof patch.hudEnabled === 'boolean' ? { hudEnabled } : {}),
-            ...(typeof patch.language === 'string' ? { appLanguage: patch.language } : {}),
-            ...(patch.workspacePrefs
-              ? {
-                  workspaceThreeColumnEnabled: patch.workspacePrefs.threeColumnEnabled,
-                  workspaceShowArchived: patch.workspacePrefs.showArchivedConversations,
-                  workspaceProjectSortOrder: patch.workspacePrefs.projectSortOrder,
-                  workspaceProseFontFamily: patch.workspacePrefs.proseFontFamily,
-                  workspaceCodeFontFamily: patch.workspacePrefs.codeFontFamily,
-                  workspaceFontSizePx: patch.workspacePrefs.fontSizePx,
-                  workspaceTerminalFontFamily: patch.workspacePrefs.terminalFontFamily,
-                  workspaceTerminalFontSizePx: patch.workspacePrefs.terminalFontSizePx,
-                  workspaceWincOpenEnabled: patch.workspacePrefs.wincOpenEnabled,
-                  workspaceWincExePath: patch.workspacePrefs.wincExePath,
-                }
-              : {}),
-            ...(persistTranslationPreference && typeof patch.translationEnabled === 'boolean'
-              ? { translationEnabled: patch.translationEnabled }
-              : {}),
-          });
-        }
+        await withProcessLease(join(stateDir, 'config.json.lock'), async () => {
+          const cfg = JSON.parse(await readFile(configPath, 'utf8'));
+          if (cfg && typeof cfg === 'object' && !Array.isArray(cfg) && (cfg.schema === undefined || cfg.schema === 2)) {
+            await atomicJson(configPath, {
+              ...cfg,
+              ...(typeof patch.hudEnabled === 'boolean' ? { hudEnabled } : {}),
+              ...(typeof patch.language === 'string' ? { appLanguage: patch.language } : {}),
+              ...(patch.workspacePrefs
+                ? {
+                    workspaceThreeColumnEnabled: patch.workspacePrefs.threeColumnEnabled,
+                    workspaceShowArchived: patch.workspacePrefs.showArchivedConversations,
+                    workspaceProjectSortOrder: patch.workspacePrefs.projectSortOrder,
+                    workspaceProseFontFamily: patch.workspacePrefs.proseFontFamily,
+                    workspaceCodeFontFamily: patch.workspacePrefs.codeFontFamily,
+                    workspaceFontSizePx: patch.workspacePrefs.fontSizePx,
+                    workspaceTerminalFontFamily: patch.workspacePrefs.terminalFontFamily,
+                    workspaceTerminalFontSizePx: patch.workspacePrefs.terminalFontSizePx,
+                    workspaceWincOpenEnabled: patch.workspacePrefs.wincOpenEnabled,
+                    workspaceWincExePath: patch.workspacePrefs.wincExePath,
+                  }
+                : {}),
+              ...(persistTranslationPreference && typeof patch.translationEnabled === 'boolean'
+                ? { translationEnabled: patch.translationEnabled }
+                : {}),
+            });
+          }
+        }, { timeoutMs: 5000 });
       } catch {}
     }
     await atomicJson(join(stateDir, 'runtime-preferences.json'), nextPrefs);
@@ -669,6 +732,7 @@ async function run() {
       await saveRuntimePreferences({ workspacePrefs });
       return { ...workspacePrefs };
     },
+    privacyMaskAccounts: configuredPrivacyMaskAccounts === true,
     appPath,
     profile,
     fixture,
@@ -684,7 +748,7 @@ async function run() {
     stateDir,
     getTargets: () => controller.getConnectedRemoteRpcTargets(),
     ledger: {
-      receipts: () => usageManager.getSyncReceipts(),
+      receipts: (opts?: { scopedByEnvironment?: boolean }) => usageManager.getSyncReceipts(opts),
       save: async (
         events: RemoteGenerationEvent[],
         options?: { billingPrices?: Record<string, unknown>; receipts?: RemoteUsageSyncReceipt[] }
@@ -700,6 +764,8 @@ async function run() {
     },
     resolveMatchedLocalAccountId: matchCachedAccountId,
     getBillingPrices: () => usageManager.getBillingPricingTable(),
+    perTargetBudgetMs: 15_000,
+    identityVerifyCooldownMs: 180_000,
     // 远端配额刷新统一交由首次探测、按配置周期的 maybeScheduleAutoQuotaRefresh 及手动刷新负责，
     // 避免每 45 秒一次的用量同步身份复核绕过刷新周期或在「仅手动」模式下后台拉取配额。
     includeQuotaInIdentityProbe: false,
@@ -781,7 +847,11 @@ async function run() {
       await controller.update(dictionary);
     }
   };
-  const applyLocalePreference = async (requested: string, resolved: ReturnType<typeof resolveLocale>) => {
+  const applyLocalePreference = async (
+    requested: string,
+    resolved: ReturnType<typeof resolveLocale>,
+    options?: { persistTranslationPreference?: boolean }
+  ) => {
     setActiveLocale(resolved);
     usageManager.invalidateCache();
     const nextDictInfo = await resolveDictionaryForLocale(baseDir, resolved);
@@ -802,7 +872,11 @@ async function run() {
         nextDictInfo.baseDir === baseDir ? latestRemoteDictEntries : null
       );
     }
-    await saveRuntimePreferences({ language: requested, translationEnabled: shouldTranslate });
+    await saveRuntimePreferences({
+      language: requested,
+      translationEnabled: shouldTranslate,
+      ...(options?.persistTranslationPreference ? { persistTranslationPreference: true } : {}),
+    });
     if (!shouldTranslate) cancelRunningDeepScan();
     await controller.setLocale(resolved, requested, {
       ...(store.isLoaded && store.current ? { dictionary: store.current } : {}),
@@ -941,6 +1015,7 @@ async function run() {
     setCachedLocalAccountSnapshot: snapshot => { remoteEnv.setCachedLocalAccountSnapshot(snapshot); },
     setCachedLocalUsageSyncedAtSec: sec => { remoteEnv.setCachedLocalUsageSyncedAtSec(sec); },
     getBackendLease: () => backendLease,
+    resolveInstalledChannels: () => explicitInstallState ?? detectInstalledChannels(channel),
     probeLiveCached: opts => probeLiveCached(opts),
     hasLocalOAuthClientConfigured: () => hasLocalOAuthClientConfigured(),
     resolveActiveIdentityForIpc: () => resolveActiveIdentityForIpc(),
@@ -956,12 +1031,12 @@ async function run() {
     syncActiveOfficialModelsToUsageManager: () => syncActiveOfficialModelsToUsageManager(),
     syncActiveAccountToUsageManager: forceSync => syncActiveAccountToUsageManager(forceSync),
     syncRemoteTargetStateAndMaybeTriggerSync: () => remoteEnv.syncRemoteTargetStateAndMaybeTriggerSync(),
-    runBoundedRemoteSyncForDemand: maxWaitMs => remoteEnv.runBoundedRemoteSyncForDemand(maxWaitMs),
+    runBoundedRemoteSyncForDemand: (maxWaitMs, signal) => remoteEnv.runBoundedRemoteSyncForDemand(maxWaitMs, signal),
     buildPricingCatalogPayload: () => buildPricingCatalogPayload(),
     startQuotaRefreshTask: opts => startQuotaRefreshTask(opts),
     recommendationPreview: (cfg, cached) => recommendationPreview(cfg, cached),
     saveRuntimePreferences: patch => saveRuntimePreferences(patch),
-    applyLocalePreference: (requested, resolved) => applyLocalePreference(requested, resolved),
+    applyLocalePreference: (requested, resolved, options) => applyLocalePreference(requested, resolved, options),
     ensureDictionaryReady: () => ensureDictionaryReady(),
     ensureDictionaryFeedHydrated: () => ensureDictionaryFeedHydrated(),
     setExplicitTranslationPreference: enabled => { explicitTranslationDisabled = !enabled; },
@@ -973,8 +1048,13 @@ async function run() {
     runShutdownCleanup: opts => runShutdownCleanup(opts),
   };
   const server = createServer(client => {
+    const connAbort = new AbortController();
+    const abortConnection = () => {
+      if (!connAbort.signal.aborted) connAbort.abort();
+    };
     // 首行请求接收前采用 10s 短超时；解析出合法指令后再切换至 120s 长操作超时
-    client.setTimeout(10_000, () => client.destroy());
+    client.setTimeout(10_000, () => { abortConnection(); client.destroy(); });
+    client.on('close', abortConnection);
     let input = ''; let received = 0; let handled = false; let parsed: any; let idempotencyToken: symbol | undefined;
     const reply = (value: unknown, onFlushed?: () => void) => {
       if (idempotencyToken !== undefined) {
@@ -984,7 +1064,8 @@ async function run() {
         if (value && typeof value === 'object' && (value as { ok?: unknown }).ok === false) {
           idempotencyStore.fail(key, value, token);
         } else {
-          idempotencyStore.complete(key, value, token);
+          const allowDiskPersist = typeof parsed?.command === 'string' && PERSISTABLE_IDEMPOTENCY_COMMANDS.has(parsed.command);
+          idempotencyStore.complete(key, value, token, { persist: allowDiskPersist });
         }
       }
       if (client.destroyed) {
@@ -996,7 +1077,7 @@ async function run() {
         : { ...(value as any), ...(parsed?.requestId !== undefined ? { requestId: parsed.requestId } : {}) };
       client.end(JSON.stringify(withId) + '\n', onFlushed);
     };
-    client.on('error', () => {});
+    client.on('error', abortConnection);
     const decoder = new StringDecoder('utf8');
     client.on('data', chunk => {
       if (handled) return;
@@ -1004,7 +1085,7 @@ async function run() {
       if (received > 4_000_000) { handled = true; reply({ ok: false, error: bt('main.request_too_large') }); return; }
       input += decoder.write(chunk);
       if (!input.includes('\n')) return; handled = true;
-      client.setTimeout(120_000, () => client.destroy());
+      client.setTimeout(120_000, () => { abortConnection(); client.destroy(); });
       try { parsed = JSON.parse(input.split('\n')[0]!); } catch { reply({ ok: false, error: bt('main.request_invalid_format') }); return; }
       if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)){reply({ok:false,error:bt('main.request_invalid_format')});return;}
       if (windowsIpcSession && !verifyIpcAuthToken(parsed.authToken, windowsIpcSession.authToken)) {
@@ -1031,9 +1112,21 @@ async function run() {
       else if (['pause', 'restore'].includes(command)) { cancelRunningDeepScan(); }
       // 只读及自管理锁的配额刷新命令直接并发响应，不阻塞在全局写锁 commandChain 队列后
       if (isConcurrentReadCommand(command, parsed)) {
+        const readCtx = { ...ipcCtx, signal: connAbort.signal };
         (async () => {
-          await dispatchConcurrentReadCommand(command, parsed, reply, ipcCtx);
-        })().catch(error => reply({ ok: false, error: sanitizeErrorMessage(error) }));
+          try {
+            const handledRead = await dispatchConcurrentReadCommand(command, parsed, reply, readCtx);
+            if (!handledRead) {
+              reply({ ok: false, error: bt('main.unknown_command') });
+            }
+          } catch (error) {
+            reply({ ok: false, error: sanitizeErrorMessage(error) });
+          } finally {
+            if (idempotencyToken !== undefined) {
+              reply({ ok: false, error: connAbort.signal.aborted ? 'aborted' : bt('main.request_timeout') });
+            }
+          }
+        })();
         return;
       }
       commandChain = commandChain.catch(() => {}).then(async () => {
@@ -1047,7 +1140,13 @@ async function run() {
           if (outcome === 'unhandled') throw new Error(bt('main.unknown_command'));
           await writeChain.catch(() => {}); await cacheChain.catch(() => {});
           reply({ ok: true, status: controller.snapshot() });
-        } catch (error) { reply({ ok: false, error: sanitizeErrorMessage(error) }); }
+        } catch (error) {
+          reply({ ok: false, error: sanitizeErrorMessage(error) });
+        } finally {
+          if (idempotencyToken !== undefined) {
+            reply({ ok: false, error: connAbort.signal.aborted ? 'aborted' : bt('main.request_timeout') });
+          }
+        }
       });
     });
   });
@@ -1056,6 +1155,7 @@ async function run() {
     usageManager,
     isStopping: () => stopping,
   });
+  usageManager.setOnAutoPricingSyncDue(() => maybeScheduleAutoPricingSync('timer'));
   pricingSyncScheduler.start();
   dictionarySyncScheduler = new DictionarySyncScheduler({
     dictionaryFeed,
@@ -1163,11 +1263,11 @@ async function run() {
     quotaRefreshScheduler?.dispose();
     remoteEnvCoordinator?.stopPeriodicSync();
     try { serverHandle?.close(); } catch {}
-    await accountLogin.close().catch(() => {});
+    await accountLoginHandle?.close().catch(() => {});
     await tasksHandle?.stop().catch(() => {});
     try { storeHandle?.close(); } catch {}
     await controllerHandle?.stop().catch(() => {});
-    await usageManager.shutdown().catch(() => {});
+    await usageManagerHandle?.shutdown().catch(() => {});
     await closeSqliteReadPool().catch(() => {});
     await liveSnapshotWriteChain.catch(() => {});
     if (cleanupIpcHandle) {
@@ -1175,7 +1275,7 @@ async function run() {
     } else if (windowsIpcSession) {
       await cleanupIpcSession(stateDir, process.pid).catch(() => {});
     }
-    await backendLease?.release().catch(() => {});
+    await backendLease.release().catch(() => {});
     throw error;
   }
 }

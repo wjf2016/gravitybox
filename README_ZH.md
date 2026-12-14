@@ -33,10 +33,10 @@
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-    <img src="assets/screenshots/macos/" alt="GravityBox 主控制台与常驻菜单栏浮窗" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/hero-dark.png" />
+    <img src="assets/screenshots/macos/hero.png" alt="GravityBox 主控制台与常驻菜单栏浮窗" width="100%" />
   </picture>
-  <sub><em>macOS 原生主控制台与菜单栏浮窗（Swift 6 / AppKit，跟随深浅色模式）— Windows x64 端提供功能对等的 Tauri 2 / React 控制台与系统托盘浮窗</em><br /><a href="#安装与平台">安装方式：Homebrew · Scoop · Releases ↓</a></sub>
+  <sub><em>macOS 原生六页主控制台与菜单栏浮窗（Swift 6 / AppKit，跟随深浅色模式）— Windows x64（Preview）提供覆盖共享核心能力的 Tauri 2 / React 控制台与系统托盘浮窗（配置 OAuth 客户端后另支持浏览器授权登录）</em><br /><a href="#安装与平台">安装方式：Homebrew · Scoop · Releases ↓</a></sub>
 </div>
 
 ---
@@ -45,7 +45,7 @@
 
 > **100% 本地运行 · 不做 API 反代 · 不篡改 `app.asar` · 不劫持 OAuth · 零遥测**
 
-**GravityBox** 是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发。
+**GravityBox** 是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **六页桌面主控制台**（总览、账号、用量、洞察、设置、关于）三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发（官方登录态仅在你主动确认切号时按事务写入）。
 
 ### 为什么选择零侵入方案
 
@@ -90,7 +90,7 @@
     </tr>
     <tr>
       <td><b>零改包汉化</b></td>
-      <td>独立 <b>「Antigravity 界面汉化」</b> 开关与显示语言解耦，运行时零重启切换（内置 <code>2.23.0</code>–<code>2.38.0</code> 已验证词典，可选纯数据词典热同步），不改写 <code>app.asar</code>；关闭后自动进入零词典纯 HUD 轻量模式，检测到官方原生中文时亦自动避让，对话正文、提示词、代码块、Diff 与终端全程受保护。</td>
+      <td>独立 <b>「Antigravity 界面汉化」</b> 开关与显示语言解耦，运行时零重启切换（内置 <code>2.23.0</code>–<code>2.40.0</code> 已验证词典，可选纯数据词典热同步），不改写 <code>app.asar</code>；关闭后自动进入零词典纯 HUD 轻量模式，检测到官方原生中文时亦自动避让，对话正文、提示词、代码块、Diff 与终端全程受保护。</td>
     </tr>
     <tr>
       <td><b>双周期配额</b></td>
@@ -98,15 +98,19 @@
     </tr>
     <tr>
       <td><b>切号与脱敏</b></td>
-      <td>支持一键保存当前会话、JSON 批量导入导出、同源 <code>agy</code> CLI 凭据同步、<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code> 一键界面脱敏（覆盖卡片/弹窗/报错/Toast），以及四阶段原子切号、删号快照清理与无强杀安全重启。</td>
+      <td>支持一键保存当前会话、JSON 批量导入导出、自动扫描导入本机第三方工具账号凭据（<code>#51</code>；Windows 端配置 OAuth 客户端后另支持浏览器授权登录）、同源 <code>agy</code> CLI 凭据同步、<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code> 一键界面脱敏（覆盖卡片/SSH 环境标签/弹窗/报错/Toast/辅助功能与明细导出），以及四阶段原子切号（含删号恢复快照清理与失败重试）和保护可见窗口的安全重启。</td>
     </tr>
     <tr>
       <td><b>费用与速率</b></td>
-      <td>只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（<code>tok/s</code>）、<b>「按模型｜按思考档」</b> 模型明细切换、官方 <b>5h / 本周配额周期</b> 筛选与 <b>100% 满额等效估算</b>、自然日历预设及 JSON/CSV 请求明细导出（<code>#35</code>）。</td>
+      <td>对官方源库只读投影并写入 GravityBox 自有 SQLite 账本（覆盖桌面端与同源 <code>agy</code> CLI 会话，<code>#49</code>），核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（<code>tok/s</code>）、<b>「按模型｜按思考档」</b> 模型明细切换、官方 <b>5h / 本周配额周期</b> 筛选与 <b>100% 满额等效估算</b>、自然日历预设及 JSON/CSV 请求明细导出（<code>#35</code>）。</td>
+    </tr>
+    <tr>
+      <td><b>本地洞察</b></td>
+      <td>主控制台独立第 6 页「洞察」，提供 8 张 Bento 卡片（<b>开发画像</b>、<b>模型偏好</b>、<b>算力账单</b>、<b>缓存效率</b>、<b>额度价值</b>、<b>编码节律</b>、<b>会话深度与单轮耗时</b>、<b>生成速度</b>）、交互详情弹窗及单卡离线 PNG / PDF 导出（全程本地 Zero-PII 核算）。</td>
     </tr>
     <tr>
       <td><b>免 TUN 代理</b></td>
-      <td>支持关闭、跟随系统或手动配置 <code>http(s)://</code> 代理（含 Shell 覆盖冲突检测）；按白名单清理无状态缓存至 macOS 废纸篓或 Windows 回收站并支持一键还原。</td>
+      <td>支持关闭、跟随系统或手动配置 <code>http(s)://</code> 代理（含 Shell 覆盖冲突检测）；按白名单清理无状态缓存至 macOS 废纸篓或 Windows 回收站（按系统回收站还原；Windows 回收站不可用时回退至应用内 <code>maintenance-trash</code> 并支持应用内一键还原）。</td>
     </tr>
     <tr>
       <td><b>SSH 远程</b></td>
@@ -121,8 +125,8 @@
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/" />
-    <img src="assets/screenshots/hud/" alt="IDE 对话状态栏与向上展开卡片" width="94%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/hud-dark.png" />
+    <img src="assets/screenshots/hud/hud.png" alt="IDE 对话状态栏与向上展开卡片" width="94%" />
   </picture>
 </div>
 
@@ -130,8 +134,8 @@
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/" />
-    <img src="assets/screenshots/hud/" alt="IDE 输入框下方三枚常驻 HUD 胶囊特写" width="82%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/hud-capsules-dark.png" />
+    <img src="assets/screenshots/hud/hud-capsules.png" alt="IDE 输入框下方三枚常驻 HUD 胶囊特写" width="82%" />
   </picture>
 </div>
 
@@ -148,22 +152,22 @@
     <td width="33.3%" align="center">
       <b>对话统计</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/" />
-        <img src="assets/screenshots/hud/" alt="对话统计明细卡片" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/hud-card-session-dark.png" />
+        <img src="assets/screenshots/hud/hud-card-session.png" alt="对话统计明细卡片" width="100%" />
       </picture>
     </td>
     <td width="33.3%" align="center">
       <b>Token 用量</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/" />
-        <img src="assets/screenshots/hud/" alt="Token 用量明细卡片" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/hud-card-tokens-dark.png" />
+        <img src="assets/screenshots/hud/hud-card-tokens.png" alt="Token 用量明细卡片" width="100%" />
       </picture>
     </td>
     <td width="33.3%" align="center">
       <b>当前上下文</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/" />
-        <img src="assets/screenshots/hud/" alt="当前上下文与曾用模型上下文卡片" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud/hud-card-context-dark.png" />
+        <img src="assets/screenshots/hud/hud-card-context.png" alt="当前上下文与曾用模型上下文卡片" width="100%" />
       </picture>
     </td>
   </tr>
@@ -182,22 +186,22 @@
 
 ## 界面预览
 
-> *以下截图摄于已实机验收的 macOS 原生端（Swift 6 / AppKit）。Windows x64 (Preview) 已实现功能对等的五页控制台（总览 · 账号 · 用量 · 设置 · 关于）与系统托盘面板（各版本验收状态见 [`CHANGELOG.md`](./CHANGELOG.md)）。*
+> *以下截图摄于已实机验收的 macOS 原生端（Swift 6 / AppKit）。Windows x64 (Preview) 提供覆盖共享核心能力的六页控制台（总览 · 账号 · 用量 · 洞察 · 设置 · 关于）与系统托盘面板（各版本验收状态见 [`CHANGELOG.md`](./CHANGELOG.md)）。*
 
 <table>
   <tr>
     <td width="50%" align="center">
       <b>总览</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="GravityBox 总览看板" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-overview.png" />
+        <img src="assets/screenshots/macos/overview.png" alt="GravityBox 总览看板" width="100%" />
       </picture>
     </td>
     <td width="50%" align="center">
       <b>账号</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="GravityBox 账号管理" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-accounts.png" />
+        <img src="assets/screenshots/macos/accounts.png" alt="GravityBox 账号管理" width="100%" />
       </picture>
     </td>
   </tr>
@@ -205,15 +209,31 @@
     <td width="50%" align="center">
       <b>用量与费用</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="GravityBox 用量明细" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-usage.png" />
+        <img src="assets/screenshots/macos/usage.png" alt="GravityBox 用量明细" width="100%" />
       </picture>
     </td>
     <td width="50%" align="center">
+      <b>洞察</b><br /><br />
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-insights.png" />
+        <img src="assets/screenshots/macos/insights.png" alt="GravityBox 洞察" width="100%" />
+      </picture>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
       <b>设置</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="GravityBox 偏好设置" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-settings.png" />
+        <img src="assets/screenshots/macos/settings.png" alt="GravityBox 偏好设置" width="100%" />
+      </picture>
+    </td>
+    <td width="50%" align="center">
+      <b>关于与更新</b><br /><br />
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-about.png" />
+        <img src="assets/screenshots/macos/about.png" alt="关于与更新" width="100%" />
       </picture>
     </td>
   </tr>
@@ -227,22 +247,22 @@
     <td width="33.3%" align="center">
       <b>菜单栏 · 用量</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="菜单栏用量浮窗" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-menubar.png" />
+        <img src="assets/screenshots/macos/menubar.png" alt="菜单栏用量浮窗" width="100%" />
       </picture>
     </td>
     <td width="33.3%" align="center">
       <b>菜单栏 · 配额</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="菜单栏配额浮窗" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-menubar-quota.png" />
+        <img src="assets/screenshots/macos/menubar-quota.png" alt="菜单栏配额浮窗" width="100%" />
       </picture>
     </td>
     <td width="33.3%" align="center">
       <b>菜单栏 · 账号</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="菜单栏账号浮窗" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-menubar-accounts.png" />
+        <img src="assets/screenshots/macos/menubar-accounts.png" alt="菜单栏账号浮窗" width="100%" />
       </picture>
     </td>
   </tr>
@@ -250,15 +270,15 @@
     <td colspan="2" align="center">
       <b>存储与维护（废纸篓清理与原位还原）</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="存储与维护弹窗" width="90%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-maintenance.png" />
+        <img src="assets/screenshots/macos/maintenance.png" alt="存储与维护弹窗" width="90%" />
       </picture>
     </td>
     <td align="center">
       <b>关于与更新</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/" />
-        <img src="assets/screenshots/macos/" alt="关于与更新" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos/dark-about.png" />
+        <img src="assets/screenshots/macos/about.png" alt="关于与更新" width="100%" />
       </picture>
     </td>
   </tr>
@@ -269,7 +289,7 @@
 
 ## 安装与平台
 
-需配合官方正式版 **Antigravity** 使用（各版本 Windows 验收状态见 [`CHANGELOG.md`](./CHANGELOG.md)）。
+需配合官方正式版 **Antigravity** 使用（已验证 `2.23.0`–`2.40.0`，更高版本自动自适应兼容；各版本 Windows 验收状态见 [`CHANGELOG.md`](./CHANGELOG.md)）。
 
 **macOS 14+ (Apple Silicon)** — Homebrew Cask（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg`；开源版采用本地签名，首次运行前执行一次 `xattr -cr` 放行 Gatekeeper）：
 ```bash
@@ -284,7 +304,9 @@ scoop install gravitybox
 ```
 
 <details>
-<summary>备选方式：零依赖 PowerShell 安装脚本与 SmartScreen 放行说明</summary>
+<summary>备选方式：PowerShell 安装脚本与 SmartScreen 放行说明</summary>
+
+如需先审阅再执行，可先下载 [`tools/install-win.ps1`](https://github.com/Enzoo404/gravitybox/blob/main/tools/install-win.ps1) 查看内容，或直接从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 获取附带 `.sha256` 校验的 `.zip` / `-setup.exe`。直接运行脚本命令如下：
 
 ```powershell
 irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
@@ -311,19 +333,19 @@ irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win
   <tbody>
     <tr>
       <td><b>零遥测外联</b></td>
-      <td>无第三方统计、云端配额直连或协议桥接；<b>更新检查</b>、<b>模型定价同步</b>与<b>纯数据词典热同步</b>均默认关闭且严禁下发可执行代码；配额设为「仅手动」时零后台轮询。</td>
+      <td>无第三方统计、云端配额直连或协议桥接；<b>模型定价同步</b>与<b>纯数据词典热同步</b>默认关闭且仅拉取纯数据（绝不下发可执行代码）；<b>更新检查</b>默认关闭且仅拉取 Release 元数据，仅在用户主动触发或启用自动下载时才下载经 SHA-256 校验的 <code>.dmg</code> / <code>-setup.exe</code> 安装包；配额设为「仅手动」时零后台轮询。</td>
     </tr>
     <tr>
       <td><b>不改官方包</b></td>
-      <td>仅通过本机回环（<code>127.0.0.1</code>）CDP 隔离世界与只读 SQLite 运行，绝不解包、篡改或重签名 Antigravity。</td>
+      <td>仅通过本机回环（<code>127.0.0.1</code>）CDP 隔离世界运行，绝不解包、篡改或重签名 Antigravity；用量分析对官方源库只读投影，仅在用户主动确认切号时按事务写入官方 <code>state.vscdb</code> 登录行与系统凭据。</td>
     </tr>
     <tr>
       <td><b>隔离与保护</b></td>
-      <td>输入框、对话正文、代码块、Diff、CSV 视口、LSP 引用、Notebook 与终端输出受保护；凭据与状态严格隔离于本机（macOS <code>0600</code>/钥匙串；Windows 凭据管理器 2560B 守卫与清零、256-bit Token + SID 鉴权 Named Pipe 及严格 CSP）。</td>
+      <td>输入框、对话正文、代码块、Diff、CSV 视口、LSP 引用、Notebook 与终端输出受保护；双端本地账号池（<code>accounts/&lt;id&gt;.json</code>）均保存在用户数据目录下（macOS <code>0600</code>，Windows 当前用户目录权限；文件系统权限不等于加密），官方登录态分别由 macOS Keychain 与 Windows 凭据管理器（2560B 守卫与清零）读写；Windows IPC 由客户端助手（<code>win-helper</code>）单句柄核验服务端 PID/SID/完整性后发送 256-bit <code>authToken</code>，Node 后端校验该 Token，并配合严格 Tauri CSP。</td>
     </tr>
     <tr>
       <td><b>脱敏与清理</b></td>
-      <td>一键脱敏界面昵称、邮箱、弹窗提示与请求明细导出（<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code>），删号同步清理关联恢复快照；缓存清理仅移入系统废纸篓 / 回收站（<code>IFileOperation</code>）并支持还原。详见 <a href="./SECURITY.md"><code>SECURITY.md</code></a>。</td>
+      <td>一键脱敏界面昵称、邮箱、SSH 环境标签、弹窗提示、辅助功能标签与请求明细 JSON/CSV 导出（<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code>）；删号清理已完成的关联恢复快照，若因中断事务或写入异常暂未完成则持久化待清理队列并在界面明确提示、后续自动重试；缓存清理默认移入系统废纸篓 / 回收站（<code>IFileOperation</code>，系统侧还原），Windows 回收站不可用时回退至应用内 <code>maintenance-trash</code> 支持应用内还原。详见 <a href="./SECURITY.md"><code>SECURITY.md</code></a>。</td>
     </tr>
   </tbody>
 </table>
@@ -337,9 +359,9 @@ irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win
 
 ```mermaid
 flowchart LR
-  UI["桌面前端<br/>macOS: Swift 6 / AppKit · Win: Tauri 2 / React"] <-->|"macOS: UDS · Win: SID 鉴权 Named Pipe"| Core["核心引擎 (Node 22 / TypeScript)<br/>四阶段切号 · 只读 SQLite 账本 · 配额融合"]
+  UI["桌面前端<br/>macOS: Swift 6 / AppKit · Win: Tauri 2 / React"] <-->|"macOS: UDS · Win: 客户端 SID 核验 Named Pipe + authToken"| Core["核心引擎 (Node 22 / TypeScript)<br/>四阶段切号 · SQLite 账本 · 配额融合"]
   Core -->|"本机回环 CDP (零改包)"| IDE["官方正式版 Antigravity<br/>界面热汉化 · 对话状态栏 HUD"]
-  Core -->|"只读快照 + 废纸篓 / 回收站还原"| Local["本机数据与凭据<br/>macOS App Support / Keychain · Win %APPDATA% / 凭据管理器"]
+  Core -->|"只读分析 · 确认切号写入 · 废纸篓/回收站"| Local["本机数据与凭据<br/>macOS App Support / Keychain · Win %APPDATA% / 凭据管理器"]
 ```
 
 </details>
@@ -370,7 +392,7 @@ gravitybox/
 ├── windows/      # 同仓隔离的 Windows x64 客户端（win-helper Rust Win32 助手 + Tauri 2 / React 桌面端）
 ├── runtime/      # CDP 注入脚本（DOM 增量翻译、保护守卫与双语 Telemetry HUD）
 ├── dict/         # 分层词典与本地覆盖配置
-├── ui-strings/   # 各受支持正式版官方界面文案快照（2.23.0 – 2.38.0）
+├── ui-strings/   # 各受支持正式版官方界面文案快照（2.23.0 – 2.40.0）
 ├── assets/       # 图标、i18n 语言包、模型目录、时序价格表与 Retina 实机截图
 ├── test/         # 单元/集成、无头 Chromium 回归、跨平台隔离及原生 Swift UI 测试套件
 └── tools/        # 发布完整性校验、隐私/文档检查、打包脚本、冒烟测试与安装器脚本
@@ -385,7 +407,7 @@ gravitybox/
 <details>
 <summary><b>为什么切号前需要先退出 Antigravity？</b></summary>
 
-Antigravity 运行时会持续持有 `state.vscdb` 与认证文件锁。GravityBox 会先确认优雅退出（绝不在后台强杀），再通过四阶段快照事务执行切换并在异常时原位回滚。
+Antigravity 运行时会持续持有 `state.vscdb` 与认证文件锁。GravityBox 默认先确认优雅退出并保护可见窗口（绝不在后台静默强杀；Windows 端仅在用户显式确认且复核无可见顶层窗口后，才允许终止残留的无窗口后台进程），再通过四阶段快照事务写入官方 `state.vscdb` 登录行、系统凭据与同源 `agy` 配置。提交前明确失败会自动原位回滚；若提交结果不确定或外部状态已被改动，会暂停覆盖并保留恢复日志，供你在「账号」页核对与恢复。
 
 </details>
 
@@ -399,14 +421,14 @@ Antigravity 运行时会持续持有 `state.vscdb` 与认证文件锁。GravityB
 <details>
 <summary><b>Antigravity 2.0 升级后，零改包汉化为什么不用重打 <code>app.asar</code> 补丁？</b></summary>
 
-GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完成界面翻译，官方应用包与 `app.asar` 零修改。内置已验证词典覆盖 `2.23.0`–`2.38.0`，遇到新版会自动进入自适应兼容模式；开启 **设置 → 刷新与同步 → 自动同步汉化词典**（默认关闭）后，还可在不升级客户端的情况下热同步纯数据词典。
+GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完成界面翻译，官方应用包与 `app.asar` 零修改。内置已验证词典覆盖 `2.23.0`–`2.40.0`，遇到新版会自动进入自适应兼容模式；开启 **设置 → 刷新与同步 → 自动同步汉化词典**（默认关闭）后，还可在不升级客户端的情况下热同步纯数据词典。
 
 </details>
 
 <details>
 <summary><b>Antigravity <code>2.33.0+</code> 提示「未开启调试端口」（<code>--remote-debugging-port=0</code>）怎么办？</b></summary>
 
-新版 Antigravity 从外部直接启动时默认不再开启本地调试端口。建议点击 GravityBox 左下角 **「打开 Antigravity」**（或开启 **设置 → 启动时自动打开 Antigravity**）；若已从外部启动，直接点击总览页横幅的 **「安全重启以连接」** 即可优雅重启重连，绝不在后台强杀进程。
+新版 Antigravity 从外部直接启动时默认不再开启本地调试端口。建议点击 GravityBox 左下角 **「打开 Antigravity」**（或开启 **设置 → 启动时自动打开 Antigravity**）；若已从外部启动，直接点击总览页横幅的 **「安全重启以连接」** 即可优雅重启重连（绝不后台静默强杀可见窗口；Windows 端结束残留无窗口后台进程需经你显式确认）。
 
 </details>
 
@@ -437,7 +459,7 @@ GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完
 
 请阅读 [`CONTRIBUTING.md`](./CONTRIBUTING.md)、[`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)、[`SECURITY.md`](./SECURITY.md) 与 [`CHANGELOG.md`](./CHANGELOG.md)，欢迎在 [GitHub Issues](https://github.com/Enzoo404/gravitybox/issues) 提交讨论。
 
-**致谢**：贡献者 `@Agonie0v0`、`@lvyandev`、`@dysonkai`、`@Allenbayern`、`@willingning-coder`、`@YangFuting`、`@MongoRolls` 及 [`CHANGELOG.md`](./CHANGELOG.md) 中所有参与共建的开发者 · 感谢 [LINUX DO](https://linux.do/) 社区提供技术交流与开源分享平台。
+**致谢**：贡献者 `@Agonie0v0`、`@lvyandev`、`@dysonkai`、`@Allenbayern`、`@willingning-coder`、`@YangFuting`、`@MongoRolls`、`@CodingOX`、`@wjf2016`、`@huaxu0098` 及 [`CHANGELOG.md`](./CHANGELOG.md) 中所有参与共建的开发者 · 感谢 [LINUX DO](https://linux.do/) 社区提供技术交流与开源分享平台。
 
 <p align="center">
   <sub>基于 <a href="./LICENSE">MIT License</a> 开源 · 第三方许可见 <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a> · 与 Google、Apple 或 Microsoft 官方无从属或背书关系。</sub>

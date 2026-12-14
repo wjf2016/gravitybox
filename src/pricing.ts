@@ -146,16 +146,7 @@ export function computeActivePricingWindowSignature(
         }
       }
       if (matchedIdx < 0) {
-        for (let i = 0; i < intervals.length; i += 1) {
-          const iv = intervals[i]!;
-          if (!iv.validUntil) continue;
-          const untilMs = Date.parse(iv.validUntil);
-          const fromMs = iv.validFrom ? Date.parse(iv.validFrom) : Number.NEGATIVE_INFINITY;
-          if (eventMs >= fromMs && eventMs >= untilMs && eventMs <= untilMs + 1000) {
-            matchedIdx = i;
-            break;
-          }
-        }
+        matchedIdx = findAdjacentGapIntervalIndex(intervals, eventMs);
       }
       const matched = matchedIdx >= 0 ? intervals[matchedIdx] : null;
       const untilRaw = matched?.provenance?.validUntil ?? matched?.validUntil ?? null;
@@ -220,6 +211,29 @@ function getIntervalBoundsMs(interval: ApiPricingInterval): { fromMs: number; un
   return next;
 }
 
+function findAdjacentGapIntervalIndex(intervals: ApiPricingInterval[], eventMs: number): number {
+  // D09: Only bridge an inter-interval seam (<= 1000ms) when a real succeeding interval exists (e.g. 23:59:59Z -> 00:00:00Z).
+  // Isolated expired intervals with validUntil = T must strictly use [validFrom, validUntil) and return null at T / T+1s.
+  for (let i = 0; i < intervals.length; i += 1) {
+    const iv = intervals[i]!;
+    if (!iv.validUntil) continue;
+    const { fromMs, untilMs } = getIntervalBoundsMs(iv);
+    if (!Number.isFinite(untilMs) || eventMs < fromMs || eventMs < untilMs || eventMs > untilMs + 1000) {
+      continue;
+    }
+    for (let j = 0; j < intervals.length; j += 1) {
+      if (j === i) continue;
+      const next = intervals[j]!;
+      if (!next.validFrom) continue;
+      const { fromMs: nextFromMs } = getIntervalBoundsMs(next);
+      if (Number.isFinite(nextFromMs) && nextFromMs > untilMs && nextFromMs - untilMs <= 1000 && eventMs < nextFromMs) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
 export function resolvePricingForTimestamp(
   entry: ApiPricingEntry | undefined,
   timestampSeconds: number,
@@ -234,6 +248,18 @@ export function resolvePricingForTimestamp(
 
   if (!intervals) {
     if (Array.isArray(entry)) return null;
+    const prov = entry.provenance;
+    if (prov && (prov.validFrom || prov.validUntil)) {
+      const eventMs = timestampSeconds * 1000;
+      const fromMs = prov.validFrom ? Date.parse(prov.validFrom) : -Infinity;
+      const untilMs = prov.validUntil ? Date.parse(prov.validUntil) : Infinity;
+      if ((prov.validFrom && !Number.isFinite(fromMs)) || (prov.validUntil && !Number.isFinite(untilMs))) {
+        return null;
+      }
+      if (eventMs < fromMs || eventMs >= untilMs) {
+        return null;
+      }
+    }
     return entry;
   }
   if (intervals.length === 0) return null;
@@ -249,16 +275,11 @@ export function resolvePricingForTimestamp(
     }
   }
 
-  // 缝隙容错保护：若刚好落在相邻两区间之间不超过 1000ms（1秒）的跨度（例如 23:59:59 到次日 00:00:00）
+  // D09: 缝隙容错仅对确实存在后继区间且间隔不超过 1000ms 的相邻两段启用（例如 23:59:59Z -> 次日 00:00:00Z）
   if (!match) {
-    for (const interval of intervals) {
-      if (interval.validUntil) {
-        const { fromMs, untilMs } = getIntervalBoundsMs(interval);
-        if (eventMs >= fromMs && eventMs >= untilMs && eventMs <= untilMs + 1000) {
-          match = interval;
-          break;
-        }
-      }
+    const gapIdx = findAdjacentGapIntervalIndex(intervals, eventMs);
+    if (gapIdx >= 0) {
+      match = intervals[gapIdx]!;
     }
   }
 
@@ -454,6 +475,22 @@ export function validateRawPrices(table: unknown): Record<string, ApiPricingEntr
       }
       if (price.contextTiers !== undefined) {
         validateContextTiers(price.contextTiers, key);
+      }
+      if (price.provenance) {
+        const { validFrom, validUntil } = price.provenance;
+        const hasFrom = validFrom !== undefined && validFrom !== null;
+        const hasUntil = validUntil !== undefined && validUntil !== null;
+        const fromMs = hasFrom && typeof validFrom === 'string' ? Date.parse(validFrom) : -Infinity;
+        const untilMs = hasUntil && typeof validUntil === 'string' ? Date.parse(validUntil) : Infinity;
+        if (hasFrom && (typeof validFrom !== 'string' || !Number.isFinite(fromMs))) {
+          throw Error(bt('pricing.err.entry_rate_invalid', { key }));
+        }
+        if (hasUntil && (typeof validUntil !== 'string' || !Number.isFinite(untilMs))) {
+          throw Error(bt('pricing.err.entry_rate_invalid', { key }));
+        }
+        if (hasFrom && hasUntil && fromMs > untilMs) {
+          throw Error(bt('pricing.err.entry_rate_invalid', { key }));
+        }
       }
       if (price.intervals !== undefined) {
         if (!Array.isArray(price.intervals) || price.intervals.length === 0) {

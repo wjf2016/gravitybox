@@ -2,6 +2,7 @@ import type { IpcHandlerContext, IpcReplyFn } from './context.js';
 import { tryHandleSyncSystemCommand, handleSystemReadCommand } from './handlers/read-system.js';
 import { handleAccountsReadCommand } from './handlers/read-accounts.js';
 import { handleUsageReadCommand } from './handlers/read-usage.js';
+import { handleInsightsReadCommand } from './handlers/read-insights.js';
 import { handleAccountsWriteCommand, type WriteCommandOutcome } from './handlers/write-accounts.js';
 import { handleUsageWriteCommand } from './handlers/write-usage.js';
 import { handleLocalizationWriteCommand } from './handlers/write-localization.js';
@@ -21,6 +22,9 @@ export const CONCURRENT_ASYNC_READ_COMMANDS = new Set<string>([
   'usage_snapshot_release',
   'usage_events',
   'usage_summary',
+  'insights_summary',
+  'annual_report',
+  'insights_poster_svg',
   'usage_ledger_review',
   'api_pricing_get',
   'pricing_sync_status',
@@ -33,6 +37,9 @@ export const CONCURRENT_ASYNC_READ_COMMANDS = new Set<string>([
   'workspace_projects_list',
   'workspace_conversations_page',
   'winc_detect_path',
+  'release_update_download_start',
+  'release_update_download_status',
+  'release_update_download_cancel',
 ]);
 
 export function isConcurrentReadCommand(command: string, parsed: any): boolean {
@@ -50,6 +57,7 @@ export async function dispatchConcurrentReadCommand(
   if (await handleSystemReadCommand(command, parsed, reply, ctx)) return true;
   if (await handleAccountsReadCommand(command, parsed, reply, ctx)) return true;
   if (await handleUsageReadCommand(command, parsed, reply, ctx)) return true;
+  if (await handleInsightsReadCommand(command, parsed, reply, ctx)) return true;
   return false;
 }
 

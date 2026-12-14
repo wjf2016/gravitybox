@@ -99,6 +99,43 @@ final class MenuPanelController: NSViewController {
     // Bottom Bar
     let openAntigravityBtn = button(L10n.t("sidebar.open_antigravity", fallback: "打开 Antigravity"), target: nil, action: #selector(openAntigravityFromFooter))
     let openMainBtn = button(L10n.t("menu_panel.footer.open_main", fallback: "打开主界面 ↗"), target: nil, action: #selector(openMainFromFooter))
+    private final class SeasonalAnnualDotButton: NSButton {
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            isBordered = false
+            title = ""
+            wantsLayer = true
+            layer?.cornerRadius = 3
+            translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                widthAnchor.constraint(equalToConstant: 6),
+                heightAnchor.constraint(equalToConstant: 6)
+            ])
+            refreshTint()
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            refreshTint()
+        }
+        override func updateLayer() {
+            super.updateLayer()
+            refreshTint()
+        }
+        func refreshTint() {
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                layer?.backgroundColor = Design.blue.cgColor
+            }
+        }
+    }
+
+    private lazy var seasonalAnnualDot: SeasonalAnnualDotButton = {
+        let v = SeasonalAnnualDotButton(frame: .zero)
+        v.target = self
+        v.action = #selector(openInsightsFromSeasonalDot)
+        v.isHidden = true
+        return v
+    }()
 
     // State
     var measuredPanelSize = NSSize(width: MenuPanelController.panelWidth, height: MenuPanelController.defaultPanelHeight)
@@ -420,7 +457,10 @@ final class MenuPanelController: NSViewController {
         // 6. Footer Bar
         openAntigravityBtn.image = NSImage(systemSymbolName: "arrow.up.forward.app", accessibilityDescription: nil)
         openAntigravityBtn.imagePosition = .imageLeading
-        let footerRow = horizontal([openAntigravityBtn, flexibleSpace(), openMainBtn], spacing: 10)
+        let mainActionCluster = horizontal([seasonalAnnualDot, openMainBtn], spacing: 6)
+        mainActionCluster.alignment = .centerY
+        mainActionCluster.detachesHiddenViews = true
+        let footerRow = horizontal([openAntigravityBtn, flexibleSpace(), mainActionCluster], spacing: 10)
         footerRow.alignment = .centerY
         let footerHost = MenuPanelFooterHostView()
         footerHost.translatesAutoresizingMaskIntoConstraints = false
@@ -848,10 +888,41 @@ final class MenuPanelController: NSViewController {
         default:
             openMainBtn.title = L10n.t("menu_panel.footer.open_accounts", fallback: "打开账号页 ↗")
         }
+        updateSeasonalAnnualDotVisibility()
         if resetScroll {
             contentScroll.contentView.scroll(to: .zero)
             contentScroll.reflectScrolledClipView(contentScroll.contentView)
         }
+    }
+
+    /// D11: 12 月至次年 1 月 20 日季节窗口且用户尚未查看当年年度回顾时，在底部入口旁展示克制的静态小圆点（零弹窗、零推送）。
+    private func updateSeasonalAnnualDotVisibility() {
+        guard InsightsPage.annualReportEntryEnabled else {
+            seasonalAnnualDot.isHidden = true
+            return
+        }
+        let cal = Calendar.current
+        let now = Date()
+        let month = cal.component(.month, from: now)
+        let day = cal.component(.day, from: now)
+        let inSeasonalWindow = month == 12 || (month == 1 && day <= 20)
+        let currentYear = cal.component(.year, from: now)
+        let reportYear = (month == 1 && day <= 20) ? (currentYear - 1) : currentYear
+        let seenYear = UserDefaults.standard.integer(forKey: "gravitybox.annualReportSeenYear")
+        let dismissedYear = UserDefaults.standard.integer(forKey: "gravitybox.annualReportDismissedYear")
+        let showDot = inSeasonalWindow && seenYear != reportYear && dismissedYear != reportYear
+        seasonalAnnualDot.isHidden = !showDot
+        if showDot {
+            let tip = L10n.t("insights.ui.annual_entry_year", ["year": "\(reportYear)"], fallback: "\(reportYear) 年度回顾")
+            seasonalAnnualDot.setAccessibilityLabel(tip)
+            seasonalAnnualDot.refreshTint()
+        }
+    }
+
+    @objc private func openInsightsFromSeasonalDot() {
+        guard InsightsPage.annualReportEntryEnabled else { return }
+        app.closeMenuPopover(animated: false)
+        app.selectPage(3)
     }
 
     func ensureDataForActiveTab(force: Bool) {
@@ -1033,7 +1104,11 @@ final class MenuPanelController: NSViewController {
                         ?? (env["hostLabel"] as? String)
                         ?? (env["label"] as? String)
                         ?? id).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let cleanHost = SshEnvironmentResolver.cleanHostLabel(rawHost)
+                    let cleanHost = SshEnvironmentResolver.displayHostLabel(
+                        rawHost,
+                        environmentId: id,
+                        masked: AccountIdentity.isPrivacyMaskEnabled
+                    )
                     let liveHost = hostById[id]
                     let online = (env["online"] as? Bool) ?? true
                     let rawState = env["state"] as? String
@@ -1058,10 +1133,14 @@ final class MenuPanelController: NSViewController {
             let currentScope = EnvironmentScope(rawEnvironmentId: selectedEnvironmentId)
             if case .remote(let envId) = currentScope,
                !items.contains(where: { $0.scope == currentScope }) {
-                let cleanSel = SshEnvironmentResolver.cleanHostLabel(envId)
+                let cleanSel = SshEnvironmentResolver.displayHostLabel(
+                    envId,
+                    environmentId: envId,
+                    masked: AccountIdentity.isPrivacyMaskEnabled
+                )
                 items.append(EnvironmentContextPill.Item(
                     scope: currentScope,
-                    hostLabel: cleanSel.isEmpty ? envId : cleanSel,
+                    hostLabel: cleanSel,
                     state: .offlineRecent,
                     windowCount: 0
                 ))

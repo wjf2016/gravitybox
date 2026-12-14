@@ -84,10 +84,10 @@ export function deriveOrthogonalStatusStates(input: {
 
   let localizationState: LocalizationState;
   if (mode === 'legacy-blocked') localizationState = 'legacy_blocked';
-  else if (upstreamNativeLocalized) localizationState = 'native_upstream';
-  else if (mode === 'unsupported') localizationState = 'unsupported';
   else if (locale === 'en' || !hasTargetDictionary) localizationState = 'disabled_by_locale';
   else if (paused) localizationState = 'paused';
+  else if (upstreamNativeLocalized) localizationState = 'native_upstream';
+  else if (mode === 'unsupported') localizationState = 'unsupported';
   else if (mode === 'adaptive' || !isVerified) localizationState = 'adaptive';
   else localizationState = 'active';
 
@@ -178,6 +178,7 @@ export class Controller {
     workspacePrefs?: Partial<WorkspaceLayoutPreferences>;
     onSaveWorkspacePrefs?: (patch: Partial<WorkspaceLayoutPreferences>) => Promise<WorkspaceLayoutPreferences>;
     workspaceService?: WorkspaceService;
+    privacyMaskAccounts?: boolean;
     initiallyPaused?: boolean;
     locale?: string;
     configuredLanguage?: string;
@@ -255,6 +256,7 @@ export class Controller {
       verifyPage: options.verifyPage,
       inspectPage: options.inspectPage,
       verifyRemoteWindow: options.verifyRemoteWindow,
+      verifyRemoteBundle: (cdp, contextId, appVersion) => this.localization.verifyRemoteBundleHash(cdp, contextId, appVersion),
       getStatus: () => this.status,
       isObserveOnly: () => this.observeOnly,
       isDormant: () => this.dormant,
@@ -305,6 +307,7 @@ export class Controller {
     this.hud = new HudCoordinator({
       geminiDir: options.geminiDir,
       stateDir: options.stateDir,
+      privacyMaskAccounts: options.privacyMaskAccounts === true,
       getEndpoint: () => this.sessions.endpoint,
       getFixture: () => this.options.fixture,
       getEffectiveHudLocale: () => this.effectiveHudLocale(),
@@ -421,7 +424,10 @@ export class Controller {
 
   private boot(url: string, session?: PageSession): string {
     if (this.hudOnly) return this.hud.bootHud(url, true);
-    const engineSource = this.localization.bootEngine(url, session);
+    if (session?.upstreamNativeLocalized) {
+      return this.hudEnabled ? this.hud.bootHud(url, true) : '';
+    }
+    const engineSource = this.localization.bootEngine(url, session, { shellValidated: false });
     if (!this.hudEnabled) return engineSource;
     return `${engineSource}\n${this.hud.bootHud(url, false)}`;
   }
@@ -618,17 +624,22 @@ export class Controller {
         // 自动退让为纯 HUD 零词典通道（跳过 /main.js 提取与 DOM 翻译），切回英文后自动恢复汉化。
         if (!this.paused && this.locale === 'zh-Hans') {
           const detectedUpstream = await this.ensureContextAndProbeUpstreamLocale(session, frame.id);
+          const wasUpstreamNativeLocalized = session.upstreamNativeLocalized === true;
           if (isUpstreamNativeChinese(detectedUpstream)) {
             session.upstreamNativeLocalized = true;
             session.languageMode = 'en';
             if (isValidExecutionContextId(session.contextId)) {
+              const cleanupExpr = this.hudEnabled
+                ? '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))'
+                : '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())';
               await this.sessions.evaluateInIsolatedWorld(
                 session,
                 session.contextId,
                 session.navigationGeneration ?? 0,
-                '(() => { try { globalThis.__GRAVITYBOX_ENGINE_V1__?.stop?.(); delete globalThis.__GRAVITYBOX_ENGINE_V1__; } catch {} })()'
+                cleanupExpr
               ).catch(() => {});
             }
+            await this.sessions.applyDocumentRegistration(session).catch(() => {});
             if (this.hudEnabled) {
               await this.hud.bootstrapHudOnlySession(session, frame);
             } else {
@@ -638,6 +649,9 @@ export class Controller {
             return;
           }
           session.upstreamNativeLocalized = false;
+          if (wasUpstreamNativeLocalized) {
+            await this.sessions.applyDocumentRegistration(session).catch(() => {});
+          }
         }
         try {
           let ready: { contextId: number; navGeneration: number } | undefined;
@@ -667,6 +681,27 @@ export class Controller {
             return;
           }
           await this.probeSessionUpstreamLocale(session);
+          // 客户端水合滞后场景：若注入后才探测到官方原生中文，立即执行退让清理避免官中与汉化双写
+          if (!this.paused && this.locale === 'zh-Hans' && isUpstreamNativeChinese(session.upstreamLocale)) {
+            session.upstreamNativeLocalized = true;
+            session.languageMode = 'en';
+            const cleanupExpr = this.hudEnabled
+              ? '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))'
+              : '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())';
+            await this.sessions.evaluateInIsolatedWorld(
+              session,
+              ready.contextId,
+              ready.navGeneration,
+              cleanupExpr
+            ).catch(() => {});
+            await this.sessions.applyDocumentRegistration(session).catch(() => {});
+            if (this.hudEnabled) {
+              await this.hud.bootstrapHudOnlySession(session, frame);
+            } else {
+              await this.sessions.installObserveFocusListener(session);
+            }
+            return;
+          }
           const effectiveHudLocale = !this.paused && session.languageMode === 'en' ? 'en' : this.effectiveHudLocale();
           if (this.hudEnabled) {
             await this.hud.attachBridge(session);
@@ -726,6 +761,7 @@ export class Controller {
           await this.sessions.installObserveFocusListener(session);
         }
         session.languageMode = 'en';
+        session.upstreamNativeLocalized = false;
         session.bootedConservative = undefined;
       } catch {
         this.sessions.remoteRegistry.markRemoteSessionDisconnected(session);
@@ -790,6 +826,7 @@ export class Controller {
                 standalone: true,
               });
               session.languageMode = 'en';
+              session.upstreamNativeLocalized = false;
               session.bootedConservative = undefined;
             } catch (err) {
               if (err instanceof StaleExecutionContextError) {
@@ -991,6 +1028,13 @@ export class Controller {
     });
   }
 
+  public setPrivacyMaskAccounts(masked: boolean): Promise<void> {
+    return this.enqueueControl(async () => {
+      this.options.privacyMaskAccounts = Boolean(masked);
+      await this.hud.setPrivacyMaskAccounts(Boolean(masked));
+    });
+  }
+
   public configureHud(enabled: boolean): Promise<void> {
     return this.enqueueControl(async () => {
       this.hudEnabled = enabled;
@@ -1020,15 +1064,16 @@ export class Controller {
           const navGen = session.navigationGeneration ?? 0;
           if (isValidExecutionContextId(ctxId) && !session.detaching) {
             if (enabled) {
+              const isNativeUpstreamStandalone = session.upstreamNativeLocalized === true;
               await this.hud.attachBridge(session);
               await this.hud.ensureMounted(session, ctxId, navGen, {
                 locale: effectiveHudLocale,
-                standalone: false,
-                syncEngineBootFlag: true,
+                standalone: isNativeUpstreamStandalone,
+                syncEngineBootFlag: !isNativeUpstreamStandalone,
               });
             } else {
               await this.hud.disableSessionHud(session, ctxId, navGen, {
-                syncEngineBootFlag: true,
+                syncEngineBootFlag: session.upstreamNativeLocalized !== true,
                 detachBridge: true,
               });
             }

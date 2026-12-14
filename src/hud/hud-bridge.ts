@@ -144,6 +144,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     conversationsDir?: string;
     stateDir?: string;
     pollIntervalMs?: number;
+    privacyMaskAccounts?: boolean;
   }) {
     this.engine =
       options?.engine ??
@@ -154,6 +155,56 @@ export class CdpHudBridge implements ICdpHudBridge {
       });
     const interval = options?.pollIntervalMs ?? 250;
     this.basePollIntervalMs = interval;
+    this.privacyMaskAccounts = options?.privacyMaskAccounts === true;
+  }
+
+  private privacyMaskAccounts = false;
+  private readonly remoteMaskIndexByKey = new Map<string, number>();
+  private static readonly MAX_REMOTE_MASK_KEYS = 128;
+
+  private resolveRemoteMaskIndex(target: AttachedTargetEntry): number {
+    const cleanHost = (target.hostLabel || '').trim().toLowerCase();
+    const stableKey =
+      cleanHost && cleanHost !== 'ssh-host' && cleanHost !== 'remote'
+        ? `host:${cleanHost}`
+        : (target.remoteKey || target.origin || 'remote').trim().toLowerCase();
+    const existing = this.remoteMaskIndexByKey.get(stableKey);
+    if (existing !== undefined) return existing;
+    while (this.remoteMaskIndexByKey.size >= CdpHudBridge.MAX_REMOTE_MASK_KEYS) {
+      const oldest = this.remoteMaskIndexByKey.keys().next().value;
+      if (oldest === undefined) break;
+      this.remoteMaskIndexByKey.delete(oldest);
+    }
+    const next = this.remoteMaskIndexByKey.size + 1;
+    this.remoteMaskIndexByKey.set(stableKey, next);
+    return next;
+  }
+
+  private applyRemoteHostPrivacyFields(metrics: ConversationHudMetrics, target: AttachedTargetEntry): ConversationHudMetrics {
+    metrics.privacyMaskAccounts = this.privacyMaskAccounts;
+    if (this.privacyMaskAccounts) {
+      delete metrics.remoteHostLabel;
+      metrics.remoteHostMaskIndex = this.resolveRemoteMaskIndex(target);
+    } else {
+      delete metrics.remoteHostMaskIndex;
+      if (target.hostLabel) {
+        metrics.remoteHostLabel = target.hostLabel;
+      } else {
+        delete metrics.remoteHostLabel;
+      }
+    }
+    return metrics;
+  }
+
+  public getPrivacyMaskAccounts(): boolean {
+    return this.privacyMaskAccounts;
+  }
+
+  public async setPrivacyMaskAccounts(masked: boolean): Promise<void> {
+    const next = Boolean(masked);
+    if (this.privacyMaskAccounts === next) return;
+    this.privacyMaskAccounts = next;
+    await this.refreshAllForLocaleChange();
   }
 
   private clearPollTimer(): void {
@@ -210,7 +261,6 @@ export class CdpHudBridge implements ICdpHudBridge {
     if (!forceResync && convKey === this.lastWatchedLocalConvKey) {
       return;
     }
-    this.lastWatchedLocalConvKey = convKey;
     const desiredPaths = new Map<string, string>();
     for (const convId of activeIds) {
       if (desiredPaths.size >= MAX_LOCAL_FILE_WATCHERS) break;
@@ -230,6 +280,7 @@ export class CdpHudBridge implements ICdpHudBridge {
         this.conversationFileWatchers.delete(filePath);
       }
     }
+    let allDesiredAttached = true;
     for (const [filePath, convId] of desiredPaths.entries()) {
       if (this.conversationFileWatchers.has(filePath)) continue;
       try {
@@ -242,6 +293,7 @@ export class CdpHudBridge implements ICdpHudBridge {
               fileWatcher.close();
             } catch {}
             this.conversationFileWatchers.delete(filePath);
+            this.lastWatchedLocalConvKey = '';
           }
         });
         fileWatcher.on('error', () => {
@@ -250,14 +302,17 @@ export class CdpHudBridge implements ICdpHudBridge {
               fileWatcher.close();
             } catch {}
             this.conversationFileWatchers.delete(filePath);
+            this.lastWatchedLocalConvKey = '';
           }
         });
         fileWatcher.unref?.();
         this.conversationFileWatchers.set(filePath, fileWatcher);
       } catch {
-        // 文件尚未创建（例如新会话尚未生成 -wal），等待目录 watcher 捕获新建后再补挂
+        // 文件尚未创建（例如新会话尚未生成 -wal），不缓存已完整挂载标记，待目录事件或下次调度自动补挂
+        allDesiredAttached = false;
       }
     }
+    this.lastWatchedLocalConvKey = allDesiredAttached ? convKey : '';
   }
 
   private hasActiveLocalPane(): boolean {
@@ -290,7 +345,13 @@ export class CdpHudBridge implements ICdpHudBridge {
           const convId = extractConversationIdFromDbFilename(filename);
           if (!convId) return;
           this.pendingFsWatchConvIds.add(convId);
-          if (eventType === 'rename') {
+          const cleanId = convId.replace(/[^a-zA-Z0-9_-]/g, '');
+          const missingFileWatcher =
+            process.platform !== 'win32' &&
+            Boolean(cleanId) &&
+            (!this.conversationFileWatchers.has(join(dir, `${cleanId}.db-wal`)) ||
+              !this.conversationFileWatchers.has(join(dir, `${cleanId}.db`)));
+          if (eventType === 'rename' || missingFileWatcher) {
             this.syncConversationFileWatchers(dir, true);
           }
           this.scheduleFsWatchFlush();
@@ -328,9 +389,11 @@ export class CdpHudBridge implements ICdpHudBridge {
     if (changedIds.size === 0) return;
 
     const matchedPaneKeys: string[] = [];
+    let totalLocalPanes = 0;
     for (const [paneKey, pane] of this.activePanes.entries()) {
       const target = this.targets.get(pane.targetId);
       if (!target || target.sourceKind === 'remote') continue;
+      totalLocalPanes++;
       const paneConvLower = pane.conversationId.toLowerCase();
       if (
         changedIds.has(paneConvLower) ||
@@ -340,7 +403,10 @@ export class CdpHudBridge implements ICdpHudBridge {
       }
     }
     if (matchedPaneKeys.length === 0) return;
-    this.lastLocalPollStartedAt = Date.now();
+    // 仅当本次 fs.watch 覆盖了全部活跃本地分栏时才推迟全局本地周期轮询，避免单分栏持续流式输出饿死其他分栏
+    if (matchedPaneKeys.length >= totalLocalPanes) {
+      this.lastLocalPollStartedAt = Date.now();
+    }
     for (const paneKey of matchedPaneKeys) {
       void this.refreshPaneMetrics(paneKey, false, { queueIfInFlight: true }).catch(() => {});
     }
@@ -426,7 +492,10 @@ export class CdpHudBridge implements ICdpHudBridge {
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null;
       this.pollTimerDueAt = 0;
-      this.dispatchDuePolls(false);
+      const tasks = this.dispatchDuePolls(false);
+      for (const task of tasks) {
+        void task.catch(() => {});
+      }
       this.scheduleNextPoll(false);
     }, delayMs);
     this.pollTimer.unref?.();
@@ -708,8 +777,7 @@ export class CdpHudBridge implements ICdpHudBridge {
       steps: [],
     });
     metrics.sourceKind = 'remote';
-    if (target.hostLabel) metrics.remoteHostLabel = target.hostLabel;
-    return metrics;
+    return this.applyRemoteHostPrivacyFields(metrics, target);
   }
 
   private async resolvePricingForRemote(): Promise<Record<string, any> | undefined> {
@@ -766,6 +834,8 @@ export class CdpHudBridge implements ICdpHudBridge {
       availability: metrics.availability,
       sourceKind: metrics.sourceKind ?? 'local',
       remoteHostLabel: metrics.remoteHostLabel ?? '',
+      privacyMaskAccounts: metrics.privacyMaskAccounts === true,
+      remoteHostMaskIndex: metrics.remoteHostMaskIndex ?? 0,
       observedAt: metrics.isStreaming && metrics.availability === 'ready' ? 0 : metrics.observedAt,
       lastSuccessAt: metrics.availability === 'remote_stale' ? metrics.lastSuccessAt : undefined,
       failedChildCount: metrics.failedChildCount,
@@ -862,8 +932,9 @@ export class CdpHudBridge implements ICdpHudBridge {
           executorMetadata: cached.executorMetadata,
           childTrajectories: cached.childTrajectories,
           failedChildCount: cached.failedChildCount,
-          remoteHostLabel: target.hostLabel,
+          remoteHostLabel: this.privacyMaskAccounts ? undefined : target.hostLabel,
         });
+        this.applyRemoteHostPrivacyFields(recomputed, target);
         cached.lastMetrics = recomputed;
         this.setRemoteCacheEntry(cached);
         await this.commitMetricsIfChanged(paneKey, session, recomputed, nextSeq, forcePush);
@@ -910,8 +981,9 @@ export class CdpHudBridge implements ICdpHudBridge {
           executorMetadata: cached.executorMetadata,
           childTrajectories: cached.childTrajectories,
           failedChildCount: cached.failedChildCount,
-          remoteHostLabel: target.hostLabel,
+          remoteHostLabel: this.privacyMaskAccounts ? undefined : target.hostLabel,
         });
+        this.applyRemoteHostPrivacyFields(staleMetrics, target);
         cached.lastMetrics = staleMetrics;
         await this.commitMetricsIfChanged(paneKey, session, staleMetrics, nextSeq, forcePush);
         return;
@@ -954,12 +1026,14 @@ export class CdpHudBridge implements ICdpHudBridge {
       }
       if (trajectoriesRes.ok) {
         const allSum = trajectoriesRes.data;
+        const sameModifiedTime = (a: unknown, b: unknown): boolean =>
+          a === b || (typeof a === 'object' && a !== null && typeof b === 'object' && b !== null && JSON.stringify(a) === JSON.stringify(b));
         const nextMain = allSum.find((s) => s.cascadeId === session.conversationId) ?? null;
         if (
           nextMain &&
           cached.summary &&
           nextMain.stepCount === cached.summary.stepCount &&
-          nextMain.lastModifiedTime === cached.summary.lastModifiedTime &&
+          sameModifiedTime(nextMain.lastModifiedTime, cached.summary.lastModifiedTime) &&
           nextMain.status === cached.summary.status
         ) {
           const sumMap = new Map(allSum.map((s) => [s.cascadeId, s]));
@@ -991,7 +1065,7 @@ export class CdpHudBridge implements ICdpHudBridge {
                 ns &&
                 pc.summary &&
                 ns.stepCount === pc.summary.stepCount &&
-                ns.lastModifiedTime === pc.summary.lastModifiedTime &&
+                sameModifiedTime(ns.lastModifiedTime, pc.summary.lastModifiedTime) &&
                 ns.status === pc.summary.status
               );
             });
@@ -1020,8 +1094,9 @@ export class CdpHudBridge implements ICdpHudBridge {
               executorMetadata: cached.executorMetadata,
               childTrajectories: cached.childTrajectories,
               failedChildCount: 0,
-              remoteHostLabel: target.hostLabel,
+              remoteHostLabel: this.privacyMaskAccounts ? undefined : target.hostLabel,
             });
+            this.applyRemoteHostPrivacyFields(recomputed, target);
             cached.summary = nextMain;
             cached.lastMetrics = recomputed;
             this.setRemoteCacheEntry(cached);
@@ -1254,8 +1329,9 @@ export class CdpHudBridge implements ICdpHudBridge {
       executorMetadata,
       childTrajectories,
       failedChildCount,
-      remoteHostLabel: target.hostLabel,
+      remoteHostLabel: this.privacyMaskAccounts ? undefined : target.hostLabel,
     });
+    this.applyRemoteHostPrivacyFields(metrics, target);
 
     if (origin) {
       this.setRemoteCacheEntry({
@@ -1511,7 +1587,9 @@ export class CdpHudBridge implements ICdpHudBridge {
             | Awaited<ReturnType<RemoteRpcClientLike['getAllCascadeTrajectories']>>
             | undefined;
           if (paneKeys.length > 1 && targetEntry?.rpcClient) {
-            sharedTrajectoriesRes = await targetEntry.rpcClient.getAllCascadeTrajectories();
+            try {
+              sharedTrajectoriesRes = await targetEntry.rpcClient.getAllCascadeTrajectories();
+            } catch {}
           }
           await Promise.allSettled(
             paneKeys.map((paneKey) =>
@@ -1550,7 +1628,9 @@ export class CdpHudBridge implements ICdpHudBridge {
    * 语言切换后清空各分栏指纹缓存并立即重推本地化后的 HUD 度量快照
    */
   public async refreshAllForLocaleChange(): Promise<void> {
-    if (this.disposed || this.activePanes.size === 0) return;
+    if (this.disposed) return;
+    (this.engine as { invalidateBuiltMetricsCache?: () => void }).invalidateBuiltMetricsCache?.();
+    if (this.activePanes.size === 0) return;
     for (const session of this.activePanes.values()) {
       session.lastMetricsKey = '';
     }
@@ -1592,6 +1672,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     this.closeConversationsWatcher();
     this.targets.clear();
     this.activePanes.clear();
+    this.remoteMaskIndexByKey.clear();
     this.remoteSessionCache.clear();
     this.inFlightPaneRefreshes.clear();
     this.pendingPaneRefreshForce.clear();

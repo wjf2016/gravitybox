@@ -609,7 +609,7 @@ extension UsagePage {
         }
         var slices: [ModelDonutChartView.Slice] = []
 
-        // 先筛选已计价且有费用的模型，按费用降序排序
+        // 先筛选已计价且有费用的模型（甜甜圈始终按基座模型折叠），按费用降序排序
         let pricedModels = modelRows.filter {
             let mUsd = doubleVal($0, "estimatedUsd", fallback: doubleVal($0, "estimated_usd"))
             let isPriced = (($0["priced"] as? Bool) ?? (mUsd > 0)) || ($0["partiallyPriced"] as? Bool == true)
@@ -708,7 +708,7 @@ extension UsagePage {
         }
 
         if slices.isEmpty {
-            let zeroHint = activeRows.isEmpty ? L10n.t("usage.donut.empty_calls") : activeRows.contains(where: { $0["priced"] as? Bool == true }) ? L10n.t("usage.donut.zero_cost") : L10n.t("usage.donut.no_pricing")
+            let zeroHint = modelRows.isEmpty ? L10n.t("usage.donut.empty_calls") : modelRows.contains(where: { $0["priced"] as? Bool == true }) ? L10n.t("usage.donut.zero_cost") : L10n.t("usage.donut.no_pricing")
             let hintLbl = text(zeroHint, size: 12, color: .secondaryLabelColor, wrap: true)
             donutLegendStack.addArrangedSubview(hintLbl)
             fillWidth(hintLbl, in: donutLegendStack)
@@ -720,6 +720,24 @@ extension UsagePage {
         let topPct = topSlices.first.map { slice in effectiveTotalUsd > 0 ? Int(round((slice.usd / effectiveTotalUsd) * 100)) : 0 } ?? 0
         donutChart.setAccessibilityElement(true)
         donutChart.setAccessibilityLabel(pricedModels.isEmpty && !activeRows.isEmpty ? L10n.t("usage.donut.a11y_unpriced") : L10n.t("usage.donut.a11y_summary", ["total": self.formatUsd(effectiveTotalUsd), "model": topModelName, "pct": topPct]))
+
+        updateModelsBreakdownList(totalTokens: totalTokens, animateTransition: false)
+    }
+
+    func updateModelsBreakdownList(totalTokens: Int, animateTransition: Bool = false) {
+        let showEffortSplit = hasThinkingEffortVariants && isEffortSplitMode
+        let activeRows = showEffortSplit ? effortModelRows : modelRows
+        let scroll = animateTransition ? (self.view as? NSScrollView) : nil
+        let preservedOrigin = scroll?.contentView.bounds.origin ?? .zero
+
+        if animateTransition && Design.shouldAnimate(in: modelsBreakdownStack) {
+            modelsBreakdownStack.wantsLayer = true
+            let transition = CATransition()
+            transition.type = .fade
+            transition.duration = 0.18
+            transition.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            modelsBreakdownStack.layer?.add(transition, forKey: "gbEffortBreakdownFade")
+        }
 
         // Visible summaries use real model metrics.
         modelsBreakdownStack.arrangedSubviews.forEach {
@@ -784,6 +802,20 @@ extension UsagePage {
             }
             modelsBreakdownStack.addArrangedSubview(row); fillWidth(row, in: modelsBreakdownStack)
         }
+
+        if let scroll {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                ctx.allowsImplicitAnimation = false
+                scroll.layoutSubtreeIfNeeded()
+                let maxY = max(0, (scroll.documentView?.bounds.height ?? 0) - scroll.contentView.bounds.height)
+                let clampedY = max(0, min(preservedOrigin.y, maxY))
+                if abs(scroll.contentView.bounds.origin.y - clampedY) > 0.5 {
+                    scroll.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                }
+            }
+        }
     }
 
     @objc func showLog() {
@@ -843,7 +875,7 @@ extension UsagePage {
         let csvItem = NSMenuItem(title: L10n.t("usage.export.csv"), action: #selector(exportUsageAsCSV), keyEquivalent: "")
         csvItem.target = self
         menu.addItem(csvItem)
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: exportButton.bounds.height + 4), in: exportButton)
+        Design.popUpMenu(menu, below: exportButton, spacing: 4)
     }
 
     @objc func exportUsage() {
@@ -899,9 +931,29 @@ extension UsagePage {
         let privacy = AccountIdentity.isPrivacyMaskEnabled
             ? UsageExportPrivacy(accounts: UsageFilterSupport.extractAvailableAccounts(from: snapshot) + app.cachedAccounts + app.remoteSessions, accountId: selectedAccountId)
             : nil
+        let exactCycle: (startSec: Int, endExclusiveSec: Int, window: String)? = {
+            guard selected == "custom",
+                  let cyc = activeQuotaCycle,
+                  let sSec = cyc.startSec,
+                  let eSec = cyc.endExclusiveSec,
+                  eSec > sSec else {
+                return nil
+            }
+            return (sSec, eSec, cyc.window)
+        }()
         switch format {
         case .json:
-            saveUsageJSON(privacy?.record(snapshot) ?? snapshot, name: L10n.t("usage.models.export_filename", ["period": exportPeriodSlug]), window: window, app: app)
+            var exportSnapshot = snapshot
+            if let exactCycle {
+                let iso = ISO8601DateFormatter()
+                iso.formatOptions = [.withInternetDateTime]
+                exportSnapshot["startSec"] = exactCycle.startSec
+                exportSnapshot["endExclusiveSec"] = exactCycle.endExclusiveSec
+                exportSnapshot["startUtc"] = iso.string(from: Date(timeIntervalSince1970: TimeInterval(exactCycle.startSec)))
+                exportSnapshot["endExclusiveUtc"] = iso.string(from: Date(timeIntervalSince1970: TimeInterval(exactCycle.endExclusiveSec)))
+                exportSnapshot["cycleWindow"] = exactCycle.window
+            }
+            saveUsageJSON(privacy?.record(exportSnapshot) ?? exportSnapshot, name: L10n.t("usage.models.export_filename", ["period": exportPeriodSlug]), window: window, app: app)
         case .csv:
             let csv = UsageCsvExporter.buildUsageSummaryCsv(
                 report: snapshot,
@@ -912,7 +964,10 @@ extension UsagePage {
                 accountId: selectedAccountId,
                 effortSplit: hasThinkingEffortVariants && isEffortSplitMode,
                 maskPrivacy: privacy != nil,
-                privacy: privacy
+                privacy: privacy,
+                startSec: exactCycle?.startSec,
+                endExclusiveSec: exactCycle?.endExclusiveSec,
+                cycleWindow: exactCycle?.window
             )
             saveUsageCSV(csv, name: L10n.t("usage.models.export_csv_filename", ["period": exportPeriodSlug]), window: window, app: app)
         }

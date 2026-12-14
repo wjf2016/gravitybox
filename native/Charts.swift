@@ -426,8 +426,9 @@ final class UsageTrendChartView: NSView {
                     resolvedDate = String(parts[0])
                 }
                 if let suffix = parts.last {
+                    let timeKey = String(suffix.prefix(5))
                     let t = (h["total_tokens"] as? Int) ?? (h["totalTokens"] as? Int) ?? 0
-                    hourMap[String(suffix), default: 0] += t
+                    hourMap[timeKey, default: 0] += t
                 }
             }
         }
@@ -455,6 +456,14 @@ final class UsageTrendChartView: NSView {
         return f
     }()
 
+    private static let exactHourOffsetParser: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.dateFormat = "yyyy-MM-dd HH:mmxxx"
+        return f
+    }()
+
     static func exactHourlyPoints(_ hourly: [[String: Any]], now: Date = Date()) -> [Point] {
         guard !hourly.isEmpty else { return [] }
         let cal = Calendar.current
@@ -469,7 +478,7 @@ final class UsageTrendChartView: NSView {
             if !datePart.isEmpty { distinctDates.insert(datePart) }
             let hr = Int(timePart.prefix(2)) ?? 0
             let tokens = max(0, (h["total_tokens"] as? Int) ?? (h["totalTokens"] as? Int) ?? 0)
-            let dt = exactHourParser.date(from: raw)
+            let dt = exactHourParser.date(from: raw) ?? exactHourOffsetParser.date(from: raw)
             parsed.append((datePart, timePart, hr, tokens, dt))
         }
         let crossesMidnight = distinctDates.count > 1
@@ -768,14 +777,6 @@ final class UsageTrendChartView: NSView {
             .foregroundColor: Design.secondary
         ]
 
-        // Baseline（克制轻量化基线，呼应 Apple Health 图表节奏）
-        let baseLine = NSBezierPath()
-        baseLine.move(to: NSPoint(x: leftPad, y: chartBottom))
-        baseLine.line(to: NSPoint(x: bounds.width - rightPad, y: chartBottom))
-        designHairline(lightAlpha: 0.14, darkAlpha: 0.15).setStroke()
-        baseLine.lineWidth = 0.85
-        baseLine.stroke()
-
         guard !points.isEmpty else {
             let emptyStr = L10n.t("component.chart.no_sessions", fallback: "暂无该时段会话记录") as NSString
             let attrs: [NSAttributedString.Key: Any] = [
@@ -791,13 +792,21 @@ final class UsageTrendChartView: NSView {
         guard peakVal > 0 else {
             let emptyStr = L10n.t("component.chart.no_distribution", fallback: "当前时段暂无消耗分布") as NSString
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11.5),
+                .font: NSFont.systemFont(ofSize: 12),
                 .foregroundColor: Design.secondary
             ]
             let sz = emptyStr.size(withAttributes: attrs)
-            emptyStr.draw(at: NSPoint(x: leftPad + (usableWidth - sz.width) / 2, y: chartBottom + (chartHeight - sz.height) / 2), withAttributes: attrs)
+            emptyStr.draw(at: NSPoint(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2), withAttributes: attrs)
             return
         }
+
+        // Baseline（仅在有真实数据时绘制 X 轴基线，空态保持纯净留白）
+        let baseLine = NSBezierPath()
+        baseLine.move(to: NSPoint(x: leftPad, y: chartBottom))
+        baseLine.line(to: NSPoint(x: bounds.width - rightPad, y: chartBottom))
+        designHairline(lightAlpha: 0.14, darkAlpha: 0.15).setStroke()
+        baseLine.lineWidth = 0.85
+        baseLine.stroke()
         let maxVal = max(peakVal, 1)
 
         // 纵轴刻度：默认保留 0 与峰值两个刻度；当图表纵向空间充裕（>= 88pt）时补充带明确数值标注的 50% 中位参考线。

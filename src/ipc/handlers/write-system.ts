@@ -1,5 +1,10 @@
 import { bt } from '../../i18n.js';
-import { redactProxyUrl, resolveEffectiveProxy, setRuntimeProxyConfig } from '../../proxy.js';
+import {
+  proxyUrlHasCredentials,
+  redactProxyUrl,
+  resolveEffectiveProxy,
+  setRuntimeProxyConfig,
+} from '../../proxy.js';
 import { extractWorkspacePrefsPatch } from '../../workspace-prefs.js';
 import type { IpcHandlerContext, IpcReplyFn } from '../context.js';
 import type { WriteCommandOutcome } from './write-accounts.js';
@@ -29,6 +34,7 @@ export async function handleSystemWriteCommand(
         manualUrl: redactProxyUrl(resolved.manualUrl) ?? '',
         effectiveUrl: redactProxyUrl(resolved.effectiveUrl),
         source: resolved.source,
+        hasCredentials: proxyUrlHasCredentials(resolved.manualUrl),
       },
     });
     return 'replied';
@@ -76,6 +82,13 @@ export async function handleSystemWriteCommand(
     return 'replied';
   }
 
+  if (command === 'privacy_mask_set') {
+    const masked = parsed.enabled === true;
+    await ctx.controller.setPrivacyMaskAccounts(masked);
+    reply({ ok: true, privacyMaskAccounts: masked });
+    return 'replied';
+  }
+
   if (command === 'maintenance_smart_clear') {
     reply(
       await ctx.cacheMaintenance.smartClear({
@@ -105,21 +118,20 @@ export async function handleSystemWriteCommand(
   }
 
   if (command === 'stop') {
-    await ctx.runShutdownCleanup({ releaseLease: false });
+    await ctx.runShutdownCleanup({ releaseLease: true });
     let finalized = false;
     let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-    const finalizeExit = async () => {
+    const finalizeExit = () => {
       if (finalized) return;
       finalized = true;
       if (fallbackTimer) clearTimeout(fallbackTimer);
-      await ctx.getBackendLease()?.release().catch(() => {});
       process.exit(0);
     };
     fallbackTimer = setTimeout(() => {
-      void finalizeExit();
+      finalizeExit();
     }, 500);
     reply({ ok: true, status: ctx.controller.snapshot() }, () => {
-      void finalizeExit();
+      finalizeExit();
     });
     return 'replied';
   }

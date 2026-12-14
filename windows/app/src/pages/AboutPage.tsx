@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { CheckCircle2, Copy, Cpu, Folder, RotateCw, ShieldCheck, Star } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ToggleSwitch } from '../components/ToggleSwitch';
@@ -7,6 +7,7 @@ import { openExternalUrl, openFolder } from '../lib/tauri';
 
 const REPO_URL = 'https://github.com/Enzoo404/gravitybox';
 const ISSUES_URL = 'https://github.com/Enzoo404/gravitybox/issues';
+const LATEST_RELEASE_URL = 'https://github.com/Enzoo404/gravitybox/releases/latest';
 
 export const AboutPage = memo(function AboutPage() {
   const {
@@ -27,16 +28,65 @@ export const AboutPage = memo(function AboutPage() {
     showToast,
   } = useAppActions();
 
-  const version = appInfo?.version ?? (typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.3.2');
+  const version = appInfo?.version ?? (typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.0');
   const agVersion = appInfo?.antigravity?.version || (status.appVersion && status.appVersion !== 'fixture' ? status.appVersion : '');
   const targetAppDisplay = agVersion ? `Antigravity ${agVersion}` : t('about.antigravity_stable');
   const stateDir = appInfo?.stateDir ?? '';
   const checkingUpdate = updateCheck.status === 'checking';
+  const latestTag = updateCheck.latestVersion
+    ? updateCheck.latestVersion.startsWith('v')
+      ? updateCheck.latestVersion
+      : `v${updateCheck.latestVersion}`
+    : '';
+  const hasActiveUpdateFlow =
+    updateCheck.status === 'available' ||
+    updateCheck.status === 'downloading' ||
+    updateCheck.status === 'verifying' ||
+    updateCheck.status === 'readyToInstall' ||
+    updateCheck.status === 'installing';
+  const downloadPct =
+    typeof updateCheck.downloadProgressPercent === 'number' &&
+    Number.isFinite(updateCheck.downloadProgressPercent) &&
+    updateCheck.downloadProgressPercent > 0
+      ? Math.round(updateCheck.downloadProgressPercent)
+      : null;
+
+  // GitHub 限流解除前以「前往下载页」替代「重试」，到点后自动恢复重试。
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const retryAt = updateCheck.status === 'failed' && typeof updateCheck.retryAt === 'number' ? updateCheck.retryAt : null;
+  useEffect(() => {
+    if (retryAt === null) return;
+    const delay = retryAt - Date.now();
+    if (delay <= 0) {
+      setNowMs(Date.now());
+      return;
+    }
+    const timer = window.setTimeout(() => setNowMs(Date.now()), Math.min(delay + 500, 2_147_000_000));
+    return () => window.clearTimeout(timer);
+  }, [retryAt]);
+  const rateLimited = updateCheck.status === 'failed' && updateCheck.errorCode === 'rate_limited';
+  const rateLimitActive = rateLimited && (retryAt === null || retryAt > nowMs);
+  const failedMessage = (() => {
+    if (updateCheck.status !== 'failed') return '';
+    if (rateLimited) {
+      if (retryAt !== null && retryAt > nowMs) {
+        const time = new Date(retryAt).toLocaleTimeString(locale === 'en' ? 'en-US' : 'zh-CN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+        return t('about.status.rate_limited', { time });
+      }
+      return t('about.status.rate_limited_later');
+    }
+    if (updateCheck.errorCode === 'access_denied') return t('about.status.access_denied');
+    return t('about.status.failed', { message: maskText(updateCheck.error || '') });
+  })();
 
   const copyText = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      showToast(locale === 'en' ? 'Copied to clipboard' : '已复制到剪贴板');
+      showToast(t('common.copied_clipboard'));
     } catch {
       // Ignore clipboard error
     }
@@ -77,22 +127,37 @@ export const AboutPage = memo(function AboutPage() {
                 <span style={{ fontSize: 18, fontWeight: 700 }}>GravityBox</span>
                 <span className="gb-pill gb-pill-blue">v{version}</span>
               </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 3 }}>
-                {locale === 'en'
-                  ? 'Native Windows Companion for Antigravity · Localization, Quota, Accounts & Usage'
-                  : 'Antigravity Windows 原生伴侣 · 双语热汉化、配额监控、多账号切换与用量统计'}
-              </div>
             </div>
           </div>
-          <button
-            type="button"
-            className="gb-btn gb-btn-sm"
-            disabled={!reachable || checkingUpdate}
-            onClick={() => void checkForUpdates({ silent: false })}
-          >
-            <RotateCw size={11.5} className={checkingUpdate ? 'gb-spin' : undefined} />
-            <span>{t('about.check_update')}</span>
-          </button>
+          {/* Hero 右侧全状态仅保留 1 个操作按钮（对齐 macOS Apple HIG） */}
+          {!hasActiveUpdateFlow ? (
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              disabled={!reachable || checkingUpdate}
+              onClick={() => void checkForUpdates({ silent: false })}
+            >
+              <RotateCw size={11.5} className={checkingUpdate ? 'gb-spin' : undefined} />
+              <span>{t('about.check_update')}</span>
+            </button>
+          ) : updateCheck.status === 'installing' ? (
+            <button type="button" className="gb-btn gb-btn-primary gb-btn-sm" disabled>
+              <span>{t('about.installing_btn')}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="gb-btn gb-btn-primary gb-btn-sm"
+              onClick={openUpdateModal}
+            >
+              <span>
+                {(updateCheck.status === 'downloading' || updateCheck.status === 'verifying') &&
+                !updateCheck.downloadSilent
+                  ? t('about.view_progress')
+                  : t('about.view_update')}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Controlled Release Update Check Status Row (VC-P1-29) */}
@@ -124,35 +189,79 @@ export const AboutPage = memo(function AboutPage() {
               )}
               {updateCheck.status === 'available' && (
                 <span style={{ color: 'var(--blue-text)', fontWeight: 600 }}>
-                  {t('about.status.available', {
-                    tag: updateCheck.latestVersion
-                      ? (updateCheck.latestVersion.startsWith('v') ? updateCheck.latestVersion : `v${updateCheck.latestVersion}`)
-                      : '',
-                  })}
+                  {t('about.status.available', { tag: latestTag })}
                 </span>
+              )}
+              {updateCheck.status === 'downloading' && (
+                <>
+                  <RotateCw size={12} className="gb-spin" style={{ color: 'var(--blue)', flexShrink: 0 }} />
+                  <span style={{ color: 'var(--text)', fontWeight: 500 }}>
+                    {t('about.status.downloading', { tag: latestTag })}
+                  </span>
+                </>
+              )}
+              {updateCheck.status === 'verifying' && (
+                <>
+                  <RotateCw size={12} className="gb-spin" style={{ color: 'var(--blue)', flexShrink: 0 }} />
+                  <span style={{ color: 'var(--text)', fontWeight: 500 }}>
+                    {t('about.status.verifying', { tag: latestTag })}
+                  </span>
+                </>
+              )}
+              {updateCheck.status === 'readyToInstall' && (
+                <>
+                  <CheckCircle2 size={13} style={{ color: 'var(--success)', flexShrink: 0 }} />
+                  <span style={{ color: 'var(--text)', fontWeight: 600 }}>
+                    {t('about.status.ready', { tag: latestTag })}
+                  </span>
+                </>
+              )}
+              {updateCheck.status === 'installing' && (
+                <>
+                  <RotateCw size={12} className="gb-spin" style={{ color: 'var(--blue)', flexShrink: 0 }} />
+                  <span style={{ color: 'var(--text)', fontWeight: 500 }}>
+                    {t('about.status.installing', { tag: latestTag })}
+                  </span>
+                </>
               )}
               {updateCheck.status === 'failed' && (
                 <span style={{ color: 'var(--warning)' }}>
-                  {t('about.status.failed', { message: maskText(updateCheck.error || '') })}
+                  {failedMessage}
                 </span>
               )}
             </div>
 
-            {updateCheck.status === 'available' && (
+            {updateCheck.status === 'downloading' && (
+              <span className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', fontWeight: 500 }}>
+                {downloadPct !== null
+                  ? t('about.status.downloading_progress', { pct: downloadPct })
+                  : t('about.status.downloading_meta')}
+              </span>
+            )}
+            {updateCheck.status === 'installing' && (
+              <span style={{ fontSize: 11, color: 'var(--text-secondary)', fontWeight: 500 }}>
+                {t('about.status.installing_meta')}
+              </span>
+            )}
+            {updateCheck.status === 'failed' && rateLimitActive && (
               <button
                 type="button"
-                className="gb-btn gb-btn-primary gb-btn-sm"
-                onClick={openUpdateModal}
+                className="gb-btn gb-btn-sm"
+                onClick={() => void openExternalUrl(LATEST_RELEASE_URL).catch((e) => showToast(String(e), true))}
               >
-                <span>{t('about.view_update')}</span>
+                {t('about.open_download_page')}
               </button>
             )}
-            {updateCheck.status === 'failed' && (
+            {updateCheck.status === 'failed' && !rateLimitActive && (
               <button
                 type="button"
                 className="gb-btn gb-btn-sm"
                 disabled={!reachable || checkingUpdate}
-                onClick={() => void checkForUpdates({ silent: false })}
+                onClick={() =>
+                  updateCheck.latestVersion && appInfo?.installMode === 'nsis'
+                    ? openUpdateModal()
+                    : void checkForUpdates({ silent: false })
+                }
               >
                 {t('about.status.retry_meta')}
               </button>
@@ -285,9 +394,7 @@ export const AboutPage = memo(function AboutPage() {
               <ShieldCheck size={14} />
             </div>
             <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-              {locale === 'en'
-                ? 'Zero third-party telemetry. Antigravity binaries and app.asar are never modified; credentials remain stored locally in Windows Credential Manager.'
-                : '零第三方遥测外联。绝不修改官方 Antigravity.exe 与 app.asar，所有账号凭据均仅安全存储于本机 Windows Credential Manager。'}
+              {t('about.security.local_notice')}
             </div>
           </div>
         </div>

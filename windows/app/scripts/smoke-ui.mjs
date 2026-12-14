@@ -29,7 +29,7 @@ const MIME_TYPES = {
 };
 
 export const UNRESOLVED_I18N_KEY_RE =
-  /\b(?:nav|overview|accounts|usage|usage_log|settings|about|menu_panel|quota|ssh|common|status|sidebar|maintenance|pricing_sheet|assistant_account|oauth)\.[a-z][a-z0-9_.-]+\b/g;
+  /\b(?:nav|overview|accounts|usage|usage_log|insights|annual_report|settings|about|menu_panel|quota|ssh|common|status|sidebar|maintenance|pricing_sheet|assistant_account|oauth)\.[a-z][a-z0-9_.-]+\b/g;
 
 /** Scan windows/app/src for any var(--*) CSS custom property not declared in styles/tokens.css. */
 export async function findUndefinedCssVariables(srcRoot = join(appRoot, 'src')) {
@@ -171,7 +171,7 @@ export function resolveSmokeBrowserBin({ env = process.env, platform = process.p
 }
 
 /** Build the browser init script that installs a faithful Tauri 2 IPC & event mock using synthetic privacy-safe data. */
-export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 'zh-Hans', initialTheme = 'light', fixtureProfile = 'default' } = {}) {
+export function buildTauriMockInitScript({ version = '1.4.0', initialLanguage = 'zh-Hans', initialTheme = 'light', fixtureProfile = 'default' } = {}) {
   const configJson = JSON.stringify({ version, initialLanguage, initialTheme, fixtureProfile });
   return `(() => {
     const SEED = ${configJson};
@@ -959,6 +959,402 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           };
         case 'usage_snapshot_release':
           return { ok: true };
+        case 'insights_summary': {
+          const isEn = state.uiConfig?.appLanguage === 'en';
+          const heatmapRow = [0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 6, 5, 3, 4, 5, 6, 5, 4, 3, 4, 7, 9, 11, 5];
+          return {
+            ok: true,
+            report: {
+              schema_version: 2,
+              meta: {
+                range: payload.range || '90d',
+                actual_start_date: '2026-09-10',
+                actual_end_date: todayIso,
+                covered_days: 88,
+                active_days: 42,
+                total_requests: 1480,
+                priced_token_pct: 100,
+                available_years: [2026, 2025],
+              },
+              filters: {
+                selected_account_id: payload.accountId || 'all',
+                selected_environment_id: payload.environmentId || 'all',
+                has_ssh_data: true,
+              },
+              available_accounts: [
+                { id: 'acc-1', email: 'alice@example.test', name: 'Alice', label: 'Alice' },
+                { id: 'acc-2', email: 'bob@example.test', name: 'Bob', label: 'Bob' },
+              ],
+              available_environments: [
+                { id: 'local', kind: 'local', label: isEn ? 'Local' : '本机' },
+                { id: 'ssh:dev-box.example.test', kind: 'ssh', host_label: 'dev-box', label: 'dev-box', online: true },
+              ],
+              card_order: ['quota_value', 'compute_value', 'model_mix', 'cache_hit', 'coding_rhythm', 'token_velocity', 'session_depth', 'dev_profile'],
+              card_groups: [
+                {
+                  id: 'spotlight',
+                  title: isEn ? 'Identity & Partners' : '核心画像与搭档',
+                  cards: [
+                    { id: 'dev_profile', weight: 'hero' },
+                    { id: 'model_mix', weight: 'wide' },
+                  ],
+                },
+                {
+                  id: 'efficiency_value',
+                  title: isEn ? 'Efficiency, Value & Quota' : '效率、价值与配额',
+                  cards: [
+                    { id: 'compute_value', weight: 'standard' },
+                    { id: 'cache_hit', weight: 'standard' },
+                  ],
+                },
+                {
+                  id: 'rhythm_experience',
+                  title: isEn ? 'Rhythm, Depth & Velocity' : '节律、深潜与体感',
+                  cards: [
+                    { id: 'coding_rhythm', weight: 'standard' },
+                    { id: 'session_depth', weight: 'standard' },
+                    { id: 'token_velocity', weight: 'standard' },
+                    { id: 'quota_value', weight: 'standard' },
+                  ],
+                },
+              ],
+              cards: {
+                quota_value: {
+                  id: 'quota_value',
+                  title: isEn ? 'Quota Value' : '额度价值',
+                  subtitle: isEn ? 'PRO 5h pool estimate' : 'PRO 5h 池估算',
+                  headline_value: '$42.6',
+                  headline_unit: '/ 5h',
+                  summary_line: isEn ? '4 valid cycles' : '4 个有效周期',
+                  badge: 'PRO',
+                  metrics: [
+                    { id: 'avg', label: isEn ? 'Cycle Avg' : '周期均值', value: '$42.2', detail: '4 cycles' },
+                    { id: 'latest', label: isEn ? 'Latest' : '最近周期', value: '$42.6', detail: '12-03' },
+                    { id: 'cache', label: isEn ? 'Avg Cache' : '平均缓存', value: '82%', detail: '5h' },
+                  ],
+                  insights: [
+                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Cycle Value Steady' : '满额等效稳定', detail: isEn ? 'Recent 4 cycles averaged $42.2 equivalent value.' : '近 4 个有效周期平均等效价值约 $42.2。' },
+                  ],
+                  narrative: [isEn ? 'Steady full-cycle equivalent value.' : '近 4 个有效周期平均等效价值约 $42.6。'],
+                  sparkline: [36.2, 41.8, 44.5, 42.6],
+                  has_data: true,
+                  data: {
+                    status: 'ready',
+                    valid_cycle_count: 4,
+                    series: [
+                      {
+                        series_id: 'claude-5h-pro',
+                        pool_key: 'claude',
+                        pool_display_name: 'Claude',
+                        window_kind: '5h',
+                        subscription_tier: 'PRO',
+                        avg_implied_full_usd: 42.2,
+                        points: [
+                          { snapshot_key: 'a1b2c3d4e5f60001', date_label: '2026-11-01', implied_full_usd: 36.2, cache_rate_pct: 78, is_rough: true },
+                          { snapshot_key: 'a1b2c3d4e5f60002', date_label: '2026-12-03', implied_full_usd: 42.6, cache_rate_pct: 84, is_rough: false },
+                        ],
+                      },
+                    ],
+                    series_summaries: [
+                      {
+                        series_id: 'claude-5h-pro',
+                        pool_key: 'claude',
+                        pool_display_name: 'Claude',
+                        window_kind: '5h',
+                        subscription_tier: 'PRO',
+                        headline_value: '$42.6',
+                        headline_unit: '/ 5h',
+                        avg_implied_full_usd: 42.2,
+                        metrics: [
+                          { id: 'avg', label: isEn ? 'Cycle Avg' : '周期均值', value: '$42.2', detail: '4 cycles' },
+                          { id: 'latest', label: isEn ? 'Latest' : '最近周期', value: '$42.6', detail: '12-03' },
+                          { id: 'cache', label: isEn ? 'Avg Cache' : '平均缓存', value: '82%', detail: '5h' },
+                        ],
+                      },
+                    ],
+                  },
+                },
+                compute_value: {
+                  id: 'compute_value',
+                  title: isEn ? 'Compute Value' : '算力账单',
+                  subtitle: isEn ? 'API equivalent' : '等效 API 价值',
+                  headline_value: '$410.25',
+                  headline_unit: isEn ? 'Saved $184' : '省 $184',
+                  summary_line: isEn ? '128M tokens' : '1.28 亿 tokens',
+                  metrics: [
+                    { id: 'gross', label: isEn ? 'Pre-cache' : '缓存前', value: '$594.3', detail: '-31%' },
+                    { id: 'saved', label: isEn ? 'Cache Saved' : '缓存省下', value: '$184.0', detail: '1.45×' },
+                    { id: 'unit', label: isEn ? 'Effective Rate' : '折合单价', value: '$3.2/1M', detail: '100%' },
+                  ],
+                  insights: [
+                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Cache Cut Cost 31%' : '缓存压低 31.0% 算力成本', detail: isEn ? 'Peak landed on 12-04 ($61.0).' : '峰值出现在 12-04（$61.0）。' },
+                  ],
+                  narrative: [isEn ? 'Balanced daily compute usage.' : '日均算力消耗平稳。'],
+                  sparkline: [24, 38, 52, 61],
+                  has_data: true,
+                  data: {
+                    pricing_coverage: 'full',
+                    total_usd: 410.25,
+                    total_cache_saved_usd: 184,
+                    total_gross_usd: 594.25,
+                    cache_save_pct: 31,
+                    cost_breakdown: { output_usd: 190, input_usd: 95, cache_write_usd: 75, cache_read_usd: 50.25, cache_read_gross_saved_usd: 205, cache_write_premium_usd: 21, net_cache_saved_usd: 184, has_breakdown: true },
+                    buckets: [
+                      { label: '2026-11-28', usd: 24, cache_saved_usd: 11, tokens: 9000000 },
+                      { label: '2026-12-04', usd: 61, cache_saved_usd: 28, tokens: 22800000 },
+                    ],
+                  },
+                },
+                model_mix: {
+                  id: 'model_mix',
+                  title: isEn ? 'Model Mix' : '模型偏好',
+                  subtitle: isEn ? 'Top model share' : '主力模型占比',
+                  headline_value: 'Claude Opus',
+                  headline_unit: '54%',
+                  badge: isEn ? 'Dual Core' : '双核主力',
+                  summary_line: isEn ? '4 models · 54% primary' : '4 款模型 · 主力占 54%',
+                  metrics: [
+                    { id: 'top', label: isEn ? 'Primary' : '主力引擎', value: '54%', detail: 'Claude Opus' },
+                    { id: 'deep', label: isEn ? 'Deep Effort' : '深度思考', value: '38%', detail: 'H/XH/MAX' },
+                    { id: 'handoff', label: isEn ? 'Multi-Model' : '多模接力', value: '22%', detail: '14 sessions' },
+                  ],
+                  insights: [
+                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Opus Leads Architecture' : 'Claude Opus 承担 54% 主力吞吐', detail: isEn ? 'Deep thinking concentrates in long sessions.' : '深度思考档集中于长会话攻坚。' },
+                  ],
+                  narrative: [isEn ? 'Claude Opus leads deep coding.' : 'Claude Opus 为主力编码模型。'],
+                  sparkline: [54, 31, 15],
+                  has_data: true,
+                  data: {
+                    default_sub_mode: 0,
+                    deep_thinking_share_pct: 38,
+                    has_other_trend_series: true,
+                    top_models: [
+                      { model: 'claude-opus-4-6', display_name: 'Claude Opus 4.6', short_name: 'Opus 4.6', share_pct: 54, requests: 640, tokens: 69000000, usd: 221.5 },
+                      { model: 'gemini-3-pro', display_name: 'Gemini 3 Pro', short_name: '3 Pro', share_pct: 31, requests: 480, tokens: 39000000, usd: 127.2 },
+                      { model: 'gemini-3-flash', display_name: 'Gemini 3 Flash', short_name: '3 Flash', share_pct: 15, requests: 360, tokens: 20000000, usd: 61.5 },
+                    ],
+                    trend_models: ['claude-opus-4-6', 'gemini-3-pro'],
+                    trend_model_labels: { 'claude-opus-4-6': 'Claude Opus 4.6', 'gemini-3-pro': 'Gemini 3 Pro' },
+                    trend_buckets: [
+                      { label: '2026-10', shares: { 'claude-opus-4-6': 44, 'gemini-3-pro': 41, __other__: 15 } },
+                      { label: '2026-11', shares: { 'claude-opus-4-6': 52, 'gemini-3-pro': 33, __other__: 15 } },
+                      { label: '2026-12', shares: { 'claude-opus-4-6': 58, 'gemini-3-pro': 29, __other__: 13 } },
+                    ],
+                    handoff_pairs: [
+                      { from_model: 'claude-opus-4-6', from_display_name: 'Claude Opus', to_model: 'gemini-3-flash', to_display_name: 'Gemini 3 Flash', count: 12 },
+                    ],
+                  },
+                },
+                cache_hit: {
+                  id: 'cache_hit',
+                  title: isEn ? 'Cache Hit' : '缓存效率',
+                  subtitle: isEn ? 'Prompt cache ratio' : '提示缓存命中率',
+                  headline_value: '82.4%',
+                  headline_unit: isEn ? 'Hit Rate' : '命中率',
+                  summary_line: isEn ? 'Saved ~$184' : '约省 $184',
+                  metrics: [
+                    { id: 'warm', label: isEn ? 'Warm Hit' : '热命中率', value: '86.1%', detail: '≥75%' },
+                    { id: 'reuse', label: isEn ? 'Write Reuse' : '读写回报', value: '6.8×', detail: 'Cache' },
+                    { id: 'gt200k', label: '>200K', value: '12%', detail: 'Prompt' },
+                  ],
+                  insights: [
+                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Healthy Context Reuse' : '长上下文缓存稳定高于 75% 基线', detail: isEn ? '82.4% of prompt tokens served from cache.' : '82.4% 的提示 Token 直接命中缓存。' },
+                  ],
+                  narrative: [isEn ? 'Strong context reuse.' : '长上下文复用良好。'],
+                  sparkline: [76, 80.5, 84.2, 82.4],
+                  has_data: true,
+                  data: {
+                    overall_hit_rate_pct: 82.4,
+                    cached_share_pct: 82.4,
+                    write_share_pct: 9.2,
+                    uncached_share_pct: 8.4,
+                    buckets: [
+                      { label: '2026-11', hit_rate_pct: 76, cached_tokens: 18000000 },
+                      { label: '2026-12', hit_rate_pct: 82.4, cached_tokens: 24000000 },
+                    ],
+                    by_model: [
+                      { display_name: 'Claude Opus', hit_rate_pct: 85.1, write_share_pct: 8.4, cached_tokens: 21000000, requests: 640 },
+                      { display_name: 'Gemini 3 Pro', hit_rate_pct: 78.2, write_share_pct: 10.1, cached_tokens: 14000000, requests: 480 },
+                    ],
+                    prompt_size_buckets: [
+                      { id: 'le_32k', requests: 420, share_pct: 28.4, tokens: 8000000 },
+                      { id: '32k_100k', requests: 610, share_pct: 41.2, tokens: 38000000 },
+                      { id: '100k_200k', requests: 290, share_pct: 19.6, tokens: 44000000 },
+                      { id: 'gt_200k', requests: 160, share_pct: 10.8, tokens: 38000000 },
+                    ],
+                  },
+                },
+                coding_rhythm: {
+                  id: 'coding_rhythm',
+                  title: isEn ? 'Coding Rhythm' : '编码节律',
+                  subtitle: isEn ? 'Peak hour' : '高频时段',
+                  headline_value: '22:00',
+                  headline_unit: isEn ? 'Peak' : '峰值',
+                  badge: isEn ? 'Evening Flow' : '晚间心流',
+                  summary_line: isEn ? '42 active days · 14d streak' : '活跃 42 天 · 最长连击 14 天',
+                  metrics: [
+                    { id: 'streak', label: isEn ? 'Streak' : '最长连击', value: isEn ? '14d' : '14 天', detail: '11-18 ~ 12-01' },
+                    { id: 'split', label: isEn ? 'Weekday' : '工作日', value: '74%', detail: '26%' },
+                    { id: 'night', label: isEn ? 'Late Night' : '深夜时刻', value: '01:40', detail: '11-24' },
+                  ],
+                  insights: [
+                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Golden Flow 21:00–23:59' : '黄金心流集中在 21:00–23:59', detail: isEn ? 'Weekday intensity dominates at 74%.' : '工作日占比 74%，最长连击 14 天。' },
+                  ],
+                  narrative: [isEn ? 'Evening focus window.' : '晚间集中编码。'],
+                  sparkline: [2, 8, 16, 38, 20],
+                  has_data: true,
+                  data: {
+                    peak_hour: 22,
+                    weekday_share_pct: 74,
+                    weekend_share_pct: 26,
+                    hourly_requests: [0, 0, 0, 0, 0, 0, 0, 2, 5, 12, 18, 16, 10, 14, 20, 22, 19, 15, 12, 18, 28, 34, 42, 21],
+                    heatmap_requests: [heatmapRow, heatmapRow, heatmapRow, heatmapRow, heatmapRow, heatmapRow, heatmapRow],
+                    daily: [
+                      { date: '2026-12-01', requests: 42, tokens: 3200000 },
+                      { date: '2026-12-02', requests: 28, tokens: 2100000 },
+                      { date: '2026-12-04', requests: 65, tokens: 5600000 },
+                    ],
+                  },
+                },
+                token_velocity: {
+                  id: 'token_velocity',
+                  title: isEn ? 'Token Velocity' : '生成速度',
+                  subtitle: isEn ? 'Weighted output speed' : '加权输出速率',
+                  headline_value: '148.6',
+                  headline_unit: 'tok/s',
+                  summary_line: isEn ? 'Median TTFT 1.42s · P90 3.10s' : '中位首字 1.42s · P90 3.10s',
+                  metrics: [
+                    { id: 'tps', label: isEn ? 'Avg Speed' : '加权速率', value: '148.6', detail: 'tok/s' },
+                    { id: 'ttft', label: isEn ? 'Median TTFT' : '中位首字', value: '1.42s', detail: 'P90 3.10s' },
+                    { id: 'stream', label: isEn ? 'Streaming' : '流式时长', value: '2.4h', detail: '90d' },
+                  ],
+                  insights: [
+                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Responsive Streaming' : '输出速率流畅，思考延迟税 +0.8s', detail: isEn ? 'Deep thinking adds 0.8s median TTFT.' : '深度思考档中位首字仅增加 0.8 秒。' },
+                  ],
+                  narrative: [isEn ? 'Smooth token streaming.' : '近期输出流畅。'],
+                  sparkline: [128, 142, 156, 148.6],
+                  has_data: true,
+                  data: {
+                    avg_tps: 148.6,
+                    median_ttft_sec: 1.42,
+                    p90_ttft_sec: 3.1,
+                    buckets: [
+                      { label: '2026-11', avg_tps: 132.4, median_ttft_sec: 1.55, p90_ttft_sec: 3.4 },
+                      { label: '2026-12', avg_tps: 148.6, median_ttft_sec: 1.42, p90_ttft_sec: 3.1 },
+                    ],
+                    by_model: [
+                      { display_name: 'Gemini 3 Flash', short_name: '3 Flash', avg_tps: 214.0, median_ttft_sec: 0.92, p90_ttft_sec: 1.8 },
+                      { display_name: 'Claude Opus', short_name: 'Opus 4.6', avg_tps: 118.4, median_ttft_sec: 1.85, p90_ttft_sec: 3.6 },
+                    ],
+                    by_effort: [
+                      { group: 'standard', requests: 920, avg_tps: 162.0, median_ttft_sec: 1.15, p90_ttft_sec: 2.3 },
+                      { group: 'deep', requests: 560, avg_tps: 128.5, median_ttft_sec: 1.95, p90_ttft_sec: 4.1 },
+                    ],
+                  },
+                },
+                session_depth: {
+                  id: 'session_depth',
+                  title: isEn ? 'Session Depth' : '会话深度',
+                  subtitle: isEn ? 'Steps per session' : '单会话推理步数',
+                  headline_value: '18.4',
+                  headline_unit: isEn ? 'steps' : '步/会话',
+                  badge: 'SSH 26%',
+                  summary_line: isEn ? 'Max 96 steps · P90 42 steps' : '最长 96 步 · P90 42 步',
+                  metrics: [
+                    { id: 'med', label: isEn ? 'Median' : '中位步数', value: isEn ? '14 steps' : '14 步', detail: 'P90 42' },
+                    { id: 'max', label: isEn ? 'Deepest' : '最长战役', value: isEn ? '96 steps' : '96 步', detail: 'Claude Opus' },
+                    { id: 'ssh', label: 'SSH', value: '26%', detail: 'dev-box' },
+                  ],
+                  insights: [
+                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Deep Multi-Step Threads' : '偏好多步长线攻坚', detail: isEn ? '36% of sessions exceed 20 reasoning steps.' : '36% 会话超过 20 步推理。' },
+                  ],
+                  narrative: [isEn ? 'Deep engineering sessions.' : '偏向多轮深度开发。'],
+                  sparkline: [18, 46, 28, 8],
+                  has_data: true,
+                  data: {
+                    median_turns: 14,
+                    p90_turns: 42,
+                    distribution: [
+                      { id: 'short', label: isEn ? 'Quick' : '短问', range_label: '1–5', sessions: 18, share_pct: 18 },
+                      { id: 'medium', label: isEn ? 'Standard' : '常规', range_label: '6–20', sessions: 46, share_pct: 46 },
+                      { id: 'long', label: isEn ? 'Deep' : '长线', range_label: '21–60', sessions: 28, share_pct: 28 },
+                      { id: 'deep', label: isEn ? 'Marathon' : '深潜', range_label: '61+', sessions: 8, share_pct: 8 },
+                    ],
+                    by_model: [
+                      { display_name: 'Claude Opus', sessions: 42, avg_turns: 24.5, median_turns: 19, p90_turns: 48, deep_share_pct: 45 },
+                      { display_name: 'Gemini 3 Pro', sessions: 31, avg_turns: 13.2, median_turns: 10, p90_turns: 28, deep_share_pct: 22 },
+                    ],
+                    environment_share: { has_ssh: true, local_share_pct: 74, ssh_share_pct: 26 },
+                  },
+                },
+                dev_profile: {
+                  id: 'dev_profile',
+                  title: isEn ? 'Dev Profile' : '开发画像',
+                  subtitle: isEn ? 'Local signature' : '本机特征画像',
+                  headline_value: isEn ? 'Night Architect' : '深夜架构师',
+                  headline_unit: '',
+                  badge: isEn ? '42 active days' : '42 活跃日',
+                  summary_line: isEn ? 'Deep focus · High cache' : '深度长会话 · 高缓存',
+                  insights: [
+                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Orthogonal Balance' : '高复用与深夜深潜双核驱动', detail: isEn ? 'Driven by 82.4% cache reuse and deep evening sessions.' : '由 82.4% 高缓存复用与晚间深度攻坚共同塑造。' },
+                  ],
+                  narrative: [isEn ? 'Late-evening deep dives.' : '晚间攻坚并善用缓存。'],
+                  sparkline: [82, 74, 91, 68],
+                  has_data: true,
+                  data: {
+                    status: 'ready',
+                    archetype_tagline: isEn ? 'Late-night deep architecture with disciplined context reuse.' : '擅长晚间深度攻坚与高复用长上下文协作。',
+                    modifiers: [
+                      { id: 'night_owl', label: isEn ? 'Night Owl' : '夜航选手', detail: '22:00' },
+                      { id: 'high_cache', label: isEn ? 'Cache Master' : '缓存达人', detail: '82.4%' },
+                    ],
+                    traits: isEn ? ['Night Owl', 'Cache Master'] : ['夜航选手', '缓存达人'],
+                    dimensions: [
+                      { id: 'cache_reuse', label: isEn ? 'Cache Reuse' : '上下文复用', axis_short_label: isEn ? 'Cache' : '复用', score_pct: 84, value_label: '82.4%', detail: '≥75%' },
+                      { id: 'deep_thinking', label: isEn ? 'Deep Thinking' : '深度思考', axis_short_label: isEn ? 'Thinking' : '思考', score_pct: 76, value_label: '38%', detail: 'H/XH/MAX' },
+                      { id: 'session_depth', label: isEn ? 'Session Depth' : '长线攻坚', axis_short_label: isEn ? 'Depth' : '深潜', score_pct: 81, value_label: '18.4', detail: 'P90 42' },
+                      { id: 'model_agility', label: isEn ? 'Model Agility' : '多模广度', axis_short_label: isEn ? 'Models' : '多模', score_pct: 68, value_label: '4', detail: 'Multi-model' },
+                      { id: 'cadence_stability', label: isEn ? 'Cadence' : '节律稳定', axis_short_label: isEn ? 'Cadence' : '节律', score_pct: 74, value_label: '42d', detail: '14d streak' },
+                    ],
+                    highlights: [
+                      { id: 'streak', label: isEn ? 'Longest Streak' : '最长连击', value: isEn ? '14 days' : '14 天', detail: '2026-11-18 ~ 12-01' },
+                      { id: 'peak', label: isEn ? 'Peak Day' : '单日巅峰', value: '5.6M', detail: '2026-12-04' },
+                      { id: 'deepest', label: isEn ? 'Deepest Dive' : '最长深潜', value: isEn ? '96 steps' : '96 步', detail: 'Claude Opus' },
+                    ],
+                  },
+                },
+              },
+            },
+          };
+        }
+        case 'annual_report': {
+          const isEn = state.uiConfig?.appLanguage === 'en';
+          return {
+            ok: true,
+            report: {
+              has_data: true,
+              available_years: [2026, 2025],
+              slides: [
+                { id: 'cover', eyebrow: '01 / 06', title: isEn ? 'Your 2026' : '你的 2026', headline_value: '128.0M', headline_unit: 'Tokens', caption: '2026-09-10 – ' + todayIso, bullets: [isEn ? '1,480 calls' : '1,480 次调用'], data: {} },
+                { id: 'model_journey', eyebrow: '02 / 06', title: isEn ? 'Your Core Engine & Stack' : '最默契的主力与演进', headline_value: 'Claude Opus', headline_unit: '54%', caption: isEn ? 'Model share & evolution' : '本命引擎与时代演变', bullets: [], data: { top_models: [{ display_name: 'Claude Opus', share_pct: 54 }, { display_name: 'Gemini Pro', share_pct: 31 }], months: [{ month: '2026-10', display_name: 'Gemini Pro', share_pct: 52, month_tokens: 40_000_000, intensity_pct: 80 }, { month: '2026-11', display_name: 'Claude Opus', share_pct: 60, month_tokens: 50_000_000, intensity_pct: 100 }] } },
+                { id: 'compute_alchemy', eyebrow: '03 / 06', title: isEn ? 'The Compound Power of Cache' : '上下文复用的复利奇迹', headline_value: '$410.25', headline_unit: '82.4%', caption: isEn ? 'Monthly spend & cache savings' : '月度算力与缓存节省', bullets: [], data: { monthly: [{ month: '2026-10', usd: 120, cache_saved_usd: 220 }, { month: '2026-11', usd: 180, cache_saved_usd: 340 }, { month: '2026-12', usd: 110.25, cache_saved_usd: 195 }] } },
+                { id: 'rhythm_and_depth', eyebrow: '04 / 06', title: isEn ? 'When Flow Runs Deep' : '心流节律与最深一役', headline_value: '22:00', headline_unit: isEn ? '96 steps' : '96 步', caption: isEn ? 'Hourly activity & deep threads' : '24 小时生物钟与深潜战役', bullets: [], data: { hourly_requests: [0,0,0,0,0,0,0,2,5,12,18,16,10,14,20,22,19,15,12,18,28,34,42,21] } },
+                { id: 'memorable_moments', eyebrow: '05 / 06', title: isEn ? 'Timestamps Worth Keeping' : '值得铭记的时间坐标', headline_value: '2026-10-18', headline_unit: '130.3M', caption: isEn ? 'Three real moments' : '三帧真实瞬间', bullets: [], data: {} },
+                { id: 'dev_profile', eyebrow: '06 / 06', title: isEn ? 'Developer Passport' : '年度开发者档案', headline_value: isEn ? 'Midnight Architect' : '午夜星轨建筑师', headline_unit: '2026', caption: 'GravityBox', bullets: [], data: { traits: isEn ? ['Night Owl', 'Cache Master'] : ['夜航选手', '缓存达人'] } },
+              ],
+            },
+          };
+        }
+        case 'insights_poster_svg': {
+          const isLong = payload.kind === 'annual_long';
+          const h = isLong ? 2400 : 1440;
+          const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="' + h + '" viewBox="0 0 1080 ' + h + '"><rect width="1080" height="' + h + '" fill="#111214"/><text x="68" y="120" fill="#F4F0E8" font-size="48">GravityBox</text></svg>';
+          if (isLong) {
+            return { ok: true, width: 1080, height: h, svg, suggestedFilename: 'GravityBox-Replay-2026-long.png' };
+          }
+          const pages = Array.from({ length: 6 }, () => ({ width: 1080, height: 1440, svg }));
+          return { ok: true, width: 1080, height: 1440, svg, pages, suggestedFilename: 'GravityBox-Replay-2026.png' };
+        }
         case 'maintenance_scan':
           return buildMaintenanceScan();
         case 'maintenance_preflight':
@@ -1016,6 +1412,7 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           state.pricingAutoSync = Boolean(payload.enabled);
           return { ok: true };
         case 'release_update_check':
+          if (state.releaseUpdateReply) return state.releaseUpdateReply;
           return {
             ok: true,
             currentVersion: SEED.version,
@@ -1024,14 +1421,85 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
             releaseUrl: 'https://github.com/Enzoo404/gravitybox/releases/tag/v' + SEED.version,
             publishedAt: '2026-11-28T00:00:00Z',
           };
+        case 'release_update_download_start':
+          state.updateDownloadState = state.nextUpdateDownloadState || {
+            phase: 'downloading',
+            version: payload.version || '9.9.9',
+            tagName: payload.tagName || 'v9.9.9',
+            downloadedBytes: 12 * 1024 * 1024,
+            totalBytes: 25 * 1024 * 1024,
+            percent: 48,
+            silent: Boolean(payload.silent),
+            cached: false,
+            error: null,
+            errorCode: null,
+          };
+          return { ok: true, state: state.updateDownloadState };
+        case 'release_update_download_status':
+          return {
+            ok: true,
+            state: state.updateDownloadState || {
+              phase: 'idle',
+              version: null,
+              tagName: null,
+              downloadedBytes: 0,
+              totalBytes: null,
+              percent: null,
+              silent: false,
+              cached: false,
+              error: null,
+              errorCode: null,
+            },
+          };
+        case 'release_update_download_cancel':
+          state.updateDownloadState = {
+            ...(state.updateDownloadState || {}),
+            phase: 'cancelled',
+            silent: false,
+          };
+          return { ok: true, state: state.updateDownloadState };
         case 'language_set':
           state.uiConfig.appLanguage = payload.language || 'system';
           return { ok: true };
         case 'hud_set':
           state.uiConfig.hudEnabled = Boolean(payload.enabled);
           return { ok: true };
+        case 'privacy_mask_set':
+          state.uiConfig.privacyMaskAccounts = Boolean(payload.enabled);
+          return { ok: true, privacyMaskAccounts: Boolean(payload.enabled) };
         case 'task_list':
           return { ok: true, tasks: [] };
+        case 'account_save_current':
+        case 'account_export_backup':
+        case 'account_switch':
+        case 'account_switch_rollback':
+        case 'account_rename':
+        case 'account_delete':
+        case 'account_reorder':
+        case 'auto_switch_set':
+        case 'pause':
+        case 'resume':
+        case 'translation_set':
+          if (state.backendOverrides && Object.prototype.hasOwnProperty.call(state.backendOverrides, command)) {
+            const override = state.backendOverrides[command];
+            delete state.backendOverrides[command];
+            return typeof override === 'function' ? override(payload) : override;
+          }
+          return { ok: true };
+        case 'account_switch_preflight':
+          if (state.backendOverrides && Object.prototype.hasOwnProperty.call(state.backendOverrides, command)) {
+            const override = state.backendOverrides[command];
+            delete state.backendOverrides[command];
+            return typeof override === 'function' ? override(payload) : override;
+          }
+          return {
+            ok: true,
+            uiRunning: false,
+            insidersRunning: false,
+            detachedDaemonCount: 0,
+            detachedDaemonKinds: [],
+            detachedDaemonPids: [],
+          };
         case 'quota_refresh_start':
         case 'quota_refresh_all':
         case 'quota_refresh':
@@ -1043,7 +1511,7 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           }
           return { ok: true, refreshed: true };
         default:
-          return { ok: true };
+          throw new Error('Unregistered mock backend command: ' + String(command));
       }
     };
 
@@ -1088,12 +1556,18 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           case 'save_ui_config':
             state.uiConfig = { ...state.uiConfig, ...(args.config || {}) };
             return { ...state.uiConfig };
+          case 'broadcast_privacy_mask':
+            return null;
           case 'get_app_info':
             return {
               version: SEED.version,
               stateDir: 'C:\\\\Users\\\\demo\\\\AppData\\\\Roaming\\\\GravityBox',
               pipeName: '\\\\\\\\.\\\\pipe\\\\gravitybox-0123456789abcdef-fedcba9876543210',
               osLabel: 'Windows 11 x86_64 (Smoke Mock)',
+              installMode: state.installMode || 'nsis',
+              installDir: (state.installMode || 'nsis') === 'nsis'
+                ? 'C:\\\\Users\\\\demo\\\\AppData\\\\Local\\\\Programs\\\\GravityBox'
+                : null,
               antigravity: {
                 installDir: 'C:\\\\Users\\\\demo\\\\AppData\\\\Local\\\\Programs\\\\Antigravity',
                 exePath: 'C:\\\\Users\\\\demo\\\\AppData\\\\Local\\\\Programs\\\\Antigravity\\\\Antigravity.exe',
@@ -1103,6 +1577,18 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
                 debugPortReady: true,
               },
             };
+          case 'consume_post_update_notice':
+            return state.postUpdateNotice || null;
+          case 'install_windows_update':
+            state.installedUpdateVersions = state.installedUpdateVersions || [];
+            state.installedUpdateVersions.push(args?.version || '');
+            if (state.holdInstallPending) {
+              return await new Promise((resolve, reject) => {
+                state.releasePendingInstall = resolve;
+                state.rejectPendingInstall = reject;
+              });
+            }
+            return null;
           case 'get_autostart':
             return state.autostart;
           case 'set_autostart':
@@ -1126,8 +1612,12 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           case 'restart_backend':
           case 'launch_antigravity_cmd':
           case 'save_json_file':
+          case 'save_csv_file':
+          case 'save_binary_file':
           case 'quit_app':
             return null;
+          case 'plugin:dialog|save':
+            return state.nextSaveDialogPath || null;
           case 'safe_relaunch_antigravity_cmd':
             return { ok: true, debugPortReady: true, needsBackgroundExitConfirmation: false, reason: 'ready', message: 'Ready' };
           case 'quit_antigravity_and_wait_cmd':
@@ -1219,7 +1709,7 @@ async function waitUntil(fn, timeoutMs = 10000, label = 'condition') {
   throw new Error(`等待超时 [${label}]${lastErr ? ': ' + lastErr.message : ''}`);
 }
 
-export function startDistServer({ preview = false, version = '1.3.0' } = {}) {
+export function startDistServer({ preview = false, version = '1.4.0' } = {}) {
   const mockScript = preview ? buildTauriMockInitScript({ version }) : null;
   return new Promise((resolveSrv, rejectSrv) => {
     const server = createServer(async (req, res) => {
@@ -1297,7 +1787,7 @@ async function assertViewHealthy(cdp, label, errors) {
 
 async function runSmoke({ screenshotDir = null } = {}) {
   const pkg = JSON.parse(await readFile(join(appRoot, 'package.json'), 'utf8'));
-  const version = pkg.version || '1.3.0';
+  const version = pkg.version || '1.4.0';
   if (!existsSync(join(distDir, 'index.html'))) {
     throw new Error(`未找到生产前端构建产物：${join(distDir, 'index.html')}，请先运行 npm --prefix windows/app run build`);
   }
@@ -1396,7 +1886,10 @@ async function runSmoke({ screenshotDir = null } = {}) {
         source: buildTauriMockInitScript({ version, initialTheme, initialLanguage, fixtureProfile }),
       });
       await cdp.send('Page.navigate', { url: `${origin}/index.html${hash}` });
-      await waitUntil(async () => cdp.evaluate(`document.readyState === 'complete' && (document.body?.innerText?.trim()?.length || 0) > 40`), 10000, `render ${hash}`);
+      const readyExpr = hash.includes('#annual')
+        ? `document.readyState === 'complete' && Boolean(document.querySelector('[data-testid="annual-report-modal"]'))`
+        : `document.readyState === 'complete' && (document.body?.innerText?.trim()?.length || 0) > 40`;
+      await waitUntil(async () => cdp.evaluate(readyExpr), 10000, `render ${hash}`);
       return { cdp, errors, targetId };
     };
 
@@ -1456,7 +1949,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await main.evaluate(`document.querySelector('.gb-privacy-eye-btn')?.click()`);
       await waitUntil(async () => main.evaluate(`document.querySelector('.gb-privacy-eye-btn')?.getAttribute('aria-pressed') === 'false' && document.body.innerText.includes('alice@example.test')`), 5000, 'privacy mask off');
 
-      // Open and close AddAccountModal
+      // Open AddAccountModal and verify B07-01 negative business-error paths (save & backup)
       const openedAddAccount = await main.evaluate(`(() => {
         const btn = Array.from(document.querySelectorAll('.gb-page-header button')).find(b => /管理账号|添加账号|Manage Accounts|Add Account/i.test(b.textContent || ''));
         if (!btn) return false;
@@ -1466,8 +1959,92 @@ async function runSmoke({ screenshotDir = null } = {}) {
       assert.equal(openedAddAccount, true, '账号页未找到管理/添加账号按钮');
       await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('.gb-modal-overlay'))`), 5000, 'add account modal open');
       await assertViewHealthy(main, '添加账号弹窗', mainErrors);
+
+      // B07-01 (1): account_save_current returns transport OK + { ok: false, error } -> modal stays open, no success toast, error visible
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.backendOverrides = {
+          account_save_current: { ok: false, error: '当前未检测到有效登录凭据（负向测试）' },
+        };
+        const btn = Array.from(document.querySelectorAll('.gb-modal-overlay button')).find(b => /保存当前账号|Save Current/i.test(b.textContent || ''));
+        if (!btn) throw new Error('missing save current button');
+        btn.click();
+      })()`);
+      await waitUntil(
+        async () => main.evaluate(`document.querySelector('.gb-modal-overlay')?.innerText.includes('当前未检测到有效登录凭据（负向测试）')`),
+        5000,
+        'save current business error rendered in modal',
+      );
+      const saveErrState = await main.evaluate(`({
+        modalOpen: Boolean(document.querySelector('.gb-modal-overlay')),
+        bodyText: document.body.innerText,
+      })`);
+      assert.equal(saveErrState.modalOpen, true, 'B07-01: 保存账号业务失败时弹窗不得自动关闭');
+      assert.ok(!/账号已保存|Account saved/i.test(saveErrState.bodyText), 'B07-01: 保存账号业务失败不得出现成功提示');
+
+      // B07-01 (2): account_export_backup returns { ok: false, error } -> modal stays open, no export success toast, error visible
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.nextSaveDialogPath = 'C:\\\\Users\\\\demo\\\\Desktop\\\\gb-negative-backup.json';
+        window.__GB_SMOKE_STATE__.backendOverrides = {
+          account_export_backup: { ok: false, error: '备份目录不可写（负向测试）' },
+        };
+        const btn = Array.from(document.querySelectorAll('.gb-modal-overlay button')).find(b => /导出备份|Export Backup|导出/i.test(b.textContent || ''));
+        if (!btn) throw new Error('missing export button');
+        btn.click();
+      })()`);
+      await waitUntil(
+        async () => main.evaluate(`Array.from(document.querySelectorAll('.gb-modal-overlay button')).some(b => /继续导出|Continue Export/i.test(b.textContent || ''))`),
+        5000,
+        'export picker modal open',
+      );
+      await main.evaluate(`(() => {
+        const btn = Array.from(document.querySelectorAll('.gb-modal-overlay button')).find(b => /继续导出|Continue Export/i.test(b.textContent || ''));
+        if (!btn) throw new Error('missing confirm export button');
+        btn.click();
+      })()`);
+      await waitUntil(
+        async () => main.evaluate(`document.querySelector('.gb-modal-overlay')?.innerText.includes('备份目录不可写（负向测试）')`),
+        5000,
+        'export backup business error rendered in modal',
+      );
+      const exportErrState = await main.evaluate(`({
+        modalOpen: Boolean(document.querySelector('.gb-modal-overlay')),
+        bodyText: document.body.innerText,
+      })`);
+      assert.equal(exportErrState.modalOpen, true, 'B07-01: 导出备份业务失败时弹窗不得自动关闭');
+      assert.ok(!/已导出 .* 个账号|Exported .* account/i.test(exportErrState.bodyText), 'B07-01: 导出备份业务失败不得出现成功提示');
+
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
       await waitUntil(async () => main.evaluate(`!document.querySelector('.gb-modal-overlay')`), 5000, 'add account modal close');
+
+      // B07-01 (3): account_switch returns { ok: false, error } -> error toast shown, never "switched to"
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.backendOverrides = {
+          account_switch_preflight: { ok: true, uiRunning: false, insidersRunning: false, detachedDaemonCount: 0, detachedDaemonKinds: [], detachedDaemonPids: [] },
+          account_switch: { ok: false, error: '目标账号凭据校验拒绝（负向测试）' },
+        };
+        const btn = Array.from(document.querySelectorAll('button')).find(b => /^切换账号$|^Switch$/i.test((b.textContent || '').trim()));
+        if (!btn) throw new Error('missing switch button');
+        btn.click();
+      })()`);
+      await waitUntil(
+        async () => main.evaluate(`Boolean(document.querySelector('.gb-modal-overlay')) || document.body.innerText.includes('目标账号凭据校验拒绝（负向测试）')`),
+        5000,
+        'switch confirm or error visible',
+      );
+      const hasConfirmModal = await main.evaluate(`Boolean(document.querySelector('.gb-modal-overlay'))`);
+      if (hasConfirmModal) {
+        await main.evaluate(`(() => {
+          const btn = Array.from(document.querySelectorAll('.gb-modal-overlay button.gb-btn-primary, .gb-modal-overlay button.gb-btn-danger'))[0];
+          if (btn) btn.click();
+        })()`);
+      }
+      await waitUntil(
+        async () => main.evaluate(`document.body.innerText.includes('目标账号凭据校验拒绝（负向测试）')`),
+        5000,
+        'account switch business error toast visible',
+      );
+      const switchErrText = await main.evaluate(`document.body.innerText`);
+      assert.ok(!/已切换至|Switched to/i.test(switchErrText), 'B07-01: 切号业务失败不得提示已切换成功');
     });
 
     await runCheck('主窗口-用量页、1.3.0 按思考档切换、自定义日历与明细/定价弹窗', async () => {
@@ -1947,8 +2524,97 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-scope-menu"]')`), 5000, 'scope restored to all');
     });
 
-    await runCheck('主窗口-设置页、词典热同步交互与中英实时切换', async () => {
+    await runCheck('主窗口-洞察页三层 Bento、核心洞见条详情弹窗与年度回顾 6 章 + 长卷剧场翻页', async () => {
       await main.evaluate(`document.querySelectorAll('.gb-nav-item')[3]?.click()`);
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('额度价值') && document.body.innerText.includes('开发画像')`), 8000, 'insights loaded');
+      await assertViewHealthy(main, '洞察页-中文', mainErrors);
+      const bentoCheck = await main.evaluate(`(() => {
+        const spotlight = Boolean(document.querySelector('[data-testid="insights-group-spotlight"]'));
+        const pairedGrid = Boolean(document.querySelector('[data-testid="insights-bento-paired-grid"]'));
+        const interactiveCount = document.querySelectorAll('button.gb-card.gb-insight-tile').length;
+        const hasGroupHeadings = document.body.innerText.includes('效率、价值与配额') || document.body.innerText.includes('节律、深潜与体感');
+        const hasFooterInfo = Boolean(document.querySelector('[data-testid="insights-view-usage-link"]')) || document.body.innerText.includes('本地账本覆盖') || document.body.innerText.includes('查看用量明细');
+        const scopeBtn = document.querySelector('[data-testid="insights-scope-trigger"]');
+        const periodSeg = document.querySelector('.gb-usage-period-seg');
+        const scopeBeforePeriod = Boolean(scopeBtn && periodSeg && (scopeBtn.compareDocumentPosition(periodSeg) & Node.DOCUMENT_POSITION_FOLLOWING));
+        return { spotlight, pairedGrid, interactiveCount, hasGroupHeadings, hasFooterInfo, scopeBeforePeriod };
+      })()`);
+      assert.equal(bentoCheck.spotlight, true, '洞察页缺少 Spotlight 首屏焦点行');
+      assert.equal(bentoCheck.pairedGrid, true, '洞察页缺少 2 列配对网格');
+      assert.equal(bentoCheck.hasGroupHeadings, false, '洞察页不应渲染分组标题');
+      assert.equal(bentoCheck.hasFooterInfo, false, '洞察页底部不应保留账本覆盖信息或用量明细链接');
+      assert.equal(bentoCheck.scopeBeforePeriod, true, '洞察页合并作用域胶囊应位于时间分段左侧（与用量页一致）');
+      assert.equal(bentoCheck.interactiveCount, 8, `洞察页 8 张卡片应全部具备 .gb-insight-tile（实际 ${bentoCheck.interactiveCount}）`);
+      await captureShot(main, screenshotDir, '06b-insights-zh.png');
+
+      // Open detail modal on dev_profile and verify takeaway + 3-col highlights + layered Escape
+      const openedProfile = await main.evaluate(`(() => {
+        const btn = document.querySelector('[data-testid="insight-card-dev_profile"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert.equal(openedProfile, true, '洞察页未找到「开发画像」卡片');
+      await waitUntil(async () => main.evaluate(`Boolean(document.getElementById('gb-insight-detail-title')) && Boolean(document.querySelector('[data-testid="insight-detail-takeaway"]')) && Boolean(document.querySelector('[data-testid="dev-profile-highlights"]'))`), 5000, 'dev_profile detail takeaway & highlights');
+      const hasLegacyHighlightsHeading = await main.evaluate(`document.body.innerText.includes('本地高光战绩')`);
+      assert.equal(hasLegacyHighlightsHeading, false, '开发画像展开卡片不应再显示多余的「本地高光战绩」标题行');
+      await assertViewHealthy(main, '洞察详情弹窗-开发画像', mainErrors);
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.getElementById('gb-insight-detail-title')`), 5000, 'dev_profile detail closed');
+
+      // Open session_depth detail modal and verify step buckets + takeaway
+      const openedDepth = await main.evaluate(`(() => {
+        const btn = document.querySelector('[data-testid="insight-card-session_depth"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert.equal(openedDepth, true, '洞察页未找到「会话深度」卡片');
+      await waitUntil(async () => main.evaluate(`Boolean(document.getElementById('gb-insight-detail-title')) && Boolean(document.querySelector('[data-testid="insight-detail-takeaway"]'))`), 5000, 'session_depth detail opened');
+      await assertViewHealthy(main, '洞察详情弹窗-会话深度', mainErrors);
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.getElementById('gb-insight-detail-title')`), 5000, 'session_depth detail closed');
+
+      // Verify 1.4.0 hides all annual report entries on InsightsPage, then test standalone #annual gallery directly
+      const annualEntryCounts = await main.evaluate(`({
+        btn: document.querySelectorAll('[data-testid="insights-annual-report-btn"]').length,
+        card: document.querySelectorAll('[data-testid="insights-year-end-card"]').length,
+      })`);
+      assert.deepEqual(annualEntryCounts, { btn: 0, card: 0 }, '1.4.0 洞察页不应渲染任何年度回顾入口按钮或季节横幅卡片');
+
+      const { cdp: annualCdp, errors: annualErrors, targetId: annualTargetId } = await openMockedPage({
+        hash: '?year=2026&years=2026,2025&accountId=all&environmentId=all#annual',
+        width: 540,
+        height: 780,
+        initialTheme: 'light',
+        initialLanguage: 'zh-Hans',
+      });
+      await waitUntil(async () => annualCdp.evaluate(`Boolean(document.querySelector('[data-testid="annual-report-modal"]')) && Boolean(document.querySelector('[data-testid="annual-next-btn"]')) && Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg')) && document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '0'`), 5000, 'annual standalone window opened slide 0');
+      const noRedundantChrome = await annualCdp.evaluate(`!document.body.innerText.includes('← 上一页') && !document.body.innerText.includes('下一页 →') && !document.querySelector('[data-testid="annual-slide-counter"]') && !document.querySelector('[data-testid="annual-finale-bar"]')`);
+      assert.equal(noRedundantChrome, true, '年度回顾精简顶栏不应包含文字箭头、页码计数器或遮挡底栏的末页悬浮条');
+      await annualCdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
+      await waitUntil(async () => annualCdp.evaluate(`document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '1'`), 5000, 'annual report stepped to slide 1');
+      // Open Edit popover (Theme + Language + Hide Cost Switch + Apply Nickname, pure 3:4 stage + 7th long-scroll slide) & layered Esc
+      await annualCdp.evaluate(`document.querySelector('[data-testid="annual-style-btn"]')?.click()`);
+      await waitUntil(async () => annualCdp.evaluate(`Boolean(document.querySelector('[data-testid="annual-style-popover"]'))`), 5000, 'annual style popover opened');
+      const hasV60Controls = await annualCdp.evaluate(`!document.querySelector('[data-testid="annual-aspect-3-4"]') && !document.querySelector('[data-testid="annual-poster-aspect-segment"]') && Boolean(document.querySelector('[data-testid="annual-hide-cost-switch"]')) && Boolean(document.querySelector('[data-testid="annual-nickname-apply"]')) && document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-poster-aspect') === '3:4'`);
+      assert.equal(hasV60Controls, true, '6.0 编辑弹窗应锁定 3:4 画幅，并保留隐藏等效金额开关与署名应用按钮');
+      await annualCdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => annualCdp.evaluate(`!document.querySelector('[data-testid="annual-style-popover"]') && Boolean(document.querySelector('[data-testid="annual-report-modal"]'))`), 5000, 'layered Escape closed popover only');
+      // Step directly to 7th page (Annual Long Scroll) via key '7'
+      await annualCdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '7', bubbles: true }))`);
+      await waitUntil(async () => annualCdp.evaluate(`document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '6'`), 5000, 'annual report stepped to 7th slide (annual_long)');
+      // Verify unified Share menu (Copy Image / Save Current PNG / Batch Save All 6 PNGs / Full Scroll PNG / Full Report PDF / Copy Share Caption)
+      await annualCdp.evaluate(`document.querySelector('[data-testid="annual-export-btn"]')?.click()`);
+      await waitUntil(async () => annualCdp.evaluate(`document.querySelectorAll('[role="menuitem"]').length === 6 && Boolean(document.querySelector('[data-testid="annual-export-all-pngs"]')) && Boolean(document.querySelector('[data-testid="annual-copy-image-item"]'))`), 5000, 'annual share menu has 6 items including batch export all 6 PNGs and copy image');
+      await annualCdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await assertViewHealthy(annualCdp, '年度回顾纵向画廊', annualErrors);
+      try { annualCdp.close(); } catch {}
+      await browserCdp.send('Target.closeTarget', { targetId: annualTargetId }).catch(() => {});
+    });
+
+    await runCheck('主窗口-设置页、词典热同步交互与中英实时切换', async () => {
+      await main.evaluate(`document.querySelectorAll('.gb-nav-item')[4]?.click()`);
       await waitUntil(async () => main.evaluate(`document.body.innerText.includes('刷新与同步') && document.body.innerText.includes('2.38.0')`), 8000, 'settings loaded');
       await assertViewHealthy(main, '设置页-中文', mainErrors);
       await captureShot(main, screenshotDir, '07-settings-zh.png');
@@ -2050,7 +2716,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
     });
 
     await runCheck('主窗口-关于页与受控更新检查', async () => {
-      await main.evaluate(`document.querySelectorAll('.gb-nav-item')[4]?.click()`);
+      await main.evaluate(`document.querySelectorAll('.gb-nav-item')[5]?.click()`);
       await waitUntil(async () => main.evaluate(`document.body.innerText.includes('v${version}') && document.body.innerText.includes('Antigravity 2.38.0')`), 8000, 'about loaded');
       await main.evaluate(`(() => {
         const btn = Array.from(document.querySelectorAll('button')).find(b => /检查更新|Check for Updates/i.test(b.textContent || ''));
@@ -2059,6 +2725,141 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await waitUntil(async () => main.evaluate(`window.__GB_SMOKE_STATE__.backendCommands.includes('release_update_check')`), 5000, 'update check invoked');
       await assertViewHealthy(main, '关于页', mainErrors);
       await captureShot(main, screenshotDir, '08-about-light.png');
+
+      // GitHub 限流：短文案 + 「前往下载页」替代「可重试」，不再裸露 HTTP 403
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.releaseUpdateReply = {
+          ok: false, currentVersion: '${version}', latestVersion: null, hasUpdate: false,
+          releaseUrl: 'https://github.com/Enzoo404/gravitybox/releases', publishedAt: null,
+          errorCode: 'rate_limited', retryAt: Date.now() + 25 * 60 * 1000, error: 'HTTP 403',
+        };
+        const btn = Array.from(document.querySelectorAll('button')).find(b => /检查更新|Check Updates/i.test(b.textContent || ''));
+        btn?.click();
+      })()`);
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('GitHub 访问受限') && document.body.innerText.includes('前往下载页')`), 5000, 'rate limited copy');
+      const rateLimitedRow = await main.evaluate(`(() => {
+        const text = document.body.innerText;
+        return { hasRaw403: text.includes('HTTP 403'), hasRetry: Array.from(document.querySelectorAll('button')).some(b => (b.textContent || '').trim() === '可重试') };
+      })()`);
+      assert.equal(rateLimitedRow.hasRaw403, false, '限流时不得裸露 HTTP 403');
+      assert.equal(rateLimitedRow.hasRetry, false, '限流解除前不显示「可重试」');
+      await assertViewHealthy(main, '关于页-GitHub限流', mainErrors);
+      await captureShot(main, screenshotDir, '08b-about-rate-limited-light.png');
+
+      // 普通 403：提示检查网络或代理，保留「可重试」
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.releaseUpdateReply = {
+          ok: false, currentVersion: '${version}', latestVersion: null, hasUpdate: false,
+          releaseUrl: 'https://github.com/Enzoo404/gravitybox/releases', publishedAt: null,
+          errorCode: 'access_denied', retryAt: null, error: 'HTTP 403',
+        };
+        const btn = Array.from(document.querySelectorAll('button')).find(b => /检查更新|Check Updates/i.test(b.textContent || ''));
+        btn?.click();
+      })()`);
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('GitHub 拒绝访问') && Array.from(document.querySelectorAll('button')).some(b => (b.textContent || '').trim() === '可重试')`), 5000, 'access denied copy');
+      await captureShot(main, screenshotDir, '08c-about-access-denied-light.png');
+
+      // 恢复默认「已是最新」，避免影响后续用例
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.releaseUpdateReply = null;
+        localStorage.removeItem('gb.updateCheckRetryAt');
+        const btn = Array.from(document.querySelectorAll('button')).find(b => /检查更新|Check Updates/i.test(b.textContent || ''));
+        btn?.click();
+      })()`);
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('已是最新版本')`), 5000, 'up to date restored');
+
+      // 1.4.0 Windows NSIS 全自动应用内更新：静默预下载不顶走要点 -> 就绪 -> 重启并安装锁定关闭
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.installMode = 'nsis';
+        window.__GB_SMOKE_STATE__.releaseUpdateReply = {
+          ok: true,
+          currentVersion: '${version}',
+          latestVersion: '9.9.9',
+          tagName: 'v9.9.9',
+          hasUpdate: true,
+          windowsAssetAvailable: true,
+          windowsInstallerAvailable: true,
+          windowsInstallerUrl: 'https://github.com/Enzoo404/gravitybox/releases/download/v9.9.9/GravityBox-9.9.9-win-x64-setup.exe',
+          windowsInstallerSha256Url: 'https://github.com/Enzoo404/gravitybox/releases/download/v9.9.9/GravityBox-9.9.9-win-x64-setup.exe.sha256',
+          releaseUrl: 'https://github.com/Enzoo404/gravitybox/releases/tag/v9.9.9',
+          publishedAt: '2026-12-08T00:00:00Z',
+          changelog: 'English fallback header\\n\\n<!-- app-update-zh\\n- Windows 新增应用内全自动静默升级与 SHA-256 校验\\n- 优化 GitHub 限流时的网页优先更新检查\\n-->',
+        };
+        const btn = Array.from(document.querySelectorAll('button')).find(b => /检查更新|Check Updates/i.test(b.textContent || ''));
+        btn?.click();
+      })()`);
+      await waitUntil(
+        async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-update-sheet"][data-view-mode="notes"]'))`),
+        5000,
+        'update sheet opens in notes view during silent pre-download',
+      );
+      await waitUntil(
+        async () => main.evaluate(`document.body.innerText.includes('后台正在预下载安装包') && document.body.innerText.includes('Windows 新增应用内全自动静默升级')`),
+        5000,
+        'silent pre-download does not displace release notes',
+      );
+      await captureShot(main, screenshotDir, '08d-update-sheet-preloading-light.png');
+
+      // 推进后台下载完成进入 readyToInstall：标题变为「更新已就绪」，主按钮变为「重启并安装」
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.updateDownloadState = {
+          phase: 'ready',
+          version: '9.9.9',
+          tagName: 'v9.9.9',
+          downloadedBytes: 25 * 1024 * 1024,
+          totalBytes: 25 * 1024 * 1024,
+          percent: 100,
+          silent: false,
+          cached: false,
+          error: null,
+          errorCode: null,
+        };
+      })()`);
+      await waitUntil(
+        async () => main.evaluate(`document.body.innerText.includes('更新已就绪') && document.body.innerText.includes('重启并安装')`),
+        5000,
+        'update sheet transitions to readyToInstall',
+      );
+      await captureShot(main, screenshotDir, '08e-update-sheet-ready-light.png');
+
+      // 点击「重启并安装」进入 installing 锁定关闭态（Escape 不可关闭）
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.holdInstallPending = true;
+        const btn = document.querySelector('[data-update-primary="true"]');
+        btn?.click();
+      })()`);
+      await waitUntil(
+        async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-update-sheet"][data-update-status="installing"]'))`),
+        5000,
+        'update sheet enters installing lock state',
+      );
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      const stillOpen = await main.evaluate(`Boolean(document.querySelector('[data-testid="win-update-sheet"][data-update-status="installing"]'))`);
+      assert.equal(stillOpen, true, 'installing 期间必须锁定 Escape 关闭');
+      await captureShot(main, screenshotDir, '08f-update-sheet-installing-light.png');
+
+      // 模拟安装失败退出锁定态（验证回退要点视图与「重试更新」主按钮），再关闭并恢复干净态
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.holdInstallPending = false;
+        window.__GB_SMOKE_STATE__.rejectPendingInstall?.(new Error('模拟文件占用导致安装中止'));
+      })()`);
+      await waitUntil(
+        async () => main.evaluate(`document.body.innerText.includes('重试更新') && document.body.innerText.includes('模拟文件占用')`),
+        5000,
+        'failed install unlocks sheet with retry button',
+      );
+      await main.evaluate(`(() => {
+        const later = Array.from(document.querySelectorAll('button')).find(b => /稍后再说|Later/i.test(b.textContent || ''));
+        later?.click();
+      })()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-update-sheet"]')`), 5000, 'update sheet closed');
+      await main.evaluate(`(() => {
+        window.__GB_SMOKE_STATE__.releaseUpdateReply = null;
+        window.__GB_SMOKE_STATE__.updateDownloadState = { phase: 'idle', version: null, tagName: null, downloadedBytes: 0, totalBytes: null, percent: null, silent: false, cached: false, error: null, errorCode: null };
+        const btn = Array.from(document.querySelectorAll('button')).find(b => /检查更新|Check Updates/i.test(b.textContent || ''));
+        btn?.click();
+      })()`);
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('已是最新版本')`), 5000, 'up to date restored after auto-update smoke');
     });
 
     await runCheck('主窗口-深色主题与最小窗口尺寸 (880x580) 防碰撞/吸顶/英文浮层边界/对比度门禁', async () => {
@@ -2094,6 +2895,88 @@ async function runSmoke({ screenshotDir = null } = {}) {
       const stickyHeight = await main.evaluate(`document.querySelector('.gb-usage-sticky-header')?.getBoundingClientRect().height || 0`);
       assert.ok(stickyHeight > 0 && stickyHeight <= 68, `880x580 多 SSH 用量页单行吸顶头过高 (${Math.round(stickyHeight)}px > 68px)`);
       await captureShot(main, screenshotDir, '10-usage-dark-880x580.png');
+
+      // Verify Insights page, InsightDetailModal & AnnualReportModal fit cleanly at 880x580 with zero bottom clipping
+      await main.evaluate(`document.querySelectorAll('.gb-nav-item')[3]?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="insight-card-dev_profile"]'))`), 6000, 'insights dark 880x580');
+      await assertViewHealthy(main, '洞察页-深色880x580', mainErrors);
+      await main.evaluate(`document.querySelector('[data-testid="insight-card-session_depth"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.getElementById('gb-insight-detail-title'))`), 5000, 'detail modal 880x580');
+      await new Promise((r) => setTimeout(r, 260));
+      await captureShot(main, screenshotDir, '10a-detail-dark-880x580.png');
+      const detailFit = await main.evaluate(`(() => {
+        const panel = document.querySelector('.gb-modal-panel');
+        const doneBtn = Array.from(panel?.querySelectorAll('button') || []).find((b) => /完成|Done/.test(b.textContent || ''));
+        if (!panel || !doneBtn) return { ok: false, reason: 'missing' };
+        const pr = panel.getBoundingClientRect();
+        const dr = doneBtn.getBoundingClientRect();
+        const outer = panel.firstElementChild?.getBoundingClientRect();
+        const kids = Array.from(panel.firstElementChild?.children || []).map((c) => {
+          const r = c.getBoundingClientRect();
+          return { h: Math.round(r.height), top: Math.round(r.top), bot: Math.round(r.bottom), sh: c.scrollHeight };
+        });
+        return {
+          ok:
+            pr.left >= -0.5 &&
+            pr.right <= window.innerWidth + 0.5 &&
+            dr.bottom <= window.innerHeight + 0.5 &&
+            dr.bottom <= pr.bottom + 0.5 &&
+            dr.height >= 20,
+          panelLeft: Math.round(pr.left),
+          panelRight: Math.round(pr.right),
+          panelTop: Math.round(pr.top),
+          panelH: Math.round(pr.height),
+          outerH: outer ? Math.round(outer.height) : 0,
+          doneBottom: Math.round(dr.bottom),
+          winW: window.innerWidth,
+          winH: window.innerHeight,
+          kids,
+        };
+      })()`);
+      assert.equal(detailFit.ok, true, `880x580 下洞察详情弹窗底部「完成」按钮被裁切: ${JSON.stringify(detailFit)}`);
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.getElementById('gb-insight-detail-title')`), 5000, 'detail modal closed 880x580');
+
+      const darkAnnualEntryCounts = await main.evaluate(`({
+        btn: document.querySelectorAll('[data-testid="insights-annual-report-btn"]').length,
+        card: document.querySelectorAll('[data-testid="insights-year-end-card"]').length,
+      })`);
+      assert.deepEqual(darkAnnualEntryCounts, { btn: 0, card: 0 }, '880x580 深色洞察页不应渲染年度回顾入口');
+      const { cdp: annualDarkCdp, targetId: annualDarkTargetId } = await openMockedPage({
+        hash: '?year=2026&years=2026,2025&accountId=all&environmentId=all#annual',
+        width: 440,
+        height: 640,
+        initialTheme: 'dark',
+        initialLanguage: 'zh-Hans',
+      });
+      await waitUntil(async () => annualDarkCdp.evaluate(`Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg')) && Boolean(document.querySelector('[data-testid="annual-next-btn"]')) && Boolean(document.querySelector('[data-testid="annual-close-btn"]'))`), 5000, 'annual vertical gallery dark');
+      await new Promise((r) => setTimeout(r, 260));
+      const annualFit = await annualDarkCdp.evaluate(`(() => {
+        const panel = document.querySelector('[data-testid="annual-report-modal"]');
+        const closeBtn = document.querySelector('[data-testid="annual-close-btn"]');
+        const stage = document.querySelector('[data-testid="annual-poster-stage"]');
+        if (!panel || !closeBtn || !stage) return { ok: false, reason: 'missing' };
+        const pr = panel.getBoundingClientRect();
+        const sr = stage.getBoundingClientRect();
+        return {
+          ok:
+            pr.left >= -0.5 &&
+            pr.right <= window.innerWidth + 0.5 &&
+            pr.bottom <= window.innerHeight + 0.5 &&
+            pr.height > pr.width &&
+            sr.height >= 400,
+          panelW: Math.round(pr.width),
+          panelH: Math.round(pr.height),
+          stageW: Math.round(sr.width),
+          stageH: Math.round(sr.height),
+          winW: window.innerWidth,
+          winH: window.innerHeight,
+        };
+      })()`);
+      assert.equal(annualFit.ok, true, `深色独立年度回顾纵向画廊被裁切或未呈纵向展开: ${JSON.stringify(annualFit)}`);
+      await captureShot(annualDarkCdp, screenshotDir, '10b-annual-dark-880x580.png');
+      try { annualDarkCdp.close(); } catch {}
+      await browserCdp.send('Target.closeTarget', { targetId: annualDarkTargetId }).catch(() => {});
 
       // Open English 880x580 UsageCustomRangePopover and verify zero left/right clipping & single-row header
       const { cdp: mainEn, errors: mainEnErrors } = await openMockedPage({ hash: '#main', width: 880, height: 580, initialTheme: 'light', initialLanguage: 'en' });
@@ -2368,7 +3251,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
 
 async function runPreview() {
   const pkg = JSON.parse(await readFile(join(appRoot, 'package.json'), 'utf8'));
-  const version = pkg.version || '1.3.0';
+  const version = pkg.version || '1.4.0';
   if (!existsSync(join(distDir, 'index.html'))) {
     throw new Error(`未找到生产前端构建产物：${join(distDir, 'index.html')}，请先运行 npm --prefix windows/app run build`);
   }

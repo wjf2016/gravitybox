@@ -274,27 +274,41 @@ export class RemoteEnvCoordinator {
     }
   }
 
-  async runBoundedRemoteSyncForDemand(maxWaitMs = 6_000): Promise<void> {
+  async runBoundedRemoteSyncForDemand(maxWaitMs = 12_000, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return;
     this.syncRemoteTargetStateAndMaybeTriggerSync();
     if (this.deps.isStopping() || this.deps.isFixture()) return;
     if (this.deps.controller.getConnectedRemoteRpcTargets().length === 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const syncAc = new AbortController();
+    let onCallerAbort: (() => void) | undefined;
     try {
       await Promise.race([
         this.deps.remoteSyncCoordinator.syncNow({ force: true, signal: syncAc.signal }).catch(() => {}),
         new Promise<void>(resolve => {
-          timer = setTimeout(() => {
-            syncAc.abort();
+          const finish = () => {
+            if (!syncAc.signal.aborted) syncAc.abort();
             resolve();
-          }, maxWaitMs);
+          };
+          timer = setTimeout(finish, maxWaitMs);
           timer.unref();
+          if (signal) {
+            if (signal.aborted) {
+              finish();
+              return;
+            }
+            onCallerAbort = finish;
+            signal.addEventListener('abort', finish, { once: true });
+          }
         }),
       ]);
     } catch {
       // 远端同步超时或失败绝不阻塞本机用量查询返回
     } finally {
       if (timer) clearTimeout(timer);
+      if (signal && onCallerAbort) {
+        signal.removeEventListener('abort', onCallerAbort);
+      }
       this.syncRemoteTargetStateAndMaybeTriggerSync();
     }
   }
@@ -358,15 +372,16 @@ export class RemoteEnvCoordinator {
           matchAccountId,
           getQuotaOverview,
           ...(quotaGuard ? { shouldContinue: quotaGuard } : {}),
-        }).then(probed => {
+        }).then(async probed => {
           if (!autoRefreshEnabled || (quotaGuard && !quotaGuard())) return;
           for (const s of probed) {
             if (s.state === 'connected' && s.quota?.models?.length) {
               const remoteEnvId = s.environmentId || buildRemoteEnvironmentId(cleanHostLabel(s.hostLabel) || s.hostLabel);
+              let syncedAccount = null;
               if (s.matchedLocalAccountId) {
-                void this.deps.accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier, { environmentId: remoteEnvId }).catch(() => null);
+                syncedAccount = await this.deps.accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier, { environmentId: remoteEnvId }).catch(() => null);
               }
-              if (!this.deps.isFixture()) {
+              if (!this.deps.isFixture() && !syncedAccount) {
                 void this.deps.usageManager.recordQuotaCycleObservation?.({
                   accountId: s.matchedLocalAccountId ?? null,
                   accountEmail: s.email || null,
@@ -400,10 +415,11 @@ export class RemoteEnvCoordinator {
         for (const s of sessions) {
           if (s.state === 'connected' && s.quota?.models?.length) {
             const remoteEnvId = s.environmentId || buildRemoteEnvironmentId(cleanHostLabel(s.hostLabel) || s.hostLabel);
+            let syncedAccount = null;
             if (s.matchedLocalAccountId) {
-              await this.deps.accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier, { environmentId: remoteEnvId }).catch(() => null);
+              syncedAccount = await this.deps.accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier, { environmentId: remoteEnvId }).catch(() => null);
             }
-            if (!this.deps.isFixture()) {
+            if (!this.deps.isFixture() && !syncedAccount) {
               void this.deps.usageManager.recordQuotaCycleObservation?.({
                 accountId: s.matchedLocalAccountId ?? null,
                 accountEmail: s.email || null,
@@ -453,6 +469,7 @@ export class RemoteEnvCoordinator {
     };
     const getQuotaOverview = (quota: QuotaData, tsMs: number) =>
       this.deps.accountsManager.getAccountQuotaOverview({ quota }, { nowMs: tsMs });
+    const overdueKeySet = new Set(overdueRemoteKeys);
     const refreshed = await Promise.all(
       overdueRemoteKeys.map(rk =>
         this.deps.controller.probeRemoteSessions({
@@ -465,21 +482,28 @@ export class RemoteEnvCoordinator {
       )
     );
     if (this.deps.isStopping() || (shouldContinue && !shouldContinue())) return;
+    // H-72: Deduplicate probed sessions by remoteKey so N overdue remotes trigger N observations instead of N^2.
+    const latestSessionByKey = new Map<string, (typeof refreshed)[number][number]>();
     for (const list of refreshed) {
       for (const s of list) {
-        if (s.quota?.models?.length) {
-          registerObservedModelsFromSource(s.quota.models);
-          if (s.state === 'connected' && !this.deps.isFixture()) {
-            void this.deps.usageManager.recordQuotaCycleObservation?.({
-              accountId: s.matchedLocalAccountId ?? null,
-              accountEmail: s.email || null,
-              subscriptionTier: s.tier || s.quota.subscription_tier || null,
-              environmentKind: 'ssh',
-              environmentId: s.environmentId || buildRemoteEnvironmentId(cleanHostLabel(s.hostLabel) || s.hostLabel),
-              quota: s.quota,
-              staleAfterSeconds: this.deps.accountsManager.getConfiguredQuotaStaleSeconds(),
-            }).catch(() => {});
-          }
+        if (s.remoteKey && overdueKeySet.has(s.remoteKey)) {
+          latestSessionByKey.set(s.remoteKey, s);
+        }
+      }
+    }
+    for (const s of latestSessionByKey.values()) {
+      if (s.quota?.models?.length) {
+        registerObservedModelsFromSource(s.quota.models);
+        if (s.state === 'connected' && !this.deps.isFixture()) {
+          void this.deps.usageManager.recordQuotaCycleObservation?.({
+            accountId: s.matchedLocalAccountId ?? null,
+            accountEmail: s.email || null,
+            subscriptionTier: s.tier || s.quota.subscription_tier || null,
+            environmentKind: 'ssh',
+            environmentId: s.environmentId || buildRemoteEnvironmentId(cleanHostLabel(s.hostLabel) || s.hostLabel),
+            quota: s.quota,
+            staleAfterSeconds: this.deps.accountsManager.getConfiguredQuotaStaleSeconds(),
+          }).catch(() => {});
         }
       }
     }
