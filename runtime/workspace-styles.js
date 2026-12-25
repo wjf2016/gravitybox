@@ -876,6 +876,37 @@ html:not([data-gb-three-column="1"]) [data-gb-workspace-root="true"] {
   background: var(--gb-ws-active-bg);
   border-color: rgba(49, 134, 255, 0.28);
 }
+.gb-ws-list.is-multi-selecting .gb-ws-conv-item.is-selected:not(.is-multi-selected) {
+  background: var(--gb-ws-hover-bg);
+  border-color: transparent;
+}
+.gb-ws-list.is-multi-selecting .gb-ws-conv-item.is-selected:not(.is-multi-selected) .gb-ws-conv-title {
+  color: var(--gb-ws-text);
+  font-weight: 500;
+}
+.gb-ws-conv-item.is-multi-selected {
+  background: var(--gb-ws-active-bg);
+  border-color: var(--gb-ws-accent);
+  box-shadow: inset 3px 0 0 var(--gb-ws-accent);
+}
+.gb-ws-conv-item.is-multi-selected .gb-ws-conv-title {
+  color: var(--gb-ws-active-fg);
+  font-weight: 600;
+}
+
+.gb-ws-list.is-multi-selecting .gb-ws-conv-item:hover .gb-ws-conv-actions {
+  display: none;
+}
+.gb-ws-list.is-multi-selecting .gb-ws-conv-item:hover .gb-ws-conv-time {
+  display: inline;
+}
+
+.gb-ws-del-row {
+  cursor: default;
+}
+.gb-ws-del-row.is-running .gb-ws-mig-title {
+  color: var(--gb-ws-danger);
+}
 
 .gb-ws-conv-title {
   flex: 1 1 auto;

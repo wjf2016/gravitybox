@@ -382,6 +382,25 @@ export class CdpWorkspaceBridge {
         return;
       }
 
+      if (action === 'UPDATE_CONVERSATIONS') {
+        const conversationIds = Array.isArray(payload.conversationIds)
+          ? payload.conversationIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const annotationsRaw =
+          payload.annotations && typeof payload.annotations === 'object'
+            ? (payload.annotations as Record<string, unknown>)
+            : {};
+        const result = await this.deps.workspaceService.updateConversationsBatch({
+          conversationIds,
+          annotations: {
+            ...(typeof annotationsRaw.pinned === 'boolean' ? { pinned: annotationsRaw.pinned } : {}),
+            ...(typeof annotationsRaw.archived === 'boolean' ? { archived: annotationsRaw.archived } : {}),
+          },
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, result);
+        return;
+      }
+
       if (action === 'UPDATE_CONVERSATION') {
         const annotationsRaw =
           payload.annotations && typeof payload.annotations === 'object'
@@ -397,6 +416,25 @@ export class CdpWorkspaceBridge {
           },
         });
         await this.pushBridgeResponse(targetId, reqId, true, { conversation });
+        return;
+      }
+
+      if (action === 'UPDATE_CONVERSATIONS') {
+        const conversationIds = Array.isArray(payload.conversationIds)
+          ? payload.conversationIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const annotationsRaw =
+          payload.annotations && typeof payload.annotations === 'object'
+            ? (payload.annotations as Record<string, unknown>)
+            : {};
+        const result = await this.deps.workspaceService.updateConversationsBatch({
+          conversationIds,
+          annotations: {
+            ...(typeof annotationsRaw.pinned === 'boolean' ? { pinned: annotationsRaw.pinned } : {}),
+            ...(typeof annotationsRaw.archived === 'boolean' ? { archived: annotationsRaw.archived } : {}),
+          },
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, result);
         return;
       }
 
@@ -536,6 +574,19 @@ export class CdpWorkspaceBridge {
         const sortOrder = this.deps.getPrefs().projectSortOrder;
         const result = await this.deps.workspaceService.deleteConversation({
           conversationId: typeof payload.conversationId === 'string' ? payload.conversationId : '',
+          sortOrder,
+        });
+        await this.pushBridgeResponse(targetId, reqId, true, result);
+        return;
+      }
+
+      if (action === 'DELETE_CONVERSATIONS') {
+        const sortOrder = this.deps.getPrefs().projectSortOrder;
+        const conversationIds = Array.isArray(payload.conversationIds)
+          ? payload.conversationIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const result = await this.deps.workspaceService.deleteConversations({
+          conversationIds,
           sortOrder,
         });
         await this.pushBridgeResponse(targetId, reqId, true, result);

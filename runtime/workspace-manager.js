@@ -115,6 +115,11 @@ const WORKSPACE_I18N = {
     deleteConversationWarn: '将物理删除本地磁盘上对应的会话数据库、标注与脑图产物文件（含关联子智能体文件），操作不可恢复。',
     deleteConversationRunningErr: '该会话正在运行中，请先停止后再删除',
     deleteConversationSubmit: '确认物理删除',
+    batchDeleteConversationsTitle: '批量删除会话',
+    batchDeleteConversationsDesc: '确定要删除选中的 {count} 个会话吗？',
+    batchDeleteRunningErr: '选中的会话中包含正在运行中的会话，请先停止后再删除',
+    batchActionPartialErr: '部分会话更新失败（{failed}/{total}）',
+    batchActionFailed: '批量操作会话失败',
   },
   en: {
     projectsTitle: 'Projects',
@@ -226,6 +231,11 @@ const WORKSPACE_I18N = {
     deleteConversationWarn: 'Physically deletes the conversation database, annotations, and brain files on disk (including subagents). Cannot be undone.',
     deleteConversationRunningErr: 'Conversation is running. Stop it before deleting.',
     deleteConversationSubmit: 'Delete Permanently',
+    batchDeleteConversationsTitle: 'Delete Conversations',
+    batchDeleteConversationsDesc: 'Delete {count} selected conversations?',
+    batchDeleteRunningErr: 'Selected items include a running conversation. Stop it before deleting.',
+    batchActionPartialErr: 'Failed to update {failed} of {total} conversations',
+    batchActionFailed: 'Batch conversation action failed',
   },
 };
 
@@ -388,6 +398,7 @@ export class AntigravityWorkspaceManager {
     this.conversations = [];
     this.nextPageToken = '';
     this.selectedConversationId = '';
+    this.multiSelectedConversationIds = new Set();
     this.loadingConversations = false;
     this.creatingConversation = false;
     this.loadError = '';
@@ -431,6 +442,7 @@ export class AntigravityWorkspaceManager {
     this.onVisibilityChangeBound = null;
     this.onComposerKeyDownBound = null;
     this.onComposerClickBound = null;
+    this.onConvEscapeBound = null;
   }
 
   t(key) {
@@ -446,6 +458,17 @@ export class AntigravityWorkspaceManager {
     this.applyThemeAttribute();
     this.applyThreeColumnFlag();
     this.sync();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.onConvEscapeBound = (e) => {
+        if (!this.active || e.key !== 'Escape') return;
+        if (this.activeMenuEl || this.activeModalEl) return;
+        if (this.multiSelectedConversationIds.size > 0) {
+          this.multiSelectedConversationIds.clear();
+          this.renderConversationsColumn();
+        }
+      };
+      document.addEventListener('keydown', this.onConvEscapeBound);
+    }
     this.startObservers();
     this.startProjectsAutoRefresh();
     void this.bootstrapData();
@@ -505,6 +528,11 @@ export class AntigravityWorkspaceManager {
       document.removeEventListener('click', this.onComposerClickBound, true);
       this.onComposerClickBound = null;
     }
+    if (this.onConvEscapeBound) {
+      document.removeEventListener('keydown', this.onConvEscapeBound);
+      this.onConvEscapeBound = null;
+    }
+    this.multiSelectedConversationIds.clear();
     this.clearNativeAnchor();
     this.closeProjectMenu();
     this.closeActiveModal();
@@ -937,6 +965,7 @@ export class AntigravityWorkspaceManager {
         if (changed) {
           this.conversations = nextList;
           this.nextPageToken = nextToken;
+          this.pruneMultiSelectedConversationIds();
           this.renderConversationsColumn();
         }
       } catch {} finally {
@@ -1057,6 +1086,7 @@ export class AntigravityWorkspaceManager {
     this.conversations = [];
     this.nextPageToken = '';
     this.hasLoadedMorePages = false;
+    this.multiSelectedConversationIds.clear();
     this.resetConvScrollPending = true;
     this.conversationsWatchUntilMs = 0;
     this.loadError = '';
@@ -1107,6 +1137,7 @@ export class AntigravityWorkspaceManager {
         this.hasLoadedMorePages = false;
         this.conversations = incoming;
       }
+      this.pruneMultiSelectedConversationIds();
       const maxConvTs = this.getMaxConversationTimeMs(this.conversations);
       if (maxConvTs > 0) {
         this.touchProjectActivity(projectId, maxConvTs);
@@ -1171,10 +1202,74 @@ export class AntigravityWorkspaceManager {
   navigateToConversation(conversationId, projectId) {
     if (!conversationId) return;
     this.pendingProjectHomeGuard = null;
+    this.multiSelectedConversationIds.clear();
     this.selectedConversationId = conversationId;
     const pid = encodeURIComponent(projectId || this.selectedProjectId || 'outside-of-project');
     this.navigateToRoute(`/c/${encodeURIComponent(conversationId)}?project=${pid}`);
     this.renderConversationsColumn();
+  }
+
+  pruneMultiSelectedConversationIds() {
+    if (this.multiSelectedConversationIds.size === 0) return;
+    const validIds = new Set(this.conversations.map((c) => c.id));
+    for (const id of this.multiSelectedConversationIds) {
+      if (!validIds.has(id)) {
+        this.multiSelectedConversationIds.delete(id);
+      }
+    }
+  }
+
+  toggleConversationMultiSelect(conversationId) {
+    if (!conversationId) return;
+    if (this.multiSelectedConversationIds.size === 0) {
+      if (
+        this.selectedConversationId &&
+        this.selectedConversationId !== conversationId &&
+        this.conversations.some((c) => c.id === this.selectedConversationId)
+      ) {
+        this.multiSelectedConversationIds.add(this.selectedConversationId);
+      }
+      this.multiSelectedConversationIds.add(conversationId);
+    } else if (this.multiSelectedConversationIds.has(conversationId)) {
+      this.multiSelectedConversationIds.delete(conversationId);
+    } else {
+      this.multiSelectedConversationIds.add(conversationId);
+    }
+    this.renderConversationsColumn();
+  }
+
+  getMultiSelectedConversations() {
+    if (this.multiSelectedConversationIds.size === 0) return [];
+    return this.conversations.filter((c) => this.multiSelectedConversationIds.has(c.id));
+  }
+
+  async batchUpdateConversations(convs, annotations) {
+    const ids = [];
+    const seen = new Set();
+    for (const c of Array.isArray(convs) ? convs : []) {
+      if (c && c.id && !seen.has(c.id)) {
+        seen.add(c.id);
+        ids.push(c.id);
+      }
+    }
+    if (ids.length === 0) return;
+    try {
+      const res = await this.callBridge('UPDATE_CONVERSATIONS', {
+        conversationIds: ids,
+        annotations,
+      });
+      this.multiSelectedConversationIds.clear();
+      if (res && Array.isArray(res.failed) && res.failed.length > 0) {
+        this.showWincToast(
+          this.t('batchActionPartialErr')
+            .replace('{failed}', String(res.failed.length))
+            .replace('{total}', String(ids.length))
+        );
+      }
+      await this.loadProjectConversations(this.selectedProjectId, { autoSelect: false });
+    } catch (err) {
+      this.showWincToast((err && err.message) || this.t('batchActionFailed'));
+    }
   }
 
   navigateToProjectHome(projectId, opts = {}) {
@@ -2030,6 +2125,7 @@ export class AntigravityWorkspaceManager {
     archBtn.setAttribute('data-gb-archived-toggle', 'true');
     archBtn.textContent = this.t('showArchived');
     archBtn.addEventListener('click', async () => {
+      this.multiSelectedConversationIds.clear();
       this.resetConvScrollPending = true;
       await this.savePrefsPatch({ showArchivedConversations: !this.prefs.showArchivedConversations });
       await this.loadProjectConversations(this.selectedProjectId, { autoSelect: false });
@@ -2050,7 +2146,14 @@ export class AntigravityWorkspaceManager {
     col2.appendChild(toolbar);
 
     const listEl = document.createElement('div');
-    listEl.className = 'gb-ws-list';
+    const isMultiSelecting = this.multiSelectedConversationIds.size > 0;
+    listEl.className = `gb-ws-list${isMultiSelecting ? ' is-multi-selecting' : ''}`;
+    listEl.addEventListener('click', (e) => {
+      if (e && e.target === listEl && this.multiSelectedConversationIds.size > 0) {
+        this.multiSelectedConversationIds.clear();
+        this.renderConversationsColumn();
+      }
+    });
 
     if (this.loadError && this.conversations.length === 0) {
       const errBox = document.createElement('div');
@@ -2066,10 +2169,16 @@ export class AntigravityWorkspaceManager {
       listEl.appendChild(empty);
     } else {
       for (const conv of this.conversations) {
+        const isCurrent = this.selectedConversationId === conv.id;
+        const isMultiSelected = this.multiSelectedConversationIds.has(conv.id);
         const card = document.createElement('div');
-        card.className = `gb-ws-conv-item${this.selectedConversationId === conv.id ? ' is-selected' : ''}`;
+        card.className =
+          `gb-ws-conv-item${isCurrent ? ' is-selected' : ''}${isMultiSelected ? ' is-multi-selected' : ''}`;
         card.setAttribute('data-gb-conv-id', conv.id);
         card.setAttribute('role', 'button');
+        if (isMultiSelected) {
+          card.setAttribute('aria-selected', 'true');
+        }
         card.tabIndex = 0;
         card.title = conv.title;
 
@@ -2139,13 +2248,38 @@ export class AntigravityWorkspaceManager {
         card.addEventListener('contextmenu', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          this.openConversationMenu(conv, { clientX: e.clientX, clientY: e.clientY });
+          if (this.multiSelectedConversationIds.size > 0 && !this.multiSelectedConversationIds.has(conv.id)) {
+            this.multiSelectedConversationIds.clear();
+            this.renderConversationsColumn();
+          }
+          const multiConvs = this.getMultiSelectedConversations();
+          if (this.multiSelectedConversationIds.has(conv.id) && multiConvs.length >= 2) {
+            this.openBatchConversationMenu(multiConvs, { clientX: e.clientX, clientY: e.clientY });
+          } else {
+            this.openConversationMenu(conv, { clientX: e.clientX, clientY: e.clientY });
+          }
         });
-        card.addEventListener('click', () => this.navigateToConversation(conv.id, this.selectedProjectId));
+        card.addEventListener('click', (e) => {
+          if (e && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.closeProjectMenu();
+            this.toggleConversationMultiSelect(conv.id);
+            return;
+          }
+          this.multiSelectedConversationIds.clear();
+          this.navigateToConversation(conv.id, this.selectedProjectId);
+        });
         card.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            this.navigateToConversation(conv.id, this.selectedProjectId);
+            if (e.ctrlKey || e.metaKey) {
+              this.closeProjectMenu();
+              this.toggleConversationMultiSelect(conv.id);
+            } else {
+              this.multiSelectedConversationIds.clear();
+              this.navigateToConversation(conv.id, this.selectedProjectId);
+            }
           }
         });
         listEl.appendChild(card);
@@ -2214,6 +2348,10 @@ export class AntigravityWorkspaceManager {
     if (this.onOverlayMouseDownBound) {
       document.removeEventListener('mousedown', this.onOverlayMouseDownBound, true);
       this.onOverlayMouseDownBound = null;
+    }
+    if (this.onOverlayKeyDownBound) {
+      document.removeEventListener('keydown', this.onOverlayKeyDownBound, true);
+      this.onOverlayKeyDownBound = null;
     }
     const hadOpen = Boolean(this.activeMenuEl || this.activeMenuProjectId);
     if (this.activeMenuEl) {
@@ -2327,6 +2465,14 @@ export class AntigravityWorkspaceManager {
       this.closeProjectMenu();
     };
     document.addEventListener('mousedown', this.onOverlayMouseDownBound, true);
+
+    this.onOverlayKeyDownBound = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        this.closeProjectMenu();
+      }
+    };
+    document.addEventListener('keydown', this.onOverlayKeyDownBound, true);
   }
 
   openProjectMenu(proj, pos = {}) {
@@ -2434,6 +2580,40 @@ export class AntigravityWorkspaceManager {
     this.openOverlayMenu(entries, pos, { menuScope: 'conversation' });
   }
 
+  openBatchConversationMenu(convs, pos = {}) {
+    const list = Array.isArray(convs) ? convs.filter((c) => c && c.id) : [];
+    if (list.length < 2 || typeof document === 'undefined' || !document.body) return;
+    this.closeProjectMenu();
+
+    const allPinned = list.every((c) => Boolean(c.pinned));
+    const allArchived = list.every((c) => Boolean(c.archived));
+
+    const entries = [
+      {
+        label: allPinned ? this.t('unpinAction') : this.t('pinAction'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'pin',
+        onClick: () => void this.batchUpdateConversations(list, { pinned: !allPinned }),
+      },
+      {
+        label: allArchived ? this.t('unarchiveAction') : this.t('archiveAction'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'archive',
+        onClick: () => void this.batchUpdateConversations(list, { archived: !allArchived }),
+      },
+      { divider: true },
+      {
+        label: this.t('deleteConversationMenu'),
+        attrName: 'data-gb-conv-menu-action',
+        testId: 'delete',
+        danger: true,
+        onClick: () => this.openBatchDeleteConversationsModal(list),
+      },
+    ];
+
+    this.openOverlayMenu(entries, pos, { menuScope: 'conversation-batch' });
+  }
+
   openRenameConversationModal(conv) {
     if (!conv || !conv.id) return;
     const shell = this.openModalShell(this.t('renameConversationTitle'), 'rename-conversation');
@@ -2515,18 +2695,57 @@ export class AntigravityWorkspaceManager {
 
   openDeleteConversationModal(conv) {
     if (!conv || !conv.id) return;
-    const shell = this.openModalShell(this.t('deleteConversationTitle'), 'delete-conversation');
+    this.openDeleteConversationsModal([conv]);
+  }
+
+  openBatchDeleteConversationsModal(convs) {
+    const list = Array.isArray(convs) ? convs.filter((c) => c && c.id) : [];
+    if (list.length === 0) return;
+    if (list.length === 1) {
+      this.openDeleteConversationModal(list[0]);
+      return;
+    }
+    this.openDeleteConversationsModal(list);
+  }
+
+  openDeleteConversationsModal(convs) {
+    const list = Array.isArray(convs) ? convs.filter((c) => c && c.id) : [];
+    if (list.length === 0) return;
+    const isBatch = list.length > 1;
+    const modalTitle = isBatch
+      ? this.t('batchDeleteConversationsTitle')
+      : this.t('deleteConversationTitle');
+    const modalKey = isBatch ? 'delete-conversations' : 'delete-conversation';
+    const shell = this.openModalShell(modalTitle, modalKey);
     if (!shell) return;
 
     const infoBox = document.createElement('div');
     infoBox.className = 'gb-ws-info-box';
-    infoBox.textContent = this.t('deleteConversationDesc').replace('{title}', conv.title || conv.id);
+    infoBox.textContent = isBatch
+      ? this.t('batchDeleteConversationsDesc').replace('{count}', String(list.length))
+      : this.t('deleteConversationDesc').replace('{title}', list[0].title || list[0].id);
+
+    shell.body.appendChild(infoBox);
+
+    if (isBatch) {
+      const previewList = document.createElement('div');
+      previewList.className = 'gb-ws-mig-list';
+      for (const item of list) {
+        const row = document.createElement('div');
+        row.className = `gb-ws-mig-row gb-ws-del-row${item.isRunning ? ' is-running' : ''}`;
+        const titleEl = document.createElement('span');
+        titleEl.className = 'gb-ws-mig-title';
+        titleEl.textContent = `${item.title || item.id}${item.isRunning ? this.t('runningWarnSuffix') : ''}`;
+        row.appendChild(titleEl);
+        previewList.appendChild(row);
+      }
+      shell.body.appendChild(previewList);
+    }
 
     const warnDesc = document.createElement('p');
     warnDesc.className = 'gb-ws-modal-desc';
     warnDesc.textContent = this.t('deleteConversationWarn');
-
-    shell.body.append(infoBox, warnDesc);
+    shell.body.appendChild(warnDesc);
 
     const errBox = document.createElement('div');
     errBox.className = 'gb-ws-error-box';
@@ -2545,9 +2764,12 @@ export class AntigravityWorkspaceManager {
     submitBtn.setAttribute('data-gb-modal-submit', 'true');
     submitBtn.textContent = this.t('deleteConversationSubmit');
 
-    if (conv.isRunning) {
+    const hasRunning = list.some((c) => Boolean(c.isRunning));
+    if (hasRunning) {
       submitBtn.disabled = true;
-      errBox.textContent = this.t('deleteConversationRunningErr');
+      errBox.textContent = isBatch
+        ? this.t('batchDeleteRunningErr')
+        : this.t('deleteConversationRunningErr');
       shell.body.appendChild(errBox);
     }
 
@@ -2556,12 +2778,14 @@ export class AntigravityWorkspaceManager {
       submitBtn.textContent = this.t('submitting');
       try {
         if (errBox.parentElement) errBox.remove();
-        const res = await this.callBridge('DELETE_CONVERSATION', {
-          conversationId: conv.id,
-        });
-        const deletedIds = res && Array.isArray(res.deletedIds) ? res.deletedIds : [conv.id];
+        const targetIds = list.map((c) => c.id);
+        const res = isBatch
+          ? await this.callBridge('DELETE_CONVERSATIONS', { conversationIds: targetIds })
+          : await this.callBridge('DELETE_CONVERSATION', { conversationId: targetIds[0] });
+        const deletedIds = res && Array.isArray(res.deletedIds) ? res.deletedIds : targetIds;
         const deletedSet = new Set(deletedIds);
         this.conversations = this.conversations.filter((item) => !deletedSet.has(item.id));
+        this.multiSelectedConversationIds.clear();
         if (res && Array.isArray(res.projects)) {
           this.applyProjectsListUpdate(res.projects);
         }

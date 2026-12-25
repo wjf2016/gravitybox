@@ -16,6 +16,9 @@ import {
   decodeUserStatusEmail,
 } from './upstream/state-vscdb-schema.js';
 import {
+  ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY,
+  ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED,
+  ANTIGRAVITY_KEYCHAIN_SERVICE,
   MockKeychainAdapter,
   SystemKeychainAdapter,
   WindowsCredentialManagerAdapter,
@@ -33,6 +36,7 @@ import {
   unlinkWithRetry,
 } from './platform/index.js';
 import {
+  isUnifiedSessionFlagPresent,
   readLocalSessionCredentialsFromHost,
   type LocalSessionIdentityConflict,
 } from './account-session-reader.js';
@@ -1024,6 +1028,8 @@ export class AccountsManager {
       const oauthClientKey = assertSafeString(data.oauthClientKey !== undefined ? data.oauthClientKey : (data.oauth_client_key !== undefined ? data.oauth_client_key : (data.token?.oauth_client_key !== undefined ? data.token.oauth_client_key : data.token?.oauthClientKey)), 256);
       const isGcpTos = data.isGcpTos !== undefined ? data.isGcpTos : (data.is_gcp_tos !== undefined ? data.is_gcp_tos : (data.token?.is_gcp_tos !== undefined ? data.token.is_gcp_tos : data.token?.isGcpTos));
       const idToken = assertSafeString(data.idToken !== undefined ? data.idToken : (data.id_token !== undefined ? data.id_token : (data.token?.id_token !== undefined ? data.token.id_token : data.token?.idToken)), 32768);
+      const rawUnified = data.unified !== undefined ? data.unified : (data.token ? data.token.unified : undefined);
+      const explicitUnified = typeof rawUnified === 'boolean' ? rawUnified : undefined;
       const tokenType = assertSafeString(data.token_type ?? data.tokenType ?? data.token?.token_type ?? data.token?.tokenType, 64) ?? undefined;
 
       if (existingSummary) {
@@ -1095,6 +1101,9 @@ export class AccountsManager {
             oauth_client_key: oauthClientKey !== undefined ? oauthClientKey : existing.token.oauth_client_key,
             is_gcp_tos: isGcpTos !== undefined ? Boolean(isGcpTos) : existing.token.is_gcp_tos,
             id_token: idToken !== undefined ? idToken : existing.token.id_token,
+            ...(explicitUnified !== undefined
+              ? (explicitUnified ? { unified: true } : { unified: undefined })
+              : (!refreshTokenChanged && existing.token.unified === true ? { unified: true } : { unified: undefined })),
           },
         };
       } else {
@@ -1122,6 +1131,7 @@ export class AccountsManager {
             oauth_client_key: oauthClientKey ?? null,
             is_gcp_tos: Boolean(isGcpTos ?? false),
             id_token: idToken ?? null,
+            ...(explicitUnified === true ? { unified: true } : {}),
           },
           device_profile: generateDeviceProfile(),
           quota: null,
@@ -1779,8 +1789,10 @@ export class AccountsManager {
     if (!account || !account.email) return null;
     const harvested = await this.harvestActiveSessionTokenIfMatched(account.email, options);
     if (!harvested || !harvested.token.refresh_token) return null;
-    const currentExp = Number.isFinite(account.token?.expiry_timestamp) ? account.token.expiry_timestamp : 0;
-    if (!Number.isFinite(harvested.token.expiry_timestamp) || harvested.token.expiry_timestamp <= currentExp + 60) {
+    const currentExp = Number.isFinite(account.token && account.token.expiry_timestamp) ? account.token.expiry_timestamp : 0;
+    const slotChanged = Boolean(harvested.token.unified) !== Boolean(account.token && account.token.unified);
+    const hasFresherExpiry = Number.isFinite(harvested.token.expiry_timestamp) && harvested.token.expiry_timestamp > currentExp + 60;
+    if (!hasFresherExpiry && !slotChanged) {
       return null;
     }
     const nowSec = Math.floor(Date.now() / 1000);
@@ -1794,15 +1806,29 @@ export class AccountsManager {
       const current = await this.getAccount(id);
       if (!current || !current.email) return null;
       if (current.email.trim().toLowerCase() !== account.email.trim().toLowerCase()) return null;
-      const latestExp = Number.isFinite(current.token?.expiry_timestamp) ? current.token.expiry_timestamp : 0;
-      if (harvested.token.expiry_timestamp <= latestExp + 60) return null;
+      const latestExp = Number.isFinite(current.token && current.token.expiry_timestamp) ? current.token.expiry_timestamp : 0;
+      const latestSlotChanged = Boolean(harvested.token.unified) !== Boolean(current.token && current.token.unified);
+      const latestFresher = Number.isFinite(harvested.token.expiry_timestamp) && harvested.token.expiry_timestamp > latestExp + 60;
+      if (!latestFresher && !latestSlotChanged) return null;
+      const nextTokenBase = latestFresher
+        ? { ...current.token, ...harvested.token }
+        : {
+            ...current.token,
+            refresh_token: harvested.token.refresh_token || current.token.refresh_token,
+          };
       current.token = {
-        ...current.token,
-        ...harvested.token,
+        ...nextTokenBase,
         email: harvested.token.email || current.token.email || current.email,
-        project_id: harvested.token.project_id ?? current.token.project_id ?? null,
-        oauth_client_key: harvested.token.oauth_client_key ?? current.token.oauth_client_key ?? null,
-        id_token: harvested.token.id_token ?? current.token.id_token ?? null,
+        project_id: harvested.token.project_id !== undefined && harvested.token.project_id !== null
+          ? harvested.token.project_id
+          : (current.token.project_id || null),
+        oauth_client_key: harvested.token.oauth_client_key !== undefined && harvested.token.oauth_client_key !== null
+          ? harvested.token.oauth_client_key
+          : (current.token.oauth_client_key || null),
+        id_token: harvested.token.id_token !== undefined && harvested.token.id_token !== null
+          ? harvested.token.id_token
+          : (current.token.id_token || null),
+        ...(harvested.token.unified === true ? { unified: true } : { unified: undefined }),
       };
       const curHadMissing =
         current.quota_refresh_error_code === 'missing_oauth_client'
@@ -1884,6 +1910,7 @@ export class AccountsManager {
       projectId: extractedToken.project_id || undefined,
       isGcpTos: extractedToken.is_gcp_tos,
       idToken: extractedToken.id_token || undefined,
+      unified: extractedToken.unified === true,
     });
 
     if (liveQuota) {
@@ -2445,45 +2472,63 @@ export class AccountsManager {
       return this.desktopEmailCache.email;
     }
     let detected: string | null = null;
-    const vscdbPath = join(this.target.profile, 'User', 'globalStorage', 'state.vscdb');
-    const [vscStat, vscWalStat] = await Promise.all([
-      lstat(vscdbPath).catch(() => null),
-      lstat(`${vscdbPath}-wal`).catch(() => null),
-    ]);
-    const vscSig = vscStat ? `${vscStat.mtimeMs}:${vscStat.size}:${vscWalStat?.mtimeMs ?? 0}:${vscWalStat?.size ?? 0}` : 'missing';
-    if (this.vscdbEmailCache && this.vscdbEmailCache.sig === vscSig) {
-      detected = this.vscdbEmailCache.email;
-    } else {
-      const stateRows = vscStat
-        ? await readAntigravityStateDb(vscdbPath, [...ANTIGRAVITY_DESKTOP_EMAIL_VSCDB_KEYS])
-        : new Map<string, string>();
-      const vscdbEmail = decodeUserStatusEmail(stateRows.get(ANTIGRAVITY_VSCDB_KEYS.USER_STATUS));
-      if (vscdbEmail && /^[^\s@]+@[^\s@]+$/.test(vscdbEmail)) {
-        detected = vscdbEmail;
-      }
-      if (!detected) {
-        const authStatusRaw = stateRows.get(ANTIGRAVITY_VSCDB_KEYS.AUTH_STATUS);
-        if (authStatusRaw) {
-          try {
-            const parsed = JSON.parse(authStatusRaw);
-            if (typeof parsed?.email === 'string' && /^[^\s@]+@[^\s@]+$/.test(parsed.email)) {
-              detected = parsed.email;
-            }
-          } catch {}
-        }
-      }
-      this.vscdbEmailCache = { sig: vscSig, email: detected };
-    }
-    if (!detected) {
+    const unifiedFlagActive = await isUnifiedSessionFlagPresent(join(homedir(), '.gemini')).catch(() => false);
+    const tryReadKeychainEmail = async (accountName: string): Promise<string | null> => {
       try {
-        const pass = await new SystemKeychainAdapter().readPassword('gemini', 'antigravity');
+        const pass = await new SystemKeychainAdapter().readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, accountName);
         const raw = decodeKeychainOauthPayload(pass);
         if (raw) {
           const parsed = JSON.parse(raw);
-          const email = parsed?.token?.email || parsed?.id_token_email;
-          if (typeof email === 'string' && /^[^\s@]+@[^\s@]+$/.test(email)) detected = email;
+          const email = (parsed && parsed.token && parsed.token.email) || (parsed && parsed.id_token_email);
+          if (typeof email === 'string' && /^[^\s@]+@[^\s@]+$/.test(email)) return email;
         }
       } catch {}
+      return null;
+    };
+    if (unifiedFlagActive) {
+      detected = await tryReadKeychainEmail(ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED);
+    }
+    if (!detected) {
+      const vscdbPath = join(this.target.profile, 'User', 'globalStorage', 'state.vscdb');
+      const [vscStat, vscWalStat] = await Promise.all([
+        lstat(vscdbPath).catch(() => null),
+        lstat(`${vscdbPath}-wal`).catch(() => null),
+      ]);
+      const vscSig = vscStat
+        ? `${vscStat.mtimeMs}:${vscStat.size}:${vscWalStat ? vscWalStat.mtimeMs : 0}:${vscWalStat ? vscWalStat.size : 0}`
+        : 'missing';
+      if (this.vscdbEmailCache && this.vscdbEmailCache.sig === vscSig) {
+        detected = this.vscdbEmailCache.email;
+      } else {
+        const stateRows = vscStat
+          ? await readAntigravityStateDb(vscdbPath, [...ANTIGRAVITY_DESKTOP_EMAIL_VSCDB_KEYS])
+          : new Map<string, string>();
+        const vscdbEmail = decodeUserStatusEmail(stateRows.get(ANTIGRAVITY_VSCDB_KEYS.USER_STATUS));
+        if (vscdbEmail && /^[^\s@]+@[^\s@]+$/.test(vscdbEmail)) {
+          detected = vscdbEmail;
+        }
+        if (!detected) {
+          const authStatusRaw = stateRows.get(ANTIGRAVITY_VSCDB_KEYS.AUTH_STATUS);
+          if (authStatusRaw) {
+            try {
+              const parsed = JSON.parse(authStatusRaw);
+              if (parsed && typeof parsed.email === 'string' && /^[^\s@]+@[^\s@]+$/.test(parsed.email)) {
+                detected = parsed.email;
+              }
+            } catch {}
+          }
+        }
+        this.vscdbEmailCache = { sig: vscSig, email: detected };
+      }
+    }
+    if (!detected) {
+      const accountsToTry = unifiedFlagActive
+        ? [ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY]
+        : [ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY, ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED];
+      for (const accountName of accountsToTry) {
+        detected = await tryReadKeychainEmail(accountName);
+        if (detected) break;
+      }
     }
     this.desktopEmailCache = { email: detected, expiresAt: now + 5000 };
     return detected;

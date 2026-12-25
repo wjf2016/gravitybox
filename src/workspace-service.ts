@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, statSync, type Dirent } from 'node:fs';
+import { existsSync, readFileSync, statSync, type Dirent } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -548,6 +548,57 @@ export function rewriteAgyhubSummariesProto(
   return changed ? Buffer.concat(out) : null;
 }
 
+/**
+ * 读取 agyhub_summaries_proto.pb 中 field 2（官方删除墓碑）标记的会话 ID 集合。
+ */
+export function parseAgyhubTombstoneIds(rawProto: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!(rawProto instanceof Uint8Array) || rawProto.length === 0) {
+    return ids;
+  }
+  const topFields = parseProtoFields(Buffer.from(rawProto));
+  if (!topFields) return ids;
+  for (const f of topFields) {
+    if (f.fieldNumber !== 2 || f.wireType !== 2) continue;
+    const cid = ProtobufReader.findString(f.payload, 1);
+    if (cid && cid.trim()) {
+      ids.add(cid.trim());
+    }
+  }
+  return ids;
+}
+
+/**
+ * 从 agyhub_summaries_proto.pb 的 field 1 摘要列表中剔除指定会话 ID，完整保留其余条目与 field 2 墓碑。
+ */
+export function stripAgyhubSummariesByIds(
+  rawProto: unknown,
+  targetIds: ReadonlySet<string>
+): Uint8Array | null {
+  if (!(rawProto instanceof Uint8Array) || rawProto.length === 0 || targetIds.size === 0) {
+    return null;
+  }
+  const topFields = parseProtoFields(Buffer.from(rawProto));
+  if (!topFields) return null;
+  const out: Buffer[] = [];
+  let changed = false;
+  for (const f of topFields) {
+    if (f.fieldNumber === 1 && f.wireType === 2) {
+      const entryFields = parseProtoFields(f.payload);
+      if (entryFields) {
+        const keyField = entryFields.find((ef) => ef.fieldNumber === 1 && ef.wireType === 2);
+        const cid = keyField ? keyField.payload.toString('utf8').trim() : '';
+        if (cid && targetIds.has(cid)) {
+          changed = true;
+          continue;
+        }
+      }
+    }
+    out.push(f.rawSlice);
+  }
+  return changed ? Buffer.concat(out) : null;
+}
+
 const TRAILING_NUMERIC_SUFFIX_RE = /^(.+?)\s+\d+$/;
 
 function pickCleanProjectName(candidates: Array<{ name: string; primaryFolder: string; id: string }>): string {
@@ -902,6 +953,7 @@ export class WorkspaceService {
   private readonly annotationOverrides = new Map<string, { pinned?: boolean; archived?: boolean; title?: string }>();
   private readonly recentCreatedByProject = new Map<string, WorkspaceConversation[]>();
   private archivedCache: { ids: Set<string>; expiresAtMs: number } | null = null;
+  private tombstoneCache: { ids: Set<string>; path: string; mtimeMs: number; size: number; expiresAtMs: number } | null = null;
   private aliasMapCache: { byId: Map<string, string[]>; expiresAtMs: number } | null = null;
   private readonly recentProjectActivityMs = new Map<string, number>();
 
@@ -1274,6 +1326,62 @@ export class WorkspaceService {
     return ids;
   }
 
+  private getTombstoneConversationIds(): Set<string> {
+    const agyhubPath = join(this.getAgentDataDir(), 'agyhub_summaries_proto.pb');
+    if (!existsSync(agyhubPath)) {
+      this.tombstoneCache = null;
+      return new Set<string>();
+    }
+    const now = Date.now();
+    try {
+      const st = statSync(agyhubPath);
+      if (
+        this.tombstoneCache &&
+        this.tombstoneCache.path === agyhubPath &&
+        this.tombstoneCache.mtimeMs === st.mtimeMs &&
+        this.tombstoneCache.size === st.size &&
+        this.tombstoneCache.expiresAtMs > now
+      ) {
+        return this.tombstoneCache.ids;
+      }
+      const raw = readFileSync(agyhubPath);
+      const ids = parseAgyhubTombstoneIds(raw);
+      this.tombstoneCache = {
+        ids,
+        path: agyhubPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        expiresAtMs: now + 5000,
+      };
+      return ids;
+    } catch {
+      return this.tombstoneCache && this.tombstoneCache.path === agyhubPath
+        ? this.tombstoneCache.ids
+        : new Set<string>();
+    }
+  }
+
+  private isGhostConversation(
+    id: string,
+    isRunning: boolean,
+    tombstoneIds: ReadonlySet<string>,
+    liveMetaMap: ReadonlyMap<string, LiveTrajectoryMeta>,
+    convDir: string,
+    checkConvFiles: boolean
+  ): boolean {
+    if (!id) return true;
+    if (isRunning || liveMetaMap.has(id)) return false;
+    if (tombstoneIds.has(id)) return true;
+    if (
+      checkConvFiles &&
+      !existsSync(join(convDir, `${id}.db`)) &&
+      !existsSync(join(convDir, `${id}.pb`))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   private async listConversationsFromSqlite(options: {
     projectId: string;
     projectIds: string[];
@@ -1281,7 +1389,7 @@ export class WorkspaceService {
     offset: number;
     includeArchived: boolean;
     onlyArchived?: boolean;
-  }): Promise<{ conversations: WorkspaceConversation[]; hasMore: boolean } | null> {
+  }): Promise<{ conversations: WorkspaceConversation[]; hasMore: boolean; nextOffset: number } | null> {
     if (!existsSync(this.summariesDbPath)) return null;
     let db: DatabaseSync | undefined;
     try {
@@ -1290,7 +1398,10 @@ export class WorkspaceService {
       const onlyArchived = options.onlyArchived === true;
       const includeArchived = onlyArchived || options.includeArchived === true;
       const archivedIds = this.getArchivedConversationIds(db);
+      const tombstoneIds = this.getTombstoneConversationIds();
       const liveMetaMap = await this.fetchLiveTrajectoryMeta();
+      const convDir = join(this.getAgentDataDir(), 'conversations');
+      const checkConvFiles = existsSync(convDir);
       const effectiveArchivedIds = new Set<string>(archivedIds);
       for (const [id, live] of liveMetaMap) {
         if (live.archived === true) effectiveArchivedIds.add(id);
@@ -1316,7 +1427,7 @@ export class WorkspaceService {
           if (hasPendingArchivedRecent) break;
         }
         if (!hasPendingArchivedRecent) {
-          return { conversations: [], hasMore: false };
+          return { conversations: [], hasMore: false, nextOffset: options.offset };
         }
       }
 
@@ -1328,18 +1439,28 @@ export class WorkspaceService {
           ? `parent_conversation_id = '' AND project_id = ?`
           : `parent_conversation_id = '' AND project_id IN (${targetIds.map(() => '?').join(', ')})`;
 
-      const includeOnlyIds = onlyArchived && effectiveArchivedIds.size > 0 && effectiveArchivedIds.size <= 400
-        ? [...effectiveArchivedIds]
+      const includeOnlyIdsRaw = onlyArchived
+        ? [...effectiveArchivedIds].filter((id) => !tombstoneIds.has(id) || liveMetaMap.has(id))
         : [];
-      const excludeArchivedIds = !includeArchived && effectiveArchivedIds.size > 0 && effectiveArchivedIds.size <= 400
-        ? [...effectiveArchivedIds]
+      const includeOnlyIds = includeOnlyIdsRaw.length > 0 && includeOnlyIdsRaw.length <= 400
+        ? includeOnlyIdsRaw
+        : [];
+      const excludeIdSet = new Set<string>();
+      if (!includeArchived) {
+        for (const id of effectiveArchivedIds) excludeIdSet.add(id);
+      }
+      for (const tid of tombstoneIds) {
+        if (!liveMetaMap.has(tid)) excludeIdSet.add(tid);
+      }
+      const excludeMergedIds = !onlyArchived && excludeIdSet.size > 0 && excludeIdSet.size <= 400
+        ? [...excludeIdSet]
         : [];
       const archivedFilterClause = includeOnlyIds.length > 0
         ? ` AND conversation_id IN (${includeOnlyIds.map(() => '?').join(', ')})`
-        : excludeArchivedIds.length > 0
-          ? ` AND conversation_id NOT IN (${excludeArchivedIds.map(() => '?').join(', ')})`
+        : excludeMergedIds.length > 0
+          ? ` AND conversation_id NOT IN (${excludeMergedIds.map(() => '?').join(', ')})`
           : '';
-      const filterIds = includeOnlyIds.length > 0 ? includeOnlyIds : excludeArchivedIds;
+      const filterIds = includeOnlyIds.length > 0 ? includeOnlyIds : excludeMergedIds;
 
       const pinnedSet = new Set<string>();
       const runningSet = new Set<string>();
@@ -1377,41 +1498,71 @@ export class WorkspaceService {
           last_modified_time DESC
         LIMIT ? OFFSET ?
       `;
-      const queryParams: Array<string | number> = isUnassigned
-        ? [options.projectId, ...filterIds, ...pinnedOrderIds, ...runningOrderIds, options.pageSize + 1, options.offset]
-        : [...targetIds, ...filterIds, ...pinnedOrderIds, ...runningOrderIds, options.pageSize + 1, options.offset];
-      const rows = db.prepare(sql).all(...queryParams) as Array<Record<string, any>>;
-      const hasMore = rows.length > options.pageSize;
-      const sliced = hasMore ? rows.slice(0, options.pageSize) : rows;
       const persistedIds = new Set<string>();
       const conversations: WorkspaceConversation[] = [];
-      for (const row of sliced) {
-        const id = String(row.conversation_id || '').trim();
-        if (!id) continue;
-        persistedIds.add(id);
-        const rawStatus = String(row.status || '');
-        const isRunning = rawStatus.includes('RUNNING') || Number(row.not_fully_idle) === 1;
-        const summary = String(row.preview || '').trim();
-        const title = String(row.title || '').trim() || summary || id;
-        const updateTime = String(row.last_modified_time || '');
-        const base: WorkspaceConversation = {
-          id,
-          projectId: String(row.project_id || '').trim() || UNASSIGNED_PROJECT_ID,
-          title,
-          summary,
-          runState: isRunning ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
-          isRunning,
-          pinned: false,
-          starred: false,
-          archived: effectiveArchivedIds.has(id),
-          createTime: updateTime,
-          updateTime,
-          updateTimeMs: parseTimestampMs(updateTime),
-        };
-        const merged = this.applyOverrides(base, liveMetaMap);
-        if (onlyArchived && !merged.archived) continue;
-        if (!includeArchived && merged.archived) continue;
-        conversations.push(merged);
+      let scanOffset = options.offset;
+      let hasMore = false;
+      const baseParams: Array<string | number> = isUnassigned
+        ? [options.projectId, ...filterIds, ...pinnedOrderIds, ...runningOrderIds]
+        : [...targetIds, ...filterIds, ...pinnedOrderIds, ...runningOrderIds];
+      const stmt = db.prepare(sql);
+
+      for (let round = 0; round < 10; round++) {
+        const needed = options.pageSize - conversations.length;
+        if (needed <= 0) break;
+        const batchLimit = Math.max(needed + 1, options.pageSize);
+        const rows = stmt.all(...baseParams, batchLimit + 1, scanOffset) as Array<Record<string, any>>;
+        if (rows.length === 0) {
+          hasMore = false;
+          break;
+        }
+        const batchHasExtra = rows.length > batchLimit;
+        const iterableRows = batchHasExtra ? rows.slice(0, batchLimit) : rows;
+        let stoppedEarly = false;
+
+        for (let i = 0; i < iterableRows.length; i++) {
+          const row = iterableRows[i]!;
+          scanOffset++;
+          const id = String(row.conversation_id || '').trim();
+          if (!id) continue;
+          persistedIds.add(id);
+          const rawStatus = String(row.status || '');
+          const isRunning = rawStatus.includes('RUNNING') || Number(row.not_fully_idle) === 1;
+          const summary = String(row.preview || '').trim();
+          const title = String(row.title || '').trim() || summary || id;
+          const updateTime = String(row.last_modified_time || '');
+          const base: WorkspaceConversation = {
+            id,
+            projectId: String(row.project_id || '').trim() || UNASSIGNED_PROJECT_ID,
+            title,
+            summary,
+            runState: isRunning ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
+            isRunning,
+            pinned: false,
+            starred: false,
+            archived: effectiveArchivedIds.has(id),
+            createTime: updateTime,
+            updateTime,
+            updateTimeMs: parseTimestampMs(updateTime),
+          };
+          const merged = this.applyOverrides(base, liveMetaMap);
+          if (onlyArchived && !merged.archived) continue;
+          if (!includeArchived && merged.archived) continue;
+          if (this.isGhostConversation(merged.id, merged.isRunning, tombstoneIds, liveMetaMap, convDir, checkConvFiles)) {
+            continue;
+          }
+          conversations.push(merged);
+          if (conversations.length >= options.pageSize) {
+            hasMore = i < iterableRows.length - 1 || batchHasExtra;
+            stoppedEarly = true;
+            break;
+          }
+        }
+
+        if (stoppedEarly || !batchHasExtra) {
+          if (!stoppedEarly) hasMore = false;
+          break;
+        }
       }
 
       // 首页合入刚创建尚未落盘进 SQLite 的会话；已落盘到 SQLite 的会话（含被归档过滤者）及时从内存队列清理，避免回退为建会话时的 ID 占位快照
@@ -1469,6 +1620,7 @@ export class WorkspaceService {
       return {
         conversations: sortWorkspaceConversations(conversations),
         hasMore,
+        nextOffset: scanOffset,
       };
     } catch {
       return null;
@@ -1515,7 +1667,7 @@ export class WorkspaceService {
         onlyArchived,
       });
       if (sqliteRes) {
-        const nextPageToken = sqliteRes.hasMore ? `${SQLITE_OFFSET_TOKEN_PREFIX}${offset + pageSize}` : '';
+        const nextPageToken = sqliteRes.hasMore ? `${SQLITE_OFFSET_TOKEN_PREFIX}${sqliteRes.nextOffset}` : '';
         const autoSelectedConversationId = offset === 0 ? pickAutoSelectedConversation(sqliteRes.conversations) : null;
         return {
           projectId,
@@ -1688,6 +1840,72 @@ export class WorkspaceService {
       }
     }
     return updated;
+  }
+
+  public async updateConversationsBatch(options: {
+    conversationIds: string[];
+    annotations: {
+      pinned?: boolean;
+      archived?: boolean;
+    };
+  }): Promise<{
+    updatedIds: string[];
+    conversations: WorkspaceConversation[];
+    failed: Array<{ conversationId: string; error: string }>;
+  }> {
+    const rawIds = Array.isArray(options.conversationIds) ? options.conversationIds : [];
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawIds) {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueIds.push(id);
+    }
+    if (uniqueIds.length === 0) {
+      throw new Error('请选择要操作的会话');
+    }
+    const cleanAnnotations: { pinned?: boolean; archived?: boolean } = {};
+    if (options.annotations && typeof options.annotations.pinned === 'boolean') {
+      cleanAnnotations.pinned = options.annotations.pinned;
+    }
+    if (options.annotations && typeof options.annotations.archived === 'boolean') {
+      cleanAnnotations.archived = options.annotations.archived;
+    }
+    if (cleanAnnotations.pinned === undefined && cleanAnnotations.archived === undefined) {
+      throw new Error('缺少需要更新的会话属性');
+    }
+
+    const updatedIds: string[] = [];
+    const conversations: WorkspaceConversation[] = [];
+    const failed: Array<{ conversationId: string; error: string }> = [];
+    const concurrency = 4;
+    for (let i = 0; i < uniqueIds.length; i += concurrency) {
+      const batch = uniqueIds.slice(i, i + concurrency);
+      const settled = await Promise.allSettled(
+        batch.map((conversationId) =>
+          this.updateConversation({ conversationId, annotations: cleanAnnotations })
+        )
+      );
+      for (let j = 0; j < settled.length; j++) {
+        const res = settled[j]!;
+        const cid = batch[j]!;
+        if (res.status === 'fulfilled') {
+          updatedIds.push(cid);
+          conversations.push(res.value);
+        } else {
+          failed.push({
+            conversationId: cid,
+            error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+          });
+        }
+      }
+    }
+
+    if (updatedIds.length === 0 && failed.length > 0) {
+      throw new Error(failed[0]!.error);
+    }
+    return { updatedIds, conversations, failed };
   }
 
   private resolveConversationProjectIdFromRecent(conversationId: string): string {
@@ -2284,6 +2502,10 @@ export class WorkspaceService {
         const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
         db = new SqliteDatabaseSync(this.summariesDbPath, { readOnly: true, timeout: 1000 });
         const archivedIds = this.getArchivedConversationIds(db);
+        const tombstoneIds = this.getTombstoneConversationIds();
+        const convDir = join(this.getAgentDataDir(), 'conversations');
+        const checkConvFiles = existsSync(convDir);
+        const emptyLiveMap = new Map<string, LiveTrajectoryMeta>();
         const isUnassigned = projectId === UNASSIGNED_PROJECT_ID;
         const targetIds = aliasIds.length > 0 ? aliasIds.slice(0, 200) : [projectId];
         const whereClause = isUnassigned
@@ -2308,6 +2530,9 @@ export class WorkspaceService {
           seen.add(cid);
           const rawStatus = String(row.status || '');
           const isRunning = rawStatus.includes('RUNNING') || Number(row.not_fully_idle) === 1;
+          if (this.isGhostConversation(cid, isRunning, tombstoneIds, emptyLiveMap, convDir, checkConvFiles)) {
+            continue;
+          }
           const summary = String(row.preview || '').trim();
           const title = String(row.title || '').trim() || summary || cid;
           const updateTime = String(row.last_modified_time || '');
@@ -2666,9 +2891,47 @@ export class WorkspaceService {
     removedFilesCount: number;
     projects: WorkspaceProject[];
   }> {
-    const conversationId = this.assertSafeConversationId(options.conversationId);
-    const collectedIds: string[] = [conversationId];
-    const seenIds = new Set<string>([conversationId]);
+    return this.deleteConversations({
+      conversationIds: [options.conversationId],
+      sortOrder: options.sortOrder,
+    });
+  }
+
+  /**
+   * 批量物理删除多条会话及其关联子智能体会话、本地存储文件与 SQLite 索引记录。
+   */
+  public async deleteConversations(options: {
+    conversationIds: string[];
+    sortOrder?: WorkspaceProjectSortOrder;
+  }): Promise<{
+    deletedConversationId: string;
+    deletedIds: string[];
+    removedFilesCount: number;
+    projects: WorkspaceProject[];
+  }> {
+    const rawIds = Array.isArray(options.conversationIds) ? options.conversationIds : [];
+    const uniqueRootIds: string[] = [];
+    const seenIds = new Set<string>();
+    for (const raw of rawIds) {
+      const safeId = this.assertSafeConversationId(raw);
+      if (!seenIds.has(safeId)) {
+        seenIds.add(safeId);
+        uniqueRootIds.push(safeId);
+      }
+    }
+    if (uniqueRootIds.length === 0) {
+      throw new Error('请选择要删除的会话');
+    }
+
+    const collectedIds: string[] = [...uniqueRootIds];
+    const maxCollect = Math.min(2000, Math.max(200, uniqueRootIds.length * 20));
+    const chunkArray = <T>(arr: readonly T[], size: number): T[][] => {
+      const chunks: T[][] = [];
+      for (let i = 0; i < arr.length; i += size) {
+        chunks.push(arr.slice(i, i + size));
+      }
+      return chunks;
+    };
 
     if (existsSync(this.summariesDbPath)) {
       const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
@@ -2676,36 +2939,41 @@ export class WorkspaceService {
       try {
         const cols = await this.getSummaryTableColumns(dbRead);
         if (cols.has('parent_conversation_id')) {
-          let frontier: string[] = [conversationId];
-          for (let depth = 0; depth < 4 && frontier.length > 0 && collectedIds.length < 200; depth++) {
-            const placeholders = frontier.map(() => '?').join(', ');
-            const childRows = dbRead
-              .prepare(
-                `SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id IN (${placeholders})`
-              )
-              .all(...frontier) as Array<{ conversation_id?: unknown }>;
+          let frontier: string[] = [...uniqueRootIds];
+          for (let depth = 0; depth < 4 && frontier.length > 0 && collectedIds.length < maxCollect; depth++) {
             const nextFrontier: string[] = [];
-            for (const row of childRows) {
-              const childId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
-              if (!childId || seenIds.has(childId) || !/^[A-Za-z0-9_-]{3,128}$/.test(childId)) continue;
-              seenIds.add(childId);
-              collectedIds.push(childId);
-              nextFrontier.push(childId);
-              if (collectedIds.length >= 200) break;
+            for (const part of chunkArray(frontier, 200)) {
+              const placeholders = part.map(() => '?').join(', ');
+              const childRows = dbRead
+                .prepare(
+                  `SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id IN (${placeholders})`
+                )
+                .all(...part) as Array<{ conversation_id?: unknown }>;
+              for (const row of childRows) {
+                const childId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
+                if (!childId || seenIds.has(childId) || !/^[A-Za-z0-9_-]{3,128}$/.test(childId)) continue;
+                seenIds.add(childId);
+                collectedIds.push(childId);
+                nextFrontier.push(childId);
+                if (collectedIds.length >= maxCollect) break;
+              }
+              if (collectedIds.length >= maxCollect) break;
             }
             frontier = nextFrontier;
           }
         }
 
-        const checkPlaceholders = collectedIds.map(() => '?').join(', ');
-        const runningRow = dbRead
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM conversation_summaries
-             WHERE conversation_id IN (${checkPlaceholders}) AND (status LIKE '%RUNNING%' OR not_fully_idle = 1)`
-          )
-          .get(...collectedIds) as { cnt?: unknown } | undefined;
-        if (Number(runningRow && runningRow.cnt) > 0) {
-          throw new Error('该会话或子智能体正在运行中，请先停止后再删除');
+        for (const part of chunkArray(collectedIds, 200)) {
+          const checkPlaceholders = part.map(() => '?').join(', ');
+          const runningRow = dbRead
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM conversation_summaries
+               WHERE conversation_id IN (${checkPlaceholders}) AND (status LIKE '%RUNNING%' OR not_fully_idle = 1)`
+            )
+            .get(...part) as { cnt?: unknown } | undefined;
+          if (Number(runningRow && runningRow.cnt) > 0) {
+            throw new Error('该会话或子智能体正在运行中，请先停止后再删除');
+          }
         }
       } finally {
         try {
@@ -2780,25 +3048,27 @@ export class WorkspaceService {
         for (const r of tableRows) {
           if (typeof r.name === 'string' && r.name) existingTables.add(r.name);
         }
-        const placeholders = collectedIds.map(() => '?').join(', ');
         dbWrite.exec('BEGIN IMMEDIATE');
         try {
-          if (existingTables.has('conversation_summaries')) {
-            dbWrite
-              .prepare(`DELETE FROM conversation_summaries WHERE conversation_id IN (${placeholders})`)
-              .run(...collectedIds);
-          }
-          if (existingTables.has('conversations_fts')) {
-            dbWrite
-              .prepare(`DELETE FROM conversations_fts WHERE conversation_id IN (${placeholders})`)
-              .run(...collectedIds);
-          }
-          if (existingTables.has('conversation_parents')) {
-            dbWrite
-              .prepare(
-                `DELETE FROM conversation_parents WHERE conversation_id IN (${placeholders}) OR parent_id IN (${placeholders})`
-              )
-              .run(...collectedIds, ...collectedIds);
+          for (const part of chunkArray(collectedIds, 200)) {
+            const placeholders = part.map(() => '?').join(', ');
+            if (existingTables.has('conversation_summaries')) {
+              dbWrite
+                .prepare(`DELETE FROM conversation_summaries WHERE conversation_id IN (${placeholders})`)
+                .run(...part);
+            }
+            if (existingTables.has('conversations_fts')) {
+              dbWrite
+                .prepare(`DELETE FROM conversations_fts WHERE conversation_id IN (${placeholders})`)
+                .run(...part);
+            }
+            if (existingTables.has('conversation_parents')) {
+              dbWrite
+                .prepare(
+                  `DELETE FROM conversation_parents WHERE conversation_id IN (${placeholders}) OR parent_id IN (${placeholders})`
+                )
+                .run(...part, ...part);
+            }
           }
           dbWrite.exec('COMMIT');
         } catch (err) {
@@ -2814,8 +3084,25 @@ export class WorkspaceService {
       }
     }
 
+    // 同步从 agyhub_summaries_proto.pb 移除被删会话的摘要条目（保留墓碑与其他条目）
+    const agyhubPath = join(agentDir, 'agyhub_summaries_proto.pb');
+    if (existsSync(agyhubPath)) {
+      try {
+        const raw = await readFile(agyhubPath);
+        const stripped = stripAgyhubSummariesByIds(raw, seenIds);
+        if (stripped) {
+          const tmpPath = `${agyhubPath}.${process.pid}.${Date.now()}.tmp`;
+          await writeFile(tmpPath, stripped);
+          await rename(tmpPath, agyhubPath);
+        }
+      } catch {
+        // agyhub_summaries_proto.pb 写入或占用失败时静默降级
+      }
+    }
+
     // 清理内存缓存
     this.archivedCache = null;
+    this.tombstoneCache = null;
     this.aliasMapCache = null;
     for (const cid of collectedIds) {
       this.annotationOverrides.delete(cid);
@@ -2828,7 +3115,7 @@ export class WorkspaceService {
 
     const projects = await this.listProjects(options.sortOrder || 'recent_desc');
     return {
-      deletedConversationId: conversationId,
+      deletedConversationId: uniqueRootIds[0]!,
       deletedIds: collectedIds,
       removedFilesCount,
       projects,

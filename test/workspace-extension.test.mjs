@@ -3685,3 +3685,647 @@ test('workspace-service: 迁移会话同步更新单会话库 trajectory_metadat
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('workspace-service & bridge: 批量更新注解(置顶/归档)与批量物理删除(含运行中拦截)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-ws-batch-'));
+  try {
+    const convDir = join(root, 'conversations');
+    const brainDir = join(root, 'brain');
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(join(brainDir, 'conv-batch-1'), { recursive: true });
+    mkdirSync(join(brainDir, 'conv-batch-2'), { recursive: true });
+    mkdirSync(join(brainDir, 'conv-batch-3'), { recursive: true });
+    writeFileSync(join(convDir, 'conv-batch-1.db'), 'db1');
+    writeFileSync(join(convDir, 'conv-batch-2.db'), 'db2');
+    writeFileSync(join(convDir, 'conv-batch-3.db'), 'db3');
+
+    const dbPath = join(root, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        project_id TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        not_fully_idle INTEGER DEFAULT 0,
+        parent_conversation_id TEXT DEFAULT '',
+        last_modified_time TEXT,
+        raw_summary BLOB
+      );
+    `);
+    const ins = db.prepare(`
+      INSERT INTO conversation_summaries
+      (conversation_id, title, preview, project_id, workspace_uris, status, not_fully_idle, parent_conversation_id, last_modified_time)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    ins.run('conv-batch-1', 'Batch 1', '', 'proj-1', '[]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-10T00:00:00Z');
+    ins.run('conv-batch-2', 'Batch 2', '', 'proj-1', '[]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-10T01:00:00Z');
+    ins.run('conv-batch-3', 'Batch 3 Running', '', 'proj-1', '[]', 'CASCADE_RUN_STATUS_RUNNING', 1, '', '2026-12-10T02:00:00Z');
+    db.close();
+
+    const updateRpcCalls = [];
+    const deleteRpcCalls = [];
+    const expectedLsExe = resolveBundleLayout(applicationTarget().appPath).languageServerPath;
+    const service = new WorkspaceService({
+      geminiDir: root,
+      summariesDbPath: dbPath,
+      isWindowsPlatform: true,
+      lsInspectImpl: async () => [
+        {
+          pid: 9999,
+          exePath: expectedLsExe,
+          cmdLine: `"${expectedLsExe}"`,
+          ports: [54499],
+          csrfToken: 'tok',
+        },
+      ],
+      rpcFetchImpl: async (_proto, _port, path, _csrf, body) => {
+        const req = JSON.parse(body || '{}');
+        if (path.endsWith('/GetAllCascadeTrajectories')) {
+          return { trajectorySummaries: {} };
+        }
+        if (path.endsWith('/UpdateConversation')) {
+          updateRpcCalls.push(req);
+          return {
+            conversation: {
+              id: req.conversationId,
+              metadata: { projectId: 'proj-1' },
+              annotations: req.annotations || {},
+              state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-10T03:00:00Z' },
+            },
+          };
+        }
+        if (path.endsWith('/DeleteConversation')) {
+          deleteRpcCalls.push(req);
+          return {};
+        }
+        return {};
+      },
+    });
+
+    const bridge = new CdpWorkspaceBridge({
+      workspaceService: service,
+      getPrefs: () => ({ ...DEFAULT_WORKSPACE_PREFS }),
+      savePrefs: async (patch) => normalizeWorkspacePrefs({ ...DEFAULT_WORKSPACE_PREFS, ...patch }),
+      getLocale: () => 'zh-Hans',
+    });
+
+    const evaluated = [];
+    const fakeCdp = {
+      async send() { return {}; },
+      async evaluateIsolated(expr) { evaluated.push(expr); },
+    };
+    await bridge.attachToTarget('t-batch', fakeCdp, () => 1, 'GRAVITYBOX-localization-v1');
+
+    const waitForBridgeResp = async (reqId) => {
+      const prefix = 'globalThis.__GRAVITYBOX_WORKSPACE_V1__?.onBridgeResponse?.(';
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        for (let i = evaluated.length - 1; i >= 0; i--) {
+          const expr = evaluated[i] || '';
+          const idx = expr.indexOf(prefix);
+          if (idx === -1) continue;
+          const parsed = JSON.parse(expr.slice(idx + prefix.length, -1));
+          if (parsed && parsed.reqId === reqId) return parsed;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Timeout waiting bridge response for ${reqId}`);
+    };
+
+    // 1. 批量置顶
+    bridge.handleRawBindingPayload('t-batch', JSON.stringify({
+      reqId: 'req-pin',
+      action: 'UPDATE_CONVERSATIONS',
+      payload: {
+        conversationIds: ['conv-batch-1', 'conv-batch-2'],
+        annotations: { pinned: true },
+      },
+    }));
+    const pinResp = await waitForBridgeResp('req-pin');
+    assert.equal(pinResp.ok, true);
+    assert.deepEqual(pinResp.data.updatedIds, ['conv-batch-1', 'conv-batch-2']);
+    assert.equal(updateRpcCalls.length, 2);
+    assert.equal(updateRpcCalls[0].annotations.pinned, true);
+
+    // 2. 批量删除包含运行中会话时应在物理删除前整批拦截
+    bridge.handleRawBindingPayload('t-batch', JSON.stringify({
+      reqId: 'req-del-running',
+      action: 'DELETE_CONVERSATIONS',
+      payload: {
+        conversationIds: ['conv-batch-1', 'conv-batch-3'],
+      },
+    }));
+    const delRunningResp = await waitForBridgeResp('req-del-running');
+    assert.equal(delRunningResp.ok, false);
+    assert.match(delRunningResp.error, /运行中/);
+    assert.equal(deleteRpcCalls.length, 0);
+    assert.equal(existsSync(join(convDir, 'conv-batch-1.db')), true);
+
+    // 3. 批量删除空闲会话：清理磁盘文件与 SQLite 记录
+    bridge.handleRawBindingPayload('t-batch', JSON.stringify({
+      reqId: 'req-del-ok',
+      action: 'DELETE_CONVERSATIONS',
+      payload: {
+        conversationIds: ['conv-batch-1', 'conv-batch-2'],
+      },
+    }));
+    const delOkResp = await waitForBridgeResp('req-del-ok');
+    assert.equal(delOkResp.ok, true);
+    assert.deepEqual(delOkResp.data.deletedIds.sort(), ['conv-batch-1', 'conv-batch-2']);
+    assert.equal(existsSync(join(convDir, 'conv-batch-1.db')), false);
+    assert.equal(existsSync(join(convDir, 'conv-batch-2.db')), false);
+    assert.equal(existsSync(join(brainDir, 'conv-batch-1')), false);
+    assert.equal(existsSync(join(brainDir, 'conv-batch-2')), false);
+    assert.equal(existsSync(join(convDir, 'conv-batch-3.db')), true);
+
+    const dbVerify = new DatabaseSync(dbPath, { readOnly: true });
+    const remaining = dbVerify.prepare('SELECT conversation_id FROM conversation_summaries').all();
+    dbVerify.close();
+    assert.deepEqual(remaining.map((r) => r.conversation_id), ['conv-batch-3']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('workspace-manager: 会话列表按住 Ctrl 多选并右键批量置顶、归档与删除会话', async () => {
+  const bundleSource = await readFile(new URL('../dist/workspace-runtime.js', import.meta.url), 'utf8');
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.listeners = new Map();
+      this.dataset = {};
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.value = '';
+      this.disabled = false;
+      this.type = '';
+      this.tabIndex = 0;
+      this.scrollTop = 0;
+      this.cssVars = new Map();
+      this.style = {
+        setProperty: (k, v) => {
+          this.cssVars.set(k, String(v));
+        },
+      };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    get firstElementChild() { return this.children[0] || null; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    append(...nodes) { for (const n of nodes) this.appendChild(n); }
+    appendChild(node) { if (!node) return node; node.parentElement = this; this.children.push(node); return node; }
+    insertBefore(newNode, refNode) {
+      if (!newNode) return newNode;
+      newNode.parentElement = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx === -1) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+      return newNode;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx !== -1) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    replaceChildren(...nodes) { for (const c of this.children) c.parentElement = null; this.children = []; this.append(...nodes); }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    click(extra = {}) {
+      for (const fn of (this.listeners.get('click') || [])) {
+        fn({ stopPropagation() {}, preventDefault() {}, target: this, ...extra });
+      }
+    }
+    dispatchContextMenu(clientX, clientY) {
+      for (const fn of (this.listeners.get('contextmenu') || [])) {
+        fn({ clientX, clientY, stopPropagation() {}, preventDefault() {}, target: this });
+      }
+    }
+    matches(selector) {
+      const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const part of parts) {
+        const attrMatch = part.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attrMatch && this.getAttribute(attrMatch[1]) === attrMatch[2]) return true;
+        const bareAttrMatch = part.match(/^\[([^=\]]+)\]$/);
+        if (bareAttrMatch && this.attributes.has(bareAttrMatch[1])) return true;
+        if (part.startsWith('.') && this.className.split(/\s+/).includes(part.slice(1))) return true;
+        if (part.toLowerCase() === this.tagName.toLowerCase()) return true;
+      }
+      return false;
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+
+  const docListeners = new Map();
+  const doc = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    head: new MockElement('head'),
+    body: new MockElement('body'),
+    createElement(tag) { return new MockElement(tag); },
+    getElementById(id) { return this.documentElement.querySelectorAll('style').find((el) => el.id === id) || null; },
+    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
+    querySelector(sel) { return this.documentElement.querySelector(sel); },
+    addEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      docListeners.set(type, list.filter((f) => f !== fn));
+    },
+  };
+  doc.documentElement.append(doc.head, doc.body);
+  const split = new MockElement('div');
+  split.setAttribute('data-testid', 'sidebar-split');
+  doc.body.append(split);
+
+  let convList = [
+    {
+      id: 'c-multi-1',
+      projectId: 'p1',
+      title: '会话一',
+      summary: '',
+      runState: 'RUN_STATE_IDLE',
+      isRunning: false,
+      pinned: false,
+      starred: false,
+      archived: false,
+      createTime: '',
+      updateTime: '2026-12-11T03:00:00Z',
+      updateTimeMs: 1765422000000,
+    },
+    {
+      id: 'c-multi-2',
+      projectId: 'p1',
+      title: '会话二',
+      summary: '',
+      runState: 'RUN_STATE_IDLE',
+      isRunning: false,
+      pinned: false,
+      starred: false,
+      archived: false,
+      createTime: '',
+      updateTime: '2026-12-11T02:00:00Z',
+      updateTimeMs: 1765421000000,
+    },
+    {
+      id: 'c-multi-3',
+      projectId: 'p1',
+      title: '会话三',
+      summary: '',
+      runState: 'RUN_STATE_IDLE',
+      isRunning: false,
+      pinned: false,
+      starred: false,
+      archived: false,
+      createTime: '',
+      updateTime: '2026-12-11T01:00:00Z',
+      updateTimeMs: 1765420000000,
+    },
+  ];
+  const projList = [
+    {
+      id: 'p1',
+      projectIds: ['p1'],
+      name: 'Alpha Proj',
+      folderPaths: ['D:\\proj-alpha'],
+      primaryFolder: 'D:\\proj-alpha',
+      folderExists: true,
+      disambiguateLabel: '',
+      conversationCount: 3,
+      mtimeMs: 100,
+      lastConversationTimeMs: 100,
+      isVirtualUnassigned: false,
+    },
+  ];
+  const bridgeCalls = [];
+
+  const sandbox = {
+    document: doc,
+    location: { href: 'https://127.0.0.1:50421/c/c-multi-1?project=p1', origin: 'https://127.0.0.1:50421', pathname: '/c/c-multi-1', search: '?project=p1' },
+    history: {
+      pushState(_s, _t, nextUrl) {
+        const u = new URL(nextUrl, 'https://127.0.0.1:50421');
+        sandbox.location.href = u.href;
+        sandbox.location.pathname = u.pathname;
+        sandbox.location.search = u.search;
+      },
+    },
+    PopStateEvent: class { constructor(type) { this.type = type; } },
+    URL,
+    Set,
+    Map,
+    Array,
+    Object,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+    window: null,
+    dispatchEvent() {},
+    __GRAVITYBOX_WORKSPACE_BOOT__: {
+      runtimeId: 'test-conv-multi-select',
+      locale: 'zh-Hans',
+      prefs: { ...DEFAULT_WORKSPACE_PREFS, threeColumnEnabled: true },
+    },
+    __gravityboxWorkspaceBridge(raw) {
+      const parsed = JSON.parse(raw);
+      bridgeCalls.push(parsed);
+      const reply = (data) =>
+        sandbox.__GRAVITYBOX_WORKSPACE_V1__.onBridgeResponse({ reqId: parsed.reqId, ok: true, data });
+      if (parsed.action === 'WORKSPACE_INIT') {
+        reply({ prefs: sandbox.__GRAVITYBOX_WORKSPACE_BOOT__.prefs, locale: 'zh-Hans', projects: projList });
+      } else if (parsed.action === 'LIST_CONVERSATIONS') {
+        const onlyArchived = parsed.payload && parsed.payload.onlyArchived === true;
+        const filtered = convList.filter((c) => (onlyArchived ? c.archived : !c.archived));
+        reply({
+          projectId: 'p1',
+          conversations: filtered,
+          nextPageToken: '',
+          autoSelectedConversationId: filtered[0] ? filtered[0].id : null,
+        });
+      } else if (parsed.action === 'UPDATE_CONVERSATIONS') {
+        const ids = new Set(parsed.payload.conversationIds || []);
+        const ann = parsed.payload.annotations || {};
+        convList = convList.map((c) => (ids.has(c.id) ? { ...c, ...ann } : c));
+        reply({ updatedIds: [...ids], conversations: convList.filter((c) => ids.has(c.id)), failed: [] });
+      } else if (parsed.action === 'DELETE_CONVERSATIONS') {
+        const ids = new Set(parsed.payload.conversationIds || []);
+        convList = convList.filter((c) => !ids.has(c.id));
+        reply({ deletedConversationId: [...ids][0], deletedIds: [...ids], removedFilesCount: ids.size, projects: projList });
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  runInNewContext(bundleSource, sandbox, { filename: 'workspace-runtime-multi-select.js' });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // 1. 当前已高亮 c-multi-1，按住 Ctrl 点击 c-multi-2 应自动并入 c-multi-1 形成双选，且不切换当前会话路由
+  doc.querySelector('[data-gb-conv-id="c-multi-2"]').click({ ctrlKey: true });
+  assert.equal(sandbox.location.pathname, '/c/c-multi-1');
+  assert.ok(doc.querySelector('[data-gb-conv-id="c-multi-1"]').className.includes('is-multi-selected'));
+  assert.ok(doc.querySelector('[data-gb-conv-id="c-multi-2"]').className.includes('is-multi-selected'));
+
+  // 在已多选状态下，按 Ctrl 取消 c-multi-1，再按 Ctrl 加选 c-multi-3 -> 选中 [c-multi-2, c-multi-3]
+  doc.querySelector('[data-gb-conv-id="c-multi-1"]').click({ ctrlKey: true });
+  doc.querySelector('[data-gb-conv-id="c-multi-3"]').click({ ctrlKey: true });
+  assert.equal(doc.querySelector('[data-gb-conv-id="c-multi-1"]').className.includes('is-multi-selected'), false);
+  assert.ok(doc.querySelector('[data-gb-conv-id="c-multi-2"]').className.includes('is-multi-selected'));
+  assert.ok(doc.querySelector('[data-gb-conv-id="c-multi-3"]').className.includes('is-multi-selected'));
+
+  // 2. 右键多选项仅展示：置顶、归档、删除会话…
+  doc.querySelector('[data-gb-conv-id="c-multi-2"]').dispatchContextMenu(200, 220);
+  const batchMenu = doc.querySelector('[data-gb-menu-scope="conversation-batch"]');
+  assert.ok(batchMenu);
+  const actions = batchMenu.querySelectorAll('.gb-ws-menu-item').map((el) => ({
+    action: el.getAttribute('data-gb-conv-menu-action'),
+    label: el.textContent,
+  }));
+  assert.deepEqual(actions, [
+    { action: 'pin', label: '置顶' },
+    { action: 'archive', label: '归档' },
+    { action: 'delete', label: '删除会话…' },
+  ]);
+
+  // 3. 点击批量置顶
+  batchMenu.querySelector('[data-gb-conv-menu-action="pin"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+  const pinCall = bridgeCalls.find((c) => c.action === 'UPDATE_CONVERSATIONS');
+  assert.ok(pinCall);
+  assert.deepEqual(pinCall.payload.conversationIds, ['c-multi-2', 'c-multi-3']);
+  assert.deepEqual(pinCall.payload.annotations, { pinned: true });
+
+  // 4. 全部已置顶时再多选（先加选 c-multi-2 -> [c-multi-1, c-multi-2]，取消 c-multi-1 并加选 c-multi-3），右键未选中项应清除多选并显示单条菜单
+  doc.querySelector('[data-gb-conv-id="c-multi-2"]').click({ ctrlKey: true });
+  doc.querySelector('[data-gb-conv-id="c-multi-1"]').click({ ctrlKey: true });
+  doc.querySelector('[data-gb-conv-id="c-multi-3"]').click({ ctrlKey: true });
+  doc.querySelector('[data-gb-conv-id="c-multi-1"]').dispatchContextMenu(200, 240);
+  assert.ok(doc.querySelector('[data-gb-menu-scope="conversation"]'));
+  assert.equal(doc.querySelectorAll('.is-multi-selected').length, 0);
+
+  doc.querySelector('[data-gb-conv-id="c-multi-2"]').click({ ctrlKey: true });
+  doc.querySelector('[data-gb-conv-id="c-multi-1"]').click({ ctrlKey: true });
+  doc.querySelector('[data-gb-conv-id="c-multi-3"]').click({ ctrlKey: true });
+  doc.querySelector('[data-gb-conv-id="c-multi-3"]').dispatchContextMenu(200, 240);
+  const batchMenu2 = doc.querySelector('[data-gb-menu-scope="conversation-batch"]');
+  assert.ok(batchMenu2);
+  const pinBtn2 = batchMenu2.querySelector('[data-gb-conv-menu-action="pin"]');
+  assert.equal(pinBtn2.textContent, '取消置顶');
+
+  // 点击批量归档
+  batchMenu2.querySelector('[data-gb-conv-menu-action="archive"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+  const archiveCall = bridgeCalls.filter((c) => c.action === 'UPDATE_CONVERSATIONS').pop();
+  assert.deepEqual(archiveCall.payload.annotations, { archived: true });
+  // 归档后当前列表仅剩 c-multi-1
+  assert.equal(doc.querySelectorAll('[data-gb-conv-id]').length, 1);
+
+  // 5. 测试批量删除确认弹窗（恢复两项用于删除）
+  convList = convList.map((c) => ({ ...c, archived: false }));
+  await sandbox.__GRAVITYBOX_WORKSPACE_V1__.loadProjectConversations('p1', { autoSelect: false });
+  doc.querySelector('[data-gb-conv-id="c-multi-2"]').click({ ctrlKey: true });
+  // 当前高亮为 c-multi-1，Ctrl+点 c-multi-2 后已选中 [c-multi-1, c-multi-2]
+  assert.equal(doc.querySelectorAll('.is-multi-selected').length, 2);
+  // 按 Esc 清空多选后再重新 Ctrl 多选
+  for (const fn of (docListeners.get('keydown') || [])) {
+    fn({ key: 'Escape', stopPropagation() {} });
+  }
+  assert.equal(doc.querySelectorAll('.is-multi-selected').length, 0);
+
+  doc.querySelector('[data-gb-conv-id="c-multi-2"]').click({ ctrlKey: true });
+  doc.querySelector('[data-gb-conv-id="c-multi-1"]').dispatchContextMenu(210, 210);
+  const batchMenu3 = doc.querySelector('[data-gb-menu-scope="conversation-batch"]');
+  assert.ok(batchMenu3);
+  batchMenu3.querySelector('[data-gb-conv-menu-action="delete"]').click();
+
+  const delModal = doc.querySelector('[data-gb-modal="delete-conversations"]');
+  assert.ok(delModal);
+  assert.equal(delModal.querySelectorAll('.gb-ws-del-row').length, 2);
+  delModal.querySelector('[data-gb-modal-submit="true"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const delCall = bridgeCalls.find((c) => c.action === 'DELETE_CONVERSATIONS');
+  assert.ok(delCall);
+  assert.deepEqual(delCall.payload.conversationIds, ['c-multi-1', 'c-multi-2']);
+  assert.deepEqual(
+    doc.querySelectorAll('[data-gb-conv-id]').map((el) => el.getAttribute('data-gb-conv-id')),
+    ['c-multi-3']
+  );
+
+  sandbox.__GRAVITYBOX_WORKSPACE_V1__.dispose();
+});
+
+test('workspace-service: 过滤 agyhub 删除墓碑与缺失本地数据文件的幽灵会话并保持分页连续', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-ws-ghost-filter-'));
+  try {
+    const convDir = join(root, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(join(convDir, 'conv-valid-1.db'), 'ok1');
+    writeFileSync(join(convDir, 'conv-valid-2.pb'), 'ok2');
+    writeFileSync(join(convDir, 'conv-valid-3.db'), 'ok3');
+    // 即使磁盘文件仍在，只要命中 agyhub 删除墓碑 field 2 也应过滤
+    writeFileSync(join(convDir, 'conv-tombstone.db'), 'tomb');
+
+    const dbPath = join(root, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        project_id TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        not_fully_idle INTEGER DEFAULT 0,
+        parent_conversation_id TEXT DEFAULT '',
+        last_modified_time TEXT
+      );
+    `);
+    const ins = db.prepare(`
+      INSERT INTO conversation_summaries
+      (conversation_id, title, preview, project_id, workspace_uris, status, not_fully_idle, parent_conversation_id, last_modified_time)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    ins.run('conv-valid-1', 'Valid 1', '', 'default-cli-project', '[]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-10T06:00:00Z');
+    ins.run('conv-tombstone', 'Tombstone Chat', '', 'default-cli-project', '[]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-10T05:30:00Z');
+    ins.run('conv-missing-file', 'Ghost No File', '', 'default-cli-project', '[]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-10T05:00:00Z');
+    ins.run('conv-live-no-file', 'Live Memory Chat', '', 'default-cli-project', '[]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-10T04:30:00Z');
+    ins.run('conv-valid-2', 'Valid 2', '', 'default-cli-project', '[]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-10T04:00:00Z');
+    ins.run('conv-valid-3', 'Valid 3', '', 'default-cli-project', '[]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-10T03:00:00Z');
+    db.close();
+
+    const makeEntry = (cid, title) =>
+      Buffer.concat([
+        ProtobufWriter.encodeString(1, cid),
+        ProtobufWriter.encodeLengthDelimited(2, ProtobufWriter.encodeString(1, title)),
+      ]);
+    const tombstoneEntry = Buffer.concat([
+      ProtobufWriter.encodeString(1, 'conv-tombstone'),
+      ProtobufWriter.encodeVarintField(2, 1797217527),
+    ]);
+    const agyhubPath = join(root, 'agyhub_summaries_proto.pb');
+    writeFileSync(
+      agyhubPath,
+      Buffer.concat([
+        ProtobufWriter.encodeLengthDelimited(1, makeEntry('conv-valid-1', 'Valid 1')),
+        ProtobufWriter.encodeLengthDelimited(1, makeEntry('conv-tombstone', 'Tombstone Chat')),
+        ProtobufWriter.encodeLengthDelimited(2, tombstoneEntry),
+      ])
+    );
+
+    const expectedLsExe = resolveBundleLayout(applicationTarget().appPath).languageServerPath;
+    const service = new WorkspaceService({
+      geminiDir: root,
+      summariesDbPath: dbPath,
+      isWindowsPlatform: true,
+      lsInspectImpl: async () => [
+        {
+          pid: 56789,
+          exePath: expectedLsExe,
+          cmdLine: `"${expectedLsExe}"`,
+          ports: [54455],
+          csrfToken: 'test-csrf',
+        },
+      ],
+      rpcFetchImpl: async (_proto, _port, path) => {
+        if (path.endsWith('/GetAllCascadeTrajectories')) {
+          return {
+            trajectorySummaries: {
+              'conv-live-no-file': {
+                summary: 'Live Memory Chat',
+                status: 'CASCADE_RUN_STATUS_IDLE',
+                lastModifiedTime: '2026-12-10T04:30:00Z',
+              },
+            },
+          };
+        }
+        return {};
+      },
+    });
+
+    // pageSize = 2：跳过 conv-tombstone 与 conv-missing-file，第 1 页应满额返回 [conv-valid-1, conv-live-no-file]
+    const page1 = await service.listConversationsPage({ projectId: UNASSIGNED_PROJECT_ID, pageSize: 2 });
+    assert.deepEqual(
+      page1.conversations.map((c) => c.id),
+      ['conv-valid-1', 'conv-live-no-file']
+    );
+    assert.ok(page1.nextPageToken);
+
+    // 第 2 页应无缝衔接返回 [conv-valid-2, conv-valid-3]
+    const page2 = await service.listConversationsPage({
+      projectId: UNASSIGNED_PROJECT_ID,
+      pageSize: 2,
+      pageToken: page1.nextPageToken,
+    });
+    assert.deepEqual(
+      page2.conversations.map((c) => c.id),
+      ['conv-valid-2', 'conv-valid-3']
+    );
+    assert.equal(page2.nextPageToken, '');
+
+    // 迁移列表同样不应展示墓碑或缺失本地文件的幽灵会话
+    const migratable = await service.listMigratableConversations({ projectId: UNASSIGNED_PROJECT_ID });
+    assert.deepEqual(
+      migratable.map((c) => c.id),
+      ['conv-valid-1', 'conv-valid-2', 'conv-valid-3']
+    );
+
+    // 删除 conv-valid-1 后应同步从 agyhub_summaries_proto.pb field 1 剔除并保留 field 2 墓碑
+    await service.deleteConversations({ conversationIds: ['conv-valid-1'] });
+    const agyAfter = await readFile(agyhubPath);
+    assert.equal(agyAfter.includes(Buffer.from('conv-valid-1')), false);
+    assert.equal(agyAfter.includes(Buffer.from('conv-tombstone')), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

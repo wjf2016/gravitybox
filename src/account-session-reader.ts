@@ -1,3 +1,4 @@
+import { lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import type { ApplicationTarget } from './application-target.js';
@@ -10,6 +11,13 @@ import {
   decodeUserStatusEmail,
 } from './upstream/state-vscdb-schema.js';
 import {
+  ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY,
+  ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED,
+  ANTIGRAVITY_KEYCHAIN_SERVICE,
+  ANTIGRAVITY_LEGACY_TOKEN_FILE,
+  ANTIGRAVITY_UNIFIED_SESSION_FLAG_FILE,
+  ANTIGRAVITY_UNIFIED_SESSION_FLAG_KEYRING,
+  ANTIGRAVITY_UNIFIED_TOKEN_FILE,
   SystemKeychainAdapter,
   decodeKeychainOauthPayload,
   type KeychainAdapter,
@@ -18,6 +26,7 @@ import {
   defaultAntigravityProfileDir,
   defaultAppSupportDir,
   defaultGravityBoxStateDir,
+  isOwnedByCurrentUser,
   pathsEqual,
 } from './platform/index.js';
 import { readAntigravityStateDb } from './account-probe.js';
@@ -42,7 +51,27 @@ export interface ReadLocalSessionCredentialsOptions {
   strictSandboxGuard?: boolean;
 }
 
-export function buildExtractedOAuthToken(rawToken: any, fallbackEmail: string | null): { token: TokenData; email: string | null } {
+export async function isUnifiedSessionFlagPresent(geminiDir: string): Promise<boolean> {
+  const candidates = [
+    join(geminiDir, ANTIGRAVITY_UNIFIED_SESSION_FLAG_KEYRING),
+    join(geminiDir, ANTIGRAVITY_UNIFIED_SESSION_FLAG_FILE),
+  ];
+  for (const flagPath of candidates) {
+    try {
+      const info = await lstat(flagPath);
+      if (info.isFile() && !info.isSymbolicLink() && isOwnedByCurrentUser(info)) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+export function buildExtractedOAuthToken(
+  rawToken: any,
+  fallbackEmail: string | null,
+  options?: { unified?: boolean },
+): { token: TokenData; email: string | null } {
   const nowSec = Math.floor(Date.now() / 1000);
   const explicitTs = parseExplicitExpiryTimestamp(rawToken.expiry_timestamp, rawToken.expiry);
   const accessToken = typeof rawToken.access_token === 'string' ? rawToken.access_token : '';
@@ -53,19 +82,23 @@ export function buildExtractedOAuthToken(rawToken: any, fallbackEmail: string | 
     rawToken.expires_in === 0 ||
     !accessToken ||
     accessToken === 'pending_refresh';
-  const expiryTs = explicitTs ?? (hasZeroExpiry ? 0 : nowSec + (Number(rawToken.expires_in) || 3600));
+  const expiryTs = explicitTs !== undefined ? explicitTs : (hasZeroExpiry ? 0 : nowSec + (Number(rawToken.expires_in) || 3600));
   const email = rawToken.email || fallbackEmail || null;
+  const isUnified = Boolean((options && options.unified === true) || rawToken.unified === true);
   return {
     token: {
       access_token: accessToken,
       refresh_token: rawToken.refresh_token,
-      expires_in: rawToken.expires_in ?? (expiryTs > nowSec ? expiryTs - nowSec : 0),
+      expires_in: rawToken.expires_in !== undefined && rawToken.expires_in !== null
+        ? rawToken.expires_in
+        : (expiryTs > nowSec ? expiryTs - nowSec : 0),
       expiry_timestamp: expiryTs,
       token_type: rawToken.token_type || 'Bearer',
       email,
       project_id: rawToken.project_id || null,
       is_gcp_tos: Boolean(rawToken.is_gcp_tos),
       id_token: rawToken.id_token || null,
+      ...(isUnified ? { unified: true } : {}),
     },
     email,
   };
@@ -125,57 +158,125 @@ export async function readLocalSessionCredentialsFromHost(
 
   let extractedToken: TokenData | null = null;
   let extractedEmail: string | null = null;
+  let extractedFromUnifiedSlot = false;
+  const geminiDir = join(homeDir, '.gemini');
+  const unifiedFlagActive = allowHostSessionFiles ? await isUnifiedSessionFlagPresent(geminiDir) : false;
 
-  const readSessionToken = async () => {
-    if (!allowHostSessionFiles) return;
-    const candidates = [
-      join(homeDir, '.gemini', 'jetski-standalone-oauth-token'),
-      join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-    ];
+  type SlotReadResult = { token: TokenData; email: string | null; fromUnified: boolean };
+
+  const readSessionTokenFromSlot = async (slot: 'legacy' | 'unified'): Promise<SlotReadResult | null> => {
+    if (!allowHostSessionFiles) return null;
+    const candidates = slot === 'unified'
+      ? [join(geminiDir, ANTIGRAVITY_UNIFIED_TOKEN_FILE)]
+      : [
+          join(geminiDir, ANTIGRAVITY_LEGACY_TOKEN_FILE),
+          join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token'),
+        ];
     for (const p of candidates) {
       try {
         // S08: Route CLI credential file reads through single-handle no-follow safe reader.
         const raw = (await readSafeLocalFile(p, 2 * 1024 * 1024, undefined, { allowFallbackWhenHelperMissing: true })).toString('utf8');
         const json = JSON.parse(raw);
         const t = json.token || json;
-        if (t?.refresh_token) {
-          const parsed = buildExtractedOAuthToken(t, json.id_token_email || null);
-          extractedToken = parsed.token;
-          extractedEmail = parsed.email;
-          return;
+        if (t && t.refresh_token) {
+          const parsed = buildExtractedOAuthToken(t, json.id_token_email || null, {
+            unified: slot === 'unified' || json.unified === true,
+          });
+          return {
+            token: parsed.token,
+            email: parsed.email,
+            fromUnified: slot === 'unified',
+          };
         }
       } catch {}
     }
+    return null;
   };
 
-  // 1. 若在沙箱目录下，优先读取沙箱 session 文件，避免越界读取宿主真实 Keychain
-  if (isSandboxHome) {
-    await readSessionToken();
-  }
-
-  // 2. Keychain 优先读取 (显式传入 keychain 或非沙箱模式)
-  if (!extractedToken && allowHostKeychain) {
-    const keychain = options?.keychain ?? new SystemKeychainAdapter();
+  const readKeychainSlot = async (slot: 'legacy' | 'unified'): Promise<SlotReadResult | null> => {
+    if (!allowHostKeychain) return null;
+    const keychain = (options && options.keychain) ? options.keychain : new SystemKeychainAdapter();
+    const accountName = slot === 'unified'
+      ? ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED
+      : ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY;
     try {
-      const pass = await keychain.readPassword('gemini', 'antigravity');
+      const pass = await keychain.readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, accountName);
       const raw = decodeKeychainOauthPayload(pass);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed?.token?.refresh_token) {
-          const extracted = buildExtractedOAuthToken(parsed.token, parsed.id_token_email || null);
-          extractedToken = extracted.token;
-          extractedEmail = extracted.email;
+        if (parsed && parsed.token && parsed.token.refresh_token) {
+          const extracted = buildExtractedOAuthToken(parsed.token, parsed.id_token_email || null, {
+            unified: slot === 'unified' || parsed.unified === true,
+          });
+          return {
+            token: extracted.token,
+            email: extracted.email,
+            fromUnified: slot === 'unified',
+          };
         }
       }
     } catch {}
+    return null;
+  };
+
+  // 与官方 Antigravity 2.40.0 slottedTokenStorage.active() 保持同序：
+  // 存在 unified 标志文件时优先读 unified 槽位，否则优先读 legacy 槽位，缺失时兜底另一槽位。
+  const slotOrder: ReadonlyArray<'legacy' | 'unified'> = unifiedFlagActive
+    ? ['unified', 'legacy']
+    : ['legacy', 'unified'];
+
+  // 1. 若在沙箱目录下，优先读取沙箱 session 文件，避免越界读取宿主真实 Keychain
+  if (isSandboxHome) {
+    for (const slot of slotOrder) {
+      if (extractedToken) break;
+      const found = await readSessionTokenFromSlot(slot);
+      if (found) {
+        extractedToken = found.token;
+        extractedEmail = found.email;
+        extractedFromUnifiedSlot = found.fromUnified;
+      }
+    }
   }
 
-  // 3. 检查本地 session 文件 (非沙箱模式回退)
-  if (!extractedToken) {
-    await readSessionToken();
+  // 2. 按活跃槽位优先级读取系统凭据库 (显式传入 keychain 或非沙箱模式)
+  for (const slot of slotOrder) {
+    if (extractedToken) break;
+    const foundKeychain = await readKeychainSlot(slot);
+    if (foundKeychain) {
+      extractedToken = foundKeychain.token;
+      extractedEmail = foundKeychain.email;
+      extractedFromUnifiedSlot = foundKeychain.fromUnified;
+      break;
+    }
+    if (!isSandboxHome) {
+      const foundFile = await readSessionTokenFromSlot(slot);
+      if (foundFile) {
+        extractedToken = foundFile.token;
+        extractedEmail = foundFile.email;
+        extractedFromUnifiedSlot = foundFile.fromUnified;
+      }
+    }
   }
 
-  // 4. 检查 state.vscdb：在非沙箱模式下始终核对以防旧 Keychain 掩盖较新会话，在沙箱模式下仅读取显式指定的目标配置目录
+  // 3. 沙箱模式下如显式 keychain 未命中，再兜底未读到的 session 文件
+  if (!extractedToken && isSandboxHome) {
+    for (const slot of slotOrder) {
+      if (extractedToken) break;
+      const found = await readSessionTokenFromSlot(slot);
+      if (found) {
+        extractedToken = found.token;
+        extractedEmail = found.email;
+        extractedFromUnifiedSlot = found.fromUnified;
+      }
+    }
+  }
+
+  // 4. Antigravity 2.40.0 Unified 槽位激活时主认证已与 state.vscdb 解耦，跳过旧库冲突检测以防陈旧记录误报
+  if (unifiedFlagActive && extractedFromUnifiedSlot && extractedToken) {
+    return { token: extractedToken, email: extractedEmail };
+  }
+
+  // 5. 检查 state.vscdb：在非沙箱模式下始终核对以防旧 Keychain 掩盖较新会话，在沙箱模式下仅读取显式指定的目标配置目录
   const primaryProfileVscdb = join(options?.profileDir ?? host.target.profile, 'User', 'globalStorage', 'state.vscdb');
   const fallbackProfileVscdb = options?.appSupportDir
     ? join(appSupportDir, host.target.name, 'User', 'globalStorage', 'state.vscdb')

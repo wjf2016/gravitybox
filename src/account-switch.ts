@@ -6,12 +6,36 @@ import { readFile, mkdir, lstat, unlink, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import { basename, join } from 'node:path';
-import { homedir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { atomicJson, atomicText, sanitizeError } from './files.js';
 import { ReentrantMutex } from './mutex.js';
 import { withProcessLease } from './process-lock.js';
-import { AccountsManager, SystemKeychainAdapter, buildGoOauthPayload, decodeKeychainOauthPayload, syncAccountToKeychain, type KeychainAdapter, type Account } from './accounts.js';
+import {
+  ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY,
+  ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED,
+  ANTIGRAVITY_KEYCHAIN_SERVICE,
+  ANTIGRAVITY_LEGACY_TOKEN_FILE,
+  ANTIGRAVITY_UNIFIED_TOKEN_FILE,
+  SystemKeychainAdapter,
+  buildGoOauthPayload,
+  decodeKeychainOauthPayload,
+  isUnifiedOauthAccount,
+  type KeychainAdapter,
+} from './account-keychain.js';
+import {
+  applyKeychainSlotTransition,
+  applyUnifiedFlagSnapshots,
+  digestSecretValue,
+  hasRecordedUnifiedSlotState,
+  isAllowedUnifiedFlagPath,
+  matchesRecordedKeychainValue,
+  planKeychainSlotTransition,
+  resolveSwitchGeminiDir,
+  verifySecretDigest,
+  type UnifiedFlagSnapshot,
+  type UnifiedKeychainRestoreSpec,
+} from './account-switch-slots.js';
+import { AccountsManager, type Account } from './accounts.js';
 import {
   ANTIGRAVITY_ALL_TOPIC_SENTINELS,
   ANTIGRAVITY_NON_SENSITIVE_VSCDB_KEYS,
@@ -31,7 +55,6 @@ import {
   appProcesses,
   classifyWindowsProcesses,
   defaultAntigravityInstallDirs,
-  defaultGravityBoxStateDir,
   isOwnedByCurrentUser,
   isPathUnder,
   isWindows,
@@ -54,6 +77,7 @@ type CliSnapshot = {
   afterDigest?: string;
   afterEmail?: string;
   afterRefreshDigest?: string;
+  deletedAfter?: boolean;
 };
 type Journal = {
   version: 1;
@@ -68,6 +92,12 @@ type Journal = {
   keychainBefore: string | null;
   keychainAfter: string;
   keychainAfterDigest?: string;
+  keychainSlot?: 'legacy' | 'unified';
+  legacyKeychainUntouched?: boolean;
+  unifiedKeychainBefore?: string | null;
+  unifiedKeychainAfter?: string | null;
+  unifiedKeychainAfterDigest?: string;
+  unifiedFlagSnapshots?: UnifiedFlagSnapshot[];
   at: string;
   clearedAt?: string;
   expiredAt?: string;
@@ -85,6 +115,10 @@ type RollbackRecord = {
   cliWarnings?: string[];
   keychainBefore: string | null;
   keychainAfter: string | null;
+  legacyKeychainUntouched?: boolean;
+  unifiedKeychainBefore?: string | null;
+  unifiedKeychainAfter?: string | null;
+  unifiedFlagSnapshots?: UnifiedFlagSnapshot[];
   originalJournal: Journal;
 };
 
@@ -459,7 +493,7 @@ function valueContainsEmail(raw: unknown, emailLower: string): boolean {
 }
 
 export function journalReferencesAccount(
-  journal: Pick<Journal, 'before' | 'after' | 'files' | 'cliSnapshots' | 'keychainBefore'>,
+  journal: Pick<Journal, 'before' | 'after' | 'files' | 'cliSnapshots' | 'keychainBefore' | 'unifiedKeychainBefore'>,
   target: { id: string; email?: string | null }
 ): boolean {
   const id = target.id.trim();
@@ -489,6 +523,7 @@ export function journalReferencesAccount(
       if (valueContainsEmail(snap.before, emailLower)) return true;
     }
     if (valueContainsEmail(journal.keychainBefore, emailLower)) return true;
+    if (valueContainsEmail(journal.unifiedKeychainBefore, emailLower)) return true;
     for (const val of Object.values(journal.before || {})) {
       if (valueContainsEmail(val, emailLower)) return true;
     }
@@ -614,8 +649,9 @@ export class AccountSwitchService {
       validation_blocked: Boolean(acc.validation_blocked),
       refresh_token: acc.token?.refresh_token ?? '',
       access_token: acc.token?.access_token ?? '',
-      expiry_timestamp: acc.token?.expiry_timestamp ?? 0,
-      project_id: acc.token?.project_id ?? null,
+      expiry_timestamp: acc.token && acc.token.expiry_timestamp ? acc.token.expiry_timestamp : 0,
+      project_id: acc.token && acc.token.project_id ? acc.token.project_id : null,
+      unified: isUnifiedOauthAccount(acc),
     }));
   }
 
@@ -658,28 +694,59 @@ export class AccountSwitchService {
     }
   }
 
-  private getCliCredentialPaths(): string[] {
-    const baseGeminiDir = this.options.geminiDir
-      ?? (this.options.homeDir ? join(this.options.homeDir, '.gemini') : undefined)
-      ?? (pathsEqual(this.options.stateDir, defaultGravityBoxStateDir()) ? join(homedir(), '.gemini') : undefined);
+  private getCliCredentialPaths(options?: { targetUnified?: boolean }): string[] {
+    const baseGeminiDir = resolveSwitchGeminiDir(this.options);
     if (!baseGeminiDir) return [];
+    if (options && options.targetUnified) {
+      return [
+        join(baseGeminiDir, 'antigravity-cli', 'antigravity-oauth-token'),
+        join(baseGeminiDir, ANTIGRAVITY_UNIFIED_TOKEN_FILE),
+      ];
+    }
     return [
       join(baseGeminiDir, 'antigravity-cli', 'antigravity-oauth-token'),
-      join(baseGeminiDir, 'jetski-standalone-oauth-token'),
+      join(baseGeminiDir, ANTIGRAVITY_LEGACY_TOKEN_FILE),
     ];
+  }
+
+  private resolveAllowedCliCredentialPath(filePath: string): string | null {
+    if (typeof filePath !== 'string' || !filePath.trim()) return null;
+    if (filePath.split(/[\\/]+/).includes('..')) return null;
+    const allowed = new Set([
+      ...this.getCliCredentialPaths({ targetUnified: false }),
+      ...this.getCliCredentialPaths({ targetUnified: true }),
+    ]);
+    for (const candidate of allowed) {
+      if (pathsEqual(filePath, candidate)) return candidate;
+    }
+    return null;
+  }
+
+  private isAllowedCliCredentialPath(filePath: string): boolean {
+    return this.resolveAllowedCliCredentialPath(filePath) !== null;
+  }
+
+  private getStaleUnifiedTokenFilePath(): string | null {
+    const baseGeminiDir = resolveSwitchGeminiDir(this.options);
+    return baseGeminiDir ? join(baseGeminiDir, ANTIGRAVITY_UNIFIED_TOKEN_FILE) : null;
   }
 
   /**
    * 附属同步本机已存在的同源 agy CLI 凭据文件（非侵入：文件不存在绝不创建；不进入 journal.files 严格摘要锁）。
+   * 切换到 Legacy 槽位时，若残留 Unified 文件回退凭据则同步清理，防止 Antigravity 文件模式回读旧号。
    */
-  private async syncExistingCliCredentials(payloadJson: string | null): Promise<{ syncedPaths: string[]; warnings: string[] }> {
+  private async syncExistingCliCredentials(
+    payloadJson: string | null,
+    options?: { targetUnified?: boolean },
+  ): Promise<{ syncedPaths: string[]; warnings: string[] }> {
     const syncedPaths: string[] = [];
     const warnings: string[] = [];
     if (!payloadJson) return { syncedPaths, warnings };
-    for (const cliPath of this.getCliCredentialPaths()) {
+    const targetUnified = Boolean(options && options.targetUnified === true);
+    for (const cliPath of this.getCliCredentialPaths({ targetUnified })) {
       try {
         const info = await lstat(cliPath).catch((err: NodeJS.ErrnoException) => {
-          if (err?.code === 'ENOENT') return null;
+          if (err && err.code === 'ENOENT') return null;
           throw err;
         });
         if (!info) continue;
@@ -690,15 +757,37 @@ export class AccountSwitchService {
         await atomicText(cliPath, payloadJson.endsWith('\n') ? payloadJson : `${payloadJson}\n`);
         syncedPaths.push(cliPath);
       } catch (error) {
-        warnings.push(sanitizeError((error as Error)?.message ?? String(error)));
+        warnings.push(sanitizeError(error instanceof Error ? error.message : String(error)));
+      }
+    }
+    if (!targetUnified) {
+      const staleUnifiedPath = this.getStaleUnifiedTokenFilePath();
+      if (staleUnifiedPath) {
+        try {
+          const info = await lstat(staleUnifiedPath).catch((err: NodeJS.ErrnoException) => {
+            if (err && err.code === 'ENOENT') return null;
+            throw err;
+          });
+          if (info) {
+            if (!info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser(info)) {
+              warnings.push(`${staleUnifiedPath}: skipped non-regular or non-user file`);
+            } else {
+              await unlinkWithRetry(staleUnifiedPath);
+              syncedPaths.push(staleUnifiedPath);
+            }
+          }
+        } catch (error) {
+          warnings.push(sanitizeError(error instanceof Error ? error.message : String(error)));
+        }
       }
     }
     return { syncedPaths, warnings };
   }
 
   private async resolveRollbackCliPayload(journal: Journal): Promise<string | null> {
-    const decodedBefore = decodeKeychainOauthPayload(journal.keychainBefore);
-    if (decodedBefore) {
+    for (const rawBefore of [journal.unifiedKeychainBefore, journal.keychainBefore]) {
+      const decodedBefore = decodeKeychainOauthPayload(rawBefore);
+      if (!decodedBefore) continue;
       try {
         const parsed = JSON.parse(decodedBefore);
         if (parsed && typeof parsed === 'object' && parsed.token && typeof parsed.token.refresh_token === 'string' && parsed.token.refresh_token) {
@@ -734,12 +823,13 @@ export class AccountSwitchService {
 
   private async snapshotExistingCliCredentials(payloadJson: string | null, acc: Account): Promise<CliSnapshot[]> {
     const snapshots: CliSnapshot[] = [];
+    const targetUnified = isUnifiedOauthAccount(acc);
     const afterText = payloadJson ? (payloadJson.endsWith('\n') ? payloadJson : `${payloadJson}\n`) : null;
-    const afterDigest = afterText ? sha256(afterText) : undefined;
-    const afterRefreshDigest = acc.token?.refresh_token ? sha256(acc.token.refresh_token) : undefined;
-    for (const cliPath of this.getCliCredentialPaths()) {
+    const afterDigest = afterText ? digestSecretValue(afterText) : undefined;
+    const afterRefreshDigest = acc.token && acc.token.refresh_token ? digestSecretValue(acc.token.refresh_token) : undefined;
+    for (const cliPath of this.getCliCredentialPaths({ targetUnified })) {
       const info = await lstat(cliPath).catch((err: NodeJS.ErrnoException) => {
-        if (err?.code === 'ENOENT') return null;
+        if (err && err.code === 'ENOENT') return null;
         throw err;
       });
       if (!info) continue;
@@ -753,6 +843,24 @@ export class AccountSwitchService {
         ...(acc.email ? { afterEmail: acc.email } : {}),
         ...(afterRefreshDigest ? { afterRefreshDigest } : {}),
       });
+    }
+    if (!targetUnified) {
+      const staleUnifiedPath = this.getStaleUnifiedTokenFilePath();
+      if (staleUnifiedPath) {
+        const info = await lstat(staleUnifiedPath).catch((err: NodeJS.ErrnoException) => {
+          if (err && err.code === 'ENOENT') return null;
+          throw err;
+        });
+        if (info && info.isFile() && !info.isSymbolicLink() && isOwnedByCurrentUser(info)) {
+          const before = await readFile(staleUnifiedPath, 'utf8');
+          snapshots.push({
+            path: staleUnifiedPath,
+            existedBefore: true,
+            before,
+            deletedAfter: true,
+          });
+        }
+      }
     }
     return snapshots;
   }
@@ -818,51 +926,65 @@ export class AccountSwitchService {
     const retryableSnapshots: CliSnapshot[] = [];
     const externalConflictPaths: string[] = [];
     for (const snap of snapshots) {
+      const canonicalPath = snap && typeof snap.path === 'string'
+        ? this.resolveAllowedCliCredentialPath(snap.path)
+        : null;
+      if (!canonicalPath) {
+        const badPath = snap && typeof snap.path === 'string' ? snap.path : '<invalid>';
+        externalConflictPaths.push(badPath);
+        warnings.push(`${badPath}: skipped restore (disallowed CLI credential path)`);
+        continue;
+      }
       if (!snap.existedBefore || snap.before === null || snap.before === '[REDACTED_CLI]') continue;
       try {
-        const info = await lstat(snap.path).catch((err: NodeJS.ErrnoException) => {
-          if (err?.code === 'ENOENT') return null;
+        const info = await lstat(canonicalPath).catch((err: NodeJS.ErrnoException) => {
+          if (err && err.code === 'ENOENT') return null;
           throw err;
         });
         if (!info) {
-          externalConflictPaths.push(snap.path);
-          warnings.push(`${snap.path}: skipped restore (file missing)`);
+          if (snap.deletedAfter) {
+            await writeCli(canonicalPath, snap.before);
+            syncedPaths.push(canonicalPath);
+            continue;
+          }
+          externalConflictPaths.push(canonicalPath);
+          warnings.push(`${canonicalPath}: skipped restore (file missing)`);
           continue;
         }
         if (!info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser(info)) {
-          externalConflictPaths.push(snap.path);
-          warnings.push(`${snap.path}: skipped non-regular or non-user file`);
+          externalConflictPaths.push(canonicalPath);
+          warnings.push(`${canonicalPath}: skipped non-regular or non-user file`);
           continue;
         }
-        const current = await readFile(snap.path, 'utf8');
+        const current = await readFile(canonicalPath, 'utf8');
         if (current === snap.before) {
-          syncedPaths.push(snap.path);
+          syncedPaths.push(canonicalPath);
           continue;
         }
-        const matchesAfterDigest = Boolean(snap.afterDigest && sha256(current) === snap.afterDigest);
+        const matchesAfterDigest = Boolean(snap.afterDigest && verifySecretDigest(current, snap.afterDigest));
         let matchesSameAccountRefresh = false;
         if (!matchesAfterDigest && snap.afterEmail) {
           const parsed = tryParseJsonRecord(current);
-          const curEmail = parsed?.token?.email ?? parsed?.id_token_email;
-          const curRefresh = parsed?.token?.refresh_token;
+          const curEmail = (parsed && parsed.token && parsed.token.email) || (parsed && parsed.id_token_email);
+          const curRefresh = parsed && parsed.token && parsed.token.refresh_token;
           if (
             typeof curEmail === 'string' &&
             curEmail.toLowerCase() === snap.afterEmail.toLowerCase() &&
-            (!snap.afterRefreshDigest || (typeof curRefresh === 'string' && sha256(curRefresh) === snap.afterRefreshDigest))
+            (!snap.afterRefreshDigest || (typeof curRefresh === 'string' && verifySecretDigest(curRefresh, snap.afterRefreshDigest)))
           ) {
             matchesSameAccountRefresh = true;
           }
         }
         if (!matchesAfterDigest && !matchesSameAccountRefresh) {
-          externalConflictPaths.push(snap.path);
-          warnings.push(`${snap.path}: skipped restore due to external CLI credential change`);
+          externalConflictPaths.push(canonicalPath);
+          warnings.push(`${canonicalPath}: skipped restore due to external CLI credential change`);
           continue;
         }
-        await writeCli(snap.path, snap.before);
-        syncedPaths.push(snap.path);
+        await writeCli(canonicalPath, snap.before);
+        syncedPaths.push(canonicalPath);
       } catch (error) {
         retryableSnapshots.push(snap);
-        warnings.push(sanitizeError((error as Error)?.message ?? String(error)));
+        warnings.push(sanitizeError(error instanceof Error ? error.message : String(error)));
       }
     }
     return { syncedPaths, warnings, retryableSnapshots, externalConflictPaths };
@@ -873,7 +995,11 @@ export class AccountSwitchService {
       afterDigest: undefined, files: sanitizeJournalFiles(journal.files),
       ...(journal.cliSnapshots ? { cliSnapshots: sanitizeJournalCliSnapshots(journal.cliSnapshots) } : {}),
       keychainBefore: null,
-      keychainAfter: '', keychainAfterDigest: undefined, status: 'rolled-back' };
+      keychainAfter: '', keychainAfterDigest: undefined,
+      ...(journal.unifiedKeychainBefore !== undefined ? { unifiedKeychainBefore: null } : {}),
+      ...(journal.unifiedKeychainAfter !== undefined ? { unifiedKeychainAfter: null } : {}),
+      ...(journal.unifiedKeychainAfterDigest !== undefined ? { unifiedKeychainAfterDigest: undefined } : {}),
+      status: 'rolled-back' };
   }
 
   private pendingCliRollback(journal: Journal, retryableSnapshots: CliSnapshot[]): Journal {
@@ -887,6 +1013,9 @@ export class AccountSwitchService {
       keychainBefore: null,
       keychainAfter: '',
       keychainAfterDigest: undefined,
+      ...(journal.unifiedKeychainBefore !== undefined ? { unifiedKeychainBefore: null } : {}),
+      ...(journal.unifiedKeychainAfter !== undefined ? { unifiedKeychainAfter: null } : {}),
+      ...(journal.unifiedKeychainAfterDigest !== undefined ? { unifiedKeychainAfterDigest: undefined } : {}),
       status: 'cli-rollback-pending',
     };
   }
@@ -923,8 +1052,26 @@ export class AccountSwitchService {
       const name = basename(filePath.replaceAll('\\', '/'));
       return /^[a-zA-Z0-9_-]+\.json$/.test(name) && pathsEqual(filePath, join(accountsDirPath, name));
     };
+    const hasInvalidUnifiedFlags = Boolean(
+      record.unifiedFlagSnapshots !== undefined && (
+        !Array.isArray(record.unifiedFlagSnapshots) ||
+        record.unifiedFlagSnapshots.some(flag =>
+          !flag || typeof flag.path !== 'string' || !isAllowedUnifiedFlagPath(this.options, flag.path)
+        )
+      )
+    );
+    const hasInvalidCliSnapshots = (list: unknown): boolean => Boolean(
+      list !== undefined && (
+        !Array.isArray(list) ||
+        list.some(snap =>
+          !snap || typeof (snap as CliSnapshot).path !== 'string' || !this.isAllowedCliCredentialPath((snap as CliSnapshot).path)
+        )
+      )
+    );
     if (record.version !== 1 || !['prepared', 'committed'].includes(record.phase) || !pathsEqual(record.databasePath, dbPath) ||
-        !Array.isArray(record.files) || record.files.some(f => !isAllowedRollbackFile(f.path))) {
+        !Array.isArray(record.files) || record.files.some(f => !isAllowedRollbackFile(f.path)) ||
+        hasInvalidUnifiedFlags || hasInvalidCliSnapshots(record.cliSnapshots) ||
+        hasInvalidCliSnapshots(record.originalJournal && record.originalJournal.cliSnapshots)) {
       throw new Error(bt('switch.err.rollback_identity'));
     }
     const currentJournal = JSON.parse(await readFile(this.journalPath, 'utf8')) as Journal;
@@ -995,8 +1142,22 @@ export class AccountSwitchService {
           throw new Error(bt('switch.err.account_file_external'));
         }
       }
-      const password = await this.keychain.readPassword('gemini', 'antigravity');
-      if (password !== record.keychainBefore && password !== record.keychainAfter) throw new Error(bt('switch.err.keychain_external'));
+      const checkLegacy = !record.legacyKeychainUntouched;
+      const password = checkLegacy
+        ? await this.keychain.readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY)
+        : null;
+      if (checkLegacy && password !== record.keychainBefore && password !== record.keychainAfter) {
+        throw new Error(bt('switch.err.keychain_external'));
+      }
+      const checkUnified = hasRecordedUnifiedSlotState(record);
+      const unifiedPassword = checkUnified
+        ? await this.keychain.readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED)
+        : null;
+      const unifiedBefore = record.unifiedKeychainBefore !== undefined ? record.unifiedKeychainBefore : null;
+      const unifiedAfter = record.unifiedKeychainAfter !== undefined ? record.unifiedKeychainAfter : null;
+      if (checkUnified && unifiedPassword !== unifiedBefore && unifiedPassword !== unifiedAfter) {
+        throw new Error(bt('switch.err.keychain_external'));
+      }
       for (const file of record.files) {
         const current = await readFile(file.path, 'utf8');
         const desired = committed
@@ -1004,10 +1165,27 @@ export class AccountSwitchService {
           : (current === file.before ? file.before : (resolveManagedFileTarget(file, current, 'before') ?? file.before));
         if (current !== desired) await atomicText(file.path, desired);
       }
-      const desiredPassword = committed ? record.keychainAfter : record.keychainBefore;
-      if (password !== desiredPassword) {
-        if (desiredPassword === null) await this.keychain.deletePassword('gemini', 'antigravity');
-        else await this.keychain.writePassword('gemini', 'antigravity', desiredPassword);
+      if (checkLegacy) {
+        const desiredPassword = committed ? record.keychainAfter : record.keychainBefore;
+        if (password !== desiredPassword) {
+          if (desiredPassword === null) {
+            await this.keychain.deletePassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY);
+          } else {
+            await this.keychain.writePassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY, desiredPassword);
+          }
+        }
+      }
+      if (checkUnified) {
+        const desiredUnified = committed ? unifiedAfter : unifiedBefore;
+        if (unifiedPassword !== desiredUnified) {
+          if (desiredUnified === null) {
+            await this.keychain.deletePassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED);
+          } else {
+            await this.keychain.writePassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED, desiredUnified);
+          }
+        }
+        // committed=true 表示回滚已提交（恢复切号前 before 状态），committed=false 表示保留切号后 after 状态。
+        await applyUnifiedFlagSnapshots(record.unifiedFlagSnapshots, committed ? 'before' : 'after');
       }
       // No database rewrite: its observed committed state selected which file/keychain state to keep.
       await tx?.finish(false);
@@ -1091,6 +1269,12 @@ export class AccountSwitchService {
       after: sanitizeJournalRows(previous.after),
       keychainBefore: previous.keychainBefore ? '[REDACTED]' : null,
       keychainAfter: previous.keychainAfter ? '[REDACTED]' : '',
+      ...(previous.unifiedKeychainBefore !== undefined
+        ? { unifiedKeychainBefore: previous.unifiedKeychainBefore ? '[REDACTED]' : null }
+        : {}),
+      ...(previous.unifiedKeychainAfter !== undefined
+        ? { unifiedKeychainAfter: previous.unifiedKeychainAfter ? '[REDACTED]' : null }
+        : {}),
       files: sanitizeJournalFiles(previous.files),
       ...(previous.cliSnapshots ? { cliSnapshots: sanitizeJournalCliSnapshots(previous.cliSnapshots) } : {}),
     };
@@ -1135,7 +1319,13 @@ export class AccountSwitchService {
       { timeoutMs: 0, busyMessage: bt('switch.err.busy') }
     );
   }
-  private async restoreFiles(files: SavedFile[], keychainBefore: string | null, keychainAfter: string, keychainAfterDigest?: string) {
+  private async restoreFiles(
+    files: SavedFile[],
+    keychainBefore: string | null,
+    keychainAfter: string,
+    keychainAfterDigest?: string,
+    unifiedSpec?: UnifiedKeychainRestoreSpec,
+  ) {
     const resolvedTargets: Array<{ path: string; current: string; target: string }> = [];
     for (const file of files) {
       const value = await readFile(file.path, 'utf8');
@@ -1143,10 +1333,28 @@ export class AccountSwitchService {
       if (target === null) throw new Error(bt('switch.err.files_changed_after'));
       resolvedTargets.push({ path: file.path, current: value, target });
     }
-    const current = await this.keychain.readPassword('gemini', 'antigravity');
-    const matchesKeychainBefore = current === keychainBefore;
-    const matchesKeychainAfter = (keychainAfter && keychainAfter !== '[REDACTED]' && current === keychainAfter) || (keychainAfterDigest && current !== null && sha256(current) === keychainAfterDigest);
-    if (!matchesKeychainBefore && !matchesKeychainAfter) throw new Error(bt('switch.err.keychain_updated'));
+    const checkLegacy = !(unifiedSpec && unifiedSpec.legacyKeychainUntouched);
+    let matchesLegacyBefore = true;
+    if (checkLegacy) {
+      const current = await this.keychain.readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY);
+      const legacyMatch = matchesRecordedKeychainValue(current, keychainBefore, keychainAfter, keychainAfterDigest);
+      if (!legacyMatch.matchesBefore && !legacyMatch.matchesAfter) throw new Error(bt('switch.err.keychain_updated'));
+      matchesLegacyBefore = legacyMatch.matchesBefore;
+    }
+    const checkUnified = hasRecordedUnifiedSlotState(unifiedSpec);
+    let matchesUnifiedBefore = true;
+    const unifiedBefore = unifiedSpec && unifiedSpec.unifiedKeychainBefore !== undefined ? unifiedSpec.unifiedKeychainBefore : null;
+    if (checkUnified) {
+      const currentUnified = await this.keychain.readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED);
+      const unifiedMatch = matchesRecordedKeychainValue(
+        currentUnified,
+        unifiedBefore,
+        unifiedSpec ? unifiedSpec.unifiedKeychainAfter : undefined,
+        unifiedSpec ? unifiedSpec.unifiedKeychainAfterDigest : undefined,
+      );
+      if (!unifiedMatch.matchesBefore && !unifiedMatch.matchesAfter) throw new Error(bt('switch.err.keychain_updated'));
+      matchesUnifiedBefore = unifiedMatch.matchesBefore;
+    }
     let firstError: unknown = null;
     for (const item of resolvedTargets) {
       if (item.current === item.target) continue;
@@ -1156,10 +1364,31 @@ export class AccountSwitchService {
         if (firstError === null) firstError = error;
       }
     }
-    if (!matchesKeychainBefore) {
+    if (checkLegacy && !matchesLegacyBefore) {
       try {
-        if (keychainBefore === null) await this.keychain.deletePassword('gemini', 'antigravity');
-        else await this.keychain.writePassword('gemini', 'antigravity', keychainBefore);
+        if (keychainBefore === null) {
+          await this.keychain.deletePassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY);
+        } else {
+          await this.keychain.writePassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY, keychainBefore);
+        }
+      } catch (error) {
+        if (firstError === null) firstError = error;
+      }
+    }
+    if (checkUnified) {
+      if (!matchesUnifiedBefore) {
+        try {
+          if (unifiedBefore === null) {
+            await this.keychain.deletePassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED);
+          } else {
+            await this.keychain.writePassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED, unifiedBefore);
+          }
+        } catch (error) {
+          if (firstError === null) firstError = error;
+        }
+      }
+      try {
+        await applyUnifiedFlagSnapshots(unifiedSpec ? unifiedSpec.unifiedFlagSnapshots : undefined, 'before');
       } catch (error) {
         if (firstError === null) firstError = error;
       }
@@ -1195,12 +1424,17 @@ export class AccountSwitchService {
         this.manager.invalidateRuntimeCaches?.();
         await this.manager.recordAutoSwitchChoice(acc.id).catch(() => {});
         // P1-03: 先执行同源 agy CLI 凭据同步，再将事务日志置为 complete，防止中途中断导致终态失真。
-        const cliSync = await this.syncExistingCliCredentials(activeCliPayload);
+        const cliSync = await this.syncExistingCliCredentials(activeCliPayload, {
+          targetUnified: isUnifiedOauthAccount(acc),
+        });
         await atomicJson(this.journalPath, {
           ...activeJournal,
           status: 'complete',
           after: sanitizeJournalRows(activeAfter),
-          keychainAfter: '[REDACTED]',
+          keychainAfter: activeJournal.legacyKeychainUntouched ? '' : '[REDACTED]',
+          ...(activeJournal.unifiedKeychainAfter !== undefined
+            ? { unifiedKeychainAfter: activeJournal.unifiedKeychainAfter !== null ? '[REDACTED]' : null }
+            : {}),
           files: activeFilesWithDigest.map(f => ({
             path: f.path,
             before: f.before,
@@ -1236,24 +1470,40 @@ export class AccountSwitchService {
         const snapshot = async (path: string, value: unknown) => { await this.regular(path); files.push({ path, before: await readFile(path, 'utf8'), after: JSON.stringify(value, null, 2) + '\n' }); };
         await snapshot(join(this.options.stateDir, 'accounts', `${id}.json`), accountNext);
         await snapshot(join(this.options.stateDir, 'accounts.json'), indexNext);
-        const keychainBefore = await this.keychain.readPassword('gemini', 'antigravity');
-        // Build the exact intended value with an in-memory adapter; no system write yet.
-        let keychainAfter = '';
-        await syncAccountToKeychain(acc, { payloadEncoding: this.keychain.payloadEncoding, readPassword: async () => null, deletePassword: async () => {}, writePassword: async (_s, _a, value) => { keychainAfter = value; } });
+        const slotPlan = await planKeychainSlotTransition(this.options, this.keychain, acc);
         const afterDigest = rowsDigest(after);
-        const keychainAfterDigest = sha256(keychainAfter);
         const filesWithDigest: SavedFile[] = files.map(f => ({ ...f, afterDigest: sha256(f.after) }));
         switchFilesWithDigest = filesWithDigest;
         const cliPayload = buildGoOauthPayload(acc);
         switchCliPayload = cliPayload;
         const cliSnapshots = await this.snapshotExistingCliCredentials(cliPayload, acc);
-        const preparedJournal: Journal = { version: 1, status: 'pending', before, after, afterDigest, files: filesWithDigest, cliSnapshots, keychainBefore, keychainAfter, keychainAfterDigest, at: new Date().toISOString() };
+        const preparedJournal: Journal = {
+          version: 1,
+          status: 'pending',
+          before,
+          after,
+          afterDigest,
+          files: filesWithDigest,
+          cliSnapshots,
+          keychainBefore: slotPlan.keychainBefore,
+          keychainAfter: slotPlan.keychainAfter,
+          ...(slotPlan.keychainAfterDigest ? { keychainAfterDigest: slotPlan.keychainAfterDigest } : {}),
+          ...(slotPlan.hasUnifiedTransition ? {
+            keychainSlot: slotPlan.targetUnified ? 'unified' : 'legacy',
+            ...(slotPlan.legacyKeychainUntouched ? { legacyKeychainUntouched: true } : {}),
+            unifiedKeychainBefore: slotPlan.unifiedKeychainBefore,
+            unifiedKeychainAfter: slotPlan.unifiedKeychainAfter,
+            ...(slotPlan.unifiedKeychainAfterDigest ? { unifiedKeychainAfterDigest: slotPlan.unifiedKeychainAfterDigest } : {}),
+            ...(slotPlan.unifiedFlagSnapshots.length ? { unifiedFlagSnapshots: slotPlan.unifiedFlagSnapshots } : {}),
+          } : {}),
+          at: new Date().toISOString(),
+        };
         if (previous) await this.archivePreviousJournal(previous);
         await atomicJson(this.journalPath, preparedJournal);
         journal = preparedJournal;
         await this.guardStopped();
         if (transaction) await transaction.replace(after);
-        await this.keychain.writePassword('gemini', 'antigravity', keychainAfter);
+        await applyKeychainSlotTransition(this.keychain, slotPlan);
         for (const file of files) {
           if (await readFile(file.path, 'utf8') !== file.before) throw new Error(bt('switch.err.record_changed_retry'));
           await atomicText(file.path, file.after);
@@ -1309,7 +1559,7 @@ export class AccountSwitchService {
             await transaction?.finish(false).catch(() => {});
           }
           if (journal) {
-            try { await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest); await atomicJson(this.journalPath, this.completedRollback(journal)); }
+            try { await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest, journal); await atomicJson(this.journalPath, this.completedRollback(journal)); }
             catch { throw new Error(bt('switch.err.restore_blocked')); }
           }
           throw new Error(error instanceof Error ? error.message : bt('switch.err.switch_failed_restored'));
@@ -1377,7 +1627,7 @@ export class AccountSwitchService {
         pending,
         expired: !pending && (journal.status === 'expired' || !expiresAt || Date.parse(expiresAt) < this.nowMs()),
         digest: sha256(raw),
-        containsCredentials: interruptedUndo || hasBeforeCreds || hasFileCreds || !!journal.keychainBefore || hasCliCreds,
+        containsCredentials: interruptedUndo || hasBeforeCreds || hasFileCreds || !!journal.keychainBefore || !!journal.unifiedKeychainBefore || hasCliCreds,
       };
     } catch(error) {if((error as NodeJS.ErrnoException).code==='ENOENT')return{available:false}; throw new Error(bt('switch.err.recovery_unreadable'));}
   }
@@ -1757,11 +2007,34 @@ export class AccountSwitchService {
           if (resolved === null) throw new Error(bt('switch.err.files_changed_after'));
           snapshots.push({ path: file.path, before: current, after: resolved });
         }
-        record = { version: 1, phase: 'prepared', databasePath: db, hadDatabase: hasDb, rowsBefore: rows, rowsAfter: journal.before,
-          files: snapshots, ...(journal.cliSnapshots ? { cliSnapshots: journal.cliSnapshots } : {}), keychainBefore: await this.keychain.readPassword('gemini', 'antigravity'), keychainAfter: journal.keychainBefore, originalJournal: journal };
+        const hasUnifiedState = hasRecordedUnifiedSlotState(journal);
+        record = {
+          version: 1,
+          phase: 'prepared',
+          databasePath: db,
+          hadDatabase: hasDb,
+          rowsBefore: rows,
+          rowsAfter: journal.before,
+          files: snapshots,
+          ...(journal.cliSnapshots ? { cliSnapshots: journal.cliSnapshots } : {}),
+          keychainBefore: journal.legacyKeychainUntouched
+            ? null
+            : await this.keychain.readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY),
+          keychainAfter: journal.legacyKeychainUntouched ? null : journal.keychainBefore,
+          ...(hasUnifiedState ? {
+            ...(journal.legacyKeychainUntouched ? { legacyKeychainUntouched: true } : {}),
+            unifiedKeychainBefore: await this.keychain.readPassword(
+              ANTIGRAVITY_KEYCHAIN_SERVICE,
+              ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED,
+            ),
+            unifiedKeychainAfter: journal.unifiedKeychainBefore !== undefined ? journal.unifiedKeychainBefore : null,
+            ...(journal.unifiedFlagSnapshots ? { unifiedFlagSnapshots: journal.unifiedFlagSnapshots } : {}),
+          } : {}),
+          originalJournal: journal,
+        };
         await atomicJson(this.rollbackPath, record);
         await atomicJson(this.journalPath, { ...journal, status: 'rolling-back' });
-        await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest);
+        await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest, journal);
         if (transaction) await transaction.replace(journal.before);
         await this.guardStopped();
         if (transaction) await transaction.finish(true);
