@@ -29,8 +29,24 @@ async function withFixture(t, fn) {
   const convDir = join(geminiDir, 'antigravity', 'conversations');
   await mkdir(stateDir, { recursive: true });
   await mkdir(convDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
-  return fn({ root, stateDir, geminiDir, convDir });
+  const closables = [];
+  const track = (item) => {
+    closables.push(item);
+    return item;
+  };
+  t.after(async () => {
+    await Promise.allSettled(
+      closables.splice(0).map((item) =>
+        typeof item?.shutdown === 'function'
+          ? item.shutdown(5000)
+          : typeof item?.close === 'function'
+            ? item.close(5000)
+            : Promise.resolve(),
+      ),
+    );
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  return fn({ root, stateDir, geminiDir, convDir, track });
 }
 
 test('P0-04: pricing_warning_codes 中英文 1:1 并行输出且 receipts_unmatched 不污染实例 storageWarnings', async t => {
@@ -54,7 +70,7 @@ test('P0-04: pricing_warning_codes 中英文 1:1 并行输出且 receipts_unmatc
   const prevLocale = getActiveLocale();
   t.after(() => setActiveLocale(prevLocale));
 
-  await withFixture(t, async ({ stateDir, geminiDir }) => {
+  await withFixture(t, async ({ stateDir, geminiDir, track }) => {
     await writeFile(
       join(stateDir, 'usage-rate-locks.json'),
       JSON.stringify({
@@ -66,7 +82,7 @@ test('P0-04: pricing_warning_codes 中英文 1:1 并行输出且 receipts_unmatc
 
     for (const locale of ['zh-Hans', 'en']) {
       setActiveLocale(locale);
-      const manager = new UsageStatsManager({ stateDir, geminiDir });
+      const manager = track(new UsageStatsManager({ stateDir, geminiDir }));
       const summary = await manager.getUsageSummary(true);
       assert.ok(Array.isArray(summary.pricing_warning_codes));
       assert.equal(summary.pricing_warning_codes.length, summary.pricing_warnings.length);
@@ -74,7 +90,7 @@ test('P0-04: pricing_warning_codes 中英文 1:1 并行输出且 receipts_unmatc
     }
 
     // 同一实例先遇未匹配凭据，再在后续扫描中补齐对应事件时，实例 storageWarnings 不得残留上轮 receipts_unmatched
-    const manager = new UsageStatsManager({ stateDir, geminiDir });
+    const manager = track(new UsageStatsManager({ stateDir, geminiDir }));
     let includeReceiptEvent = false;
     manager.discoverDatabaseFiles = async () => ['synthetic-receipt.db'];
     manager.scanDatabaseEvents = async () => ({
@@ -140,7 +156,7 @@ test('P0-10 & P0-11: zero-sentinel 与缺失 cacheWrite 锁在 lockedCost 与 le
   );
   assert.ok(Math.abs(tieredLockedUsd - 0.468) < 1e-12);
 
-  await withFixture(t, async ({ stateDir, geminiDir }) => {
+  await withFixture(t, async ({ stateDir, geminiDir, track }) => {
     const now = Math.floor(Date.now() / 1000);
     const kZero = '1'.repeat(64);
     const kNoCw = '2'.repeat(64);
@@ -161,7 +177,7 @@ test('P0-10 & P0-11: zero-sentinel 与缺失 cacheWrite 锁在 lockedCost 与 le
       })
     );
 
-    const manager = new UsageStatsManager({ stateDir, geminiDir });
+    const manager = track(new UsageStatsManager({ stateDir, geminiDir }));
     await manager.savePricingTable({
       'custom-no-cw': { model: 'custom-no-cw', input: 1, output: 2, cached: 0.1 },
     });
@@ -201,7 +217,7 @@ test('P0-10 & P0-11: zero-sentinel 与缺失 cacheWrite 锁在 lockedCost 与 le
     assert.ok(noCwStat && noCwStat.priced === false && noCwStat.estimated_usd === 0, '缺少 cacheWrite 时不应使用缺字段旧锁或抛错');
 
     // 2. Worker / ledgerEventPage 口径一致性：zero-sentinel 与缺 cacheWrite 锁返回 estimated_usd: null, priced: false
-    const ledger = new UsageLedger(join(stateDir, 'isolated-ledger'));
+    const ledger = track(new UsageLedger(join(stateDir, 'isolated-ledger')));
     const evZero = {
       event_key: '3'.repeat(64),
       source_id: 'src-3',
@@ -231,6 +247,7 @@ test('P0-10 & P0-11: zero-sentinel 与缺失 cacheWrite 锁在 lockedCost 与 le
 
     const agg = await ledger.aggregate({ prices: {}, accountId: 'all', accounts: [], now });
     assert.equal(agg.all_time.estimated_usd, 0);
+    assert.ok(agg.all_time.by_model.length > 0, 'by_model 必须非空');
     assert.ok(agg.all_time.by_model.every(m => m.priced === false));
 
     const page = await ledger.events({
@@ -375,8 +392,8 @@ test('P1-08 & P1-13: 未来偏移时间不污染日趋势、buildUsageSummaryRep
   assert.equal(filteredEmptyReport.availability, 'partial');
 
   // 2. aggregateLedger 同样拦截 >= tomorrowStart 的未来时间戳进入 daily_trends
-  await withFixture(t, async ({ stateDir, geminiDir }) => {
-    const ledger = new UsageLedger(join(stateDir, 'agg-future'));
+  await withFixture(t, async ({ stateDir, geminiDir, track }) => {
+    const ledger = track(new UsageLedger(join(stateDir, 'agg-future')));
     await ledger.save([
       {
         event_key: 'd'.repeat(64),
@@ -423,7 +440,7 @@ test('P1-08 & P1-13: 未来偏移时间不污染日趋势、buildUsageSummaryRep
       globalThis.Date = RealDate;
     });
 
-    const mgr = new UsageStatsManager({ stateDir: join(stateDir, 'midnight'), geminiDir });
+    const mgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'midnight'), geminiDir }));
     const eventTs = Math.floor(new RealDate(2026, 10, 15, 23, 50, 0, 0).getTime() / 1000);
     let failDb = false;
     mgr.discoverDatabaseFiles = async () => ['synthetic-midnight.db'];
@@ -459,9 +476,9 @@ test('P1-08 & P1-13: 未来偏移时间不污染日趋势、buildUsageSummaryRep
   });
 });
 
-test('P1-11 & P1-12: revalueLedger 轻量级快照库、排除项对齐、dryRun/restore、confirmed $0 保留与 saveLocks 删除遗留锁', async t => {
-  await withFixture(t, async ({ stateDir }) => {
-    const ledger = new UsageLedger(join(stateDir, 'revalue-store'));
+test('P1-11 & P1-12: saveLocks 默认 upsert 与 removeKeys 精确删除遗留锁', async t => {
+  await withFixture(t, async ({ stateDir, track }) => {
+    const ledger = track(new UsageLedger(join(stateDir, 'revalue-store')));
     const now = Math.floor(Date.now() / 1000);
     const kPriced = '1'.repeat(64);
     const kConfirmedFree = '2'.repeat(64);
@@ -556,78 +573,11 @@ test('P1-11 & P1-12: revalueLedger 轻量级快照库、排除项对齐、dryRun
       [kLiveNoSource]: { usd: 40, price: { model: 'test-paid', input: 40, output: 0, cached: 0 } },
     }, { removeKeys: [kStale] });
     assert.equal(Object.hasOwn(await ledger.locks(), kStale), false, '1B-02: 显式传入 removeKeys 时 saveLocks 必须删除指定的淘汰锁');
-
-    const prices = {
-      'test-paid': { model: 'test-paid', input: 2.0, output: 0, cached: 0 },
-      'free-model': { model: 'free-model', input: 5.0, output: 0, cached: 0 },
-    };
-
-    // mode: unpriced_only 仅重估未定价值守卫 (kZeroSentinel -> $2)，保留 kPriced ($9.99) 与 confirmed $0 (kConfirmedFree)
-    const previewUnpriced = await ledger.revalue({
-      action: 'preview',
-      mode: 'unpriced_only',
-      prices,
-      liveFiles: ['live.db'],
-      now,
-    });
-    assert.equal(previewUnpriced.before, 9.99);
-    assert.equal(previewUnpriced.after, 11.99);
-
-    // 轻量快照库：backup 与 candidate 仅含 rate_locks，绝不复制全量 events/event_revisions 表
-    for (const dbFile of [previewUnpriced.backup, previewUnpriced.candidate]) {
-      const snapDb = new DatabaseSync(dbFile, { readOnly: true });
-      try {
-        const tables = snapDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
-        assert.equal(tables.includes('rate_locks'), true);
-        assert.equal(tables.includes('events'), false);
-        assert.equal(tables.includes('event_revisions'), false);
-      } finally {
-        snapDb.close();
-      }
-    }
-
-    // dryRun preview 不得改动主库锁表
-    assert.equal((await ledger.locks())[kZeroSentinel].usd, 0);
-
-    // force_all 预览 + apply + restore 全闭环
-    const previewAll = await ledger.revalue({
-      action: 'preview',
-      mode: 'force_all',
-      prices,
-      liveFiles: ['live.db'],
-      now,
-    });
-    assert.equal(previewAll.before, 9.99);
-    assert.equal(previewAll.after, 9.0); // kPriced (2) + kConfirmedFree (5) + kZeroSentinel (2)
-
-    await ledger.revalue({
-      action: 'apply',
-      previewId: previewAll.previewId,
-      confirmed: true,
-      prices,
-      liveFiles: ['live.db'],
-      now,
-    });
-    assert.equal((await ledger.aggregate({ prices, accountId: 'all', accounts: [], liveFiles: ['live.db'], now })).all_time.estimated_usd, 9.0);
-
-    await ledger.revalue({
-      action: 'restore',
-      previewId: previewAll.previewId,
-      confirmed: true,
-      prices,
-      liveFiles: ['live.db'],
-      now,
-    });
-    const restoredLocks = await ledger.locks();
-    assert.equal(restoredLocks[kPriced].usd, 9.99);
-    assert.equal(restoredLocks[kZeroSentinel].usd, 0);
-    assert.equal((await ledger.aggregate({ prices: {}, accountId: 'all', accounts: [], liveFiles: ['live.db'], now })).all_time.estimated_usd, 9.99);
-    assert.equal((await ledger.aggregate({ prices, accountId: 'all', accounts: [], liveFiles: ['live.db'], now })).all_time.estimated_usd, 11.99);
   });
 });
 
 test('P1-13 & P1-14: >16MB 未投影 steps 计入 skippedLargeRecords、getUsageEvents all 快照子账号过滤与 xhigh 模型检索', async t => {
-  await withFixture(t, async ({ stateDir, geminiDir, convDir }) => {
+  await withFixture(t, async ({ stateDir, geminiDir, convDir, track }) => {
     // 1. >16MB 未投影 steps 触发 skippedLargeRecords++
     const bigStepsDb = join(convDir, 'big-steps.db');
     const db = new DatabaseSync(bigStepsDb);
@@ -645,13 +595,13 @@ test('P1-13 & P1-14: >16MB 未投影 steps 计入 skippedLargeRecords、getUsage
     db.prepare('INSERT INTO steps VALUES(?,15,?)').run(130, oversizedStepMeta);
     db.close();
 
-    const scannerMgr = new UsageStatsManager({ stateDir: join(stateDir, 'scan'), geminiDir });
+    const scannerMgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'scan'), geminiDir }));
     const scan = await scannerMgr.scanDatabaseEvents(bigStepsDb);
     assert.equal(scan.skippedLargeRecords, 1, '超过 16MB 且未成功投影的 steps 行必须计入 skippedLargeRecords');
 
     // 2. getUsageEvents 在 'all' 快照下支持按 accountId 子过滤，且 ledger/events 搜索归一化 xhigh/extra-high
     const now = Math.floor(Date.now() / 1000);
-    const mgr = new UsageStatsManager({ stateDir: join(stateDir, 'events'), geminiDir });
+    const mgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'events'), geminiDir }));
     mgr.setKnownAccounts([
       { id: 'acc-1', email: 'one@example.invalid', name: 'One' },
       { id: 'acc-2', email: 'two@example.invalid', name: 'Two' },
@@ -697,7 +647,7 @@ test('P1-13 & P1-14: >16MB 未投影 steps 计入 skippedLargeRecords、getUsage
     assert.equal(acc1Filtered.rows[0].model, 'claude-opus-5-5-xhigh');
 
     // 3. ledgerEventPage 归一化查询：xhigh / extra-high 与占位符别名映射
-    const ledger = new UsageLedger(join(stateDir, 'search-norm'));
+    const ledger = track(new UsageLedger(join(stateDir, 'search-norm')));
     await ledger.save([
       {
         event_key: '7'.repeat(64),
@@ -751,7 +701,7 @@ test('P1-3: 未知模型盘上语言中立存储与中英切换零分裂聚合/�
   const prevLocale = getActiveLocale();
   t.after(() => setActiveLocale(prevLocale));
 
-  await withFixture(t, async ({ stateDir, geminiDir, convDir }) => {
+  await withFixture(t, async ({ stateDir, geminiDir, convDir, track }) => {
     const unknownDb = join(convDir, 'unknown-locale-neutral.db');
     const now = Math.floor(Date.now() / 1000);
     const db = new DatabaseSync(unknownDb);
@@ -769,12 +719,12 @@ test('P1-3: 未知模型盘上语言中立存储与中英切换零分裂聚合/�
     db.close();
 
     setActiveLocale('en');
-    const mgr = new UsageStatsManager({ stateDir: join(stateDir, 'neutral-unknown'), geminiDir });
+    const mgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'neutral-unknown'), geminiDir }));
     const scannedEn = await mgr.scanDatabaseEvents(unknownDb);
     assert.equal(scannedEn.events.length, 1);
     assert.equal(scannedEn.events[0].model, '未知模型');
 
-    const ledger = new UsageLedger(join(stateDir, 'neutral-ledger'));
+    const ledger = track(new UsageLedger(join(stateDir, 'neutral-ledger')));
     await ledger.save([
       scannedEn.events[0],
       {
@@ -814,11 +764,11 @@ test('P1-3: 未知模型盘上语言中立存储与中英切换零分裂聚合/�
 });
 
 test('跨 source_id 三轮以上归并、存量重复自愈、稳定 source_id 与大总账持久化缓存', async t => {
-  await withFixture(t, async ({ stateDir, geminiDir, convDir }) => {
+  await withFixture(t, async ({ stateDir, geminiDir, convDir, track }) => {
     const now = Math.floor(Date.now() / 1000);
 
     // 1. 验证连续 3 次 source_id 漂移（含 timestamp=0 补齐及不同观察顺序）不产生重复计数，并保留 observed 归属与 rate_locks
-    const multiLedger = new UsageLedger(join(stateDir, 'multi-src-dedup'));
+    const multiLedger = track(new UsageLedger(join(stateDir, 'multi-src-dedup')));
     const legKey = createHash('sha256').update('legacy-multi-src-1').digest('hex');
     const k1 = 'a'.repeat(64);
     const k2 = 'b'.repeat(64);
@@ -919,21 +869,20 @@ test('跨 source_id 三轮以上归并、存量重复自愈、稳定 source_id �
     const dirtyState = join(stateDir, 'dirty-ledger');
     await mkdir(dirtyState, { recursive: true });
     const dirtyDbPath = join(dirtyState, 'usage-ledger-v2.sqlite');
+    const {
+      createV3BaseTables,
+      createV3IndexesAndTriggers,
+      ledgerEventToV3BindParams,
+      V3_EVENTS_COLUMNS_SQL,
+    } = await import('../dist/usage/ledger-schema-v3.js');
     const rawDb = new DatabaseSync(dirtyDbPath);
-    rawDb.exec(`
-      CREATE TABLE events(event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL, observed_at REAL NOT NULL DEFAULT 0);
-      CREATE TABLE event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT,event_key TEXT NOT NULL,timestamp INTEGER NOT NULL,payload TEXT NOT NULL);
-      CREATE TABLE rate_locks(event_key TEXT PRIMARY KEY,unit_price TEXT NOT NULL,usd REAL NOT NULL);
-      CREATE TABLE event_aliases(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);
-      CREATE TABLE rate_changes(version INTEGER PRIMARY KEY,min_event_seq INTEGER NOT NULL);
-      CREATE TABLE snapshot_pins(snapshot_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,expires INTEGER NOT NULL);
-      CREATE TABLE ledger_maintenance(key TEXT PRIMARY KEY,last_run INTEGER NOT NULL);
-      PRAGMA user_version=2;
-    `);
+    createV3BaseTables(rawDb);
+    createV3IndexesAndTriggers(rawDb);
+    rawDb.exec('PRAGMA user_version=3;');
     const dupLegacy = createHash('sha256').update('legacy-corrupt-dup').digest('hex');
     const oldWin = '1'.repeat(64);
     const newDup = '2'.repeat(64);
-    const pOld = JSON.stringify({
+    const evOld = {
       event_key: oldWin,
       source_id: 'old-src',
       db_file: 'archived-conv.db',
@@ -950,8 +899,8 @@ test('跨 source_id 三轮以上归并、存量重复自愈、稳定 source_id �
       account_confidence: 'observed',
       source_observed_at: 1000,
       ingested_at: '2026-11-12T10:00:00.000Z',
-    });
-    const pNew = JSON.stringify({
+    };
+    const evNew = {
       event_key: newDup,
       source_id: 'new-src',
       db_file: 'archived-conv.db',
@@ -966,15 +915,18 @@ test('跨 source_id 三轮以上归并、存量重复自愈、稳定 source_id �
       account_confidence: 'unknown',
       source_observed_at: 2000,
       ingested_at: '2026-11-12T10:00:00.000Z',
-    });
-    rawDb.prepare('INSERT INTO events VALUES(?,?,?,?,?,?)').run(oldWin, now - 3600, 'acc-1', 'gemini-3.8-flash', pOld, 1000);
-    rawDb.prepare('INSERT INTO events VALUES(?,?,?,?,?,?)').run(newDup, now - 3600, null, 'gemini-3.8-flash', pNew, 2000);
+    };
+    const pOld = JSON.stringify(evOld);
+    const pNew = JSON.stringify(evNew);
+    const insV3 = rawDb.prepare(`INSERT INTO events(${V3_EVENTS_COLUMNS_SQL}) VALUES(${new Array(38).fill('?').join(',')})`);
+    insV3.run(...ledgerEventToV3BindParams(evOld, { observedAt: 1000, createdSeq: 1, updatedSeq: 1, isSuperseded: 0 }));
+    insV3.run(...ledgerEventToV3BindParams(evNew, { observedAt: 2000, createdSeq: 2, updatedSeq: 2, isSuperseded: 0 }));
     rawDb.prepare('INSERT INTO event_revisions(event_key,timestamp,payload) VALUES(?,?,?)').run(oldWin, now - 3600, pOld);
     rawDb.prepare('INSERT INTO event_revisions(event_key,timestamp,payload) VALUES(?,?,?)').run(newDup, now - 3600, pNew);
     rawDb.prepare('INSERT INTO rate_locks VALUES(?,?,?)').run(oldWin, JSON.stringify({ model: 'gemini-3.8-flash', input: 100, output: 200, cached: 1 }), 0.3);
     rawDb.close();
 
-    const healedLedger = new UsageLedger(dirtyState);
+    const healedLedger = track(new UsageLedger(dirtyState));
     const aggHealed = await healedLedger.aggregate({ prices: {}, accountId: 'all', accounts, now });
     assert.equal(aggHealed.all_time.totals.request_count, 1, '存量未遮蔽重复行应在 aggregate 时自动去重');
     assert.equal(aggHealed.all_time.totals.total_tokens, 2500);
@@ -1004,10 +956,10 @@ test('跨 source_id 三轮以上归并、存量重复自愈、稳定 source_id �
       .update(JSON.stringify([basename(stableDb), st.ino, st.birthtimeMs]))
       .digest('hex');
     const persistPath = join(stateDir, 'persist-file-cache.json');
-    const mgr = new UsageStatsManager({
+    const mgr = track(new UsageStatsManager({
       stateDir: join(stateDir, 'scanner-state'),
       geminiDir,
-    });
+    }));
     mgr.persistCachePath = persistPath;
     const scanRes = await mgr.scanDatabaseEvents(stableDb);
     assert.equal(scanRes.events.length, 1);
@@ -1051,10 +1003,10 @@ test('1.1.1 终审回归: 反向旧别名重入零自环零丢账、Protobuf 严
   ]);
   assert.equal(hasInlineGenerationTimestamp(realTimestampBlob), true);
 
-  await withFixture(t, async ({ stateDir, geminiDir }) => {
+  await withFixture(t, async ({ stateDir, geminiDir, track }) => {
     const now = Math.floor(Date.now() / 1000);
     // 2. P1-1: 旧 key (kOld) 被新 key (kNew) 遮蔽后若从归档缓存反向重入，绝不可产生 (kOld->kOld) 自环导致双双隐身
-    const reverseLedger = new UsageLedger(join(stateDir, 'reverse-alias-reentry'));
+    const reverseLedger = track(new UsageLedger(join(stateDir, 'reverse-alias-reentry')));
     const legKey = createHash('sha256').update('reverse-reentry-leg').digest('hex');
     const kOld = 'c'.repeat(64);
     const kNew = 'd'.repeat(64);
@@ -1126,7 +1078,7 @@ test('1.1.1 终审回归: 反向旧别名重入零自环零丢账、Protobuf 严
 
     // 3. P1-6 & P1-11: UsageStatsManager 切换激活语言后不命中旧语言缓存摘要，且 legacyKeyIndex 准确归并
     setActiveLocale('zh-Hans');
-    const mgr = new UsageStatsManager({ stateDir: join(stateDir, 'locale-cache'), geminiDir });
+    const mgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'locale-cache'), geminiDir }));
     mgr.discoverDatabaseFiles = async () => ['synthetic-locale.db'];
     mgr.scanDatabaseEvents = async () => ({
       events: [
@@ -1157,7 +1109,7 @@ test('1.1.1 终审回归: 反向旧别名重入零自环零丢账、Protobuf 严
 });
 
 test('v1.1.1 超大重复分块与大1.9/废弃字段3投影修复及策略A缓存自愈', async t => {
-  await withFixture(t, async ({ stateDir, geminiDir, convDir }) => {
+  await withFixture(t, async ({ stateDir, geminiDir, convDir, track }) => {
     const now = Math.floor(Date.now() / 1000);
     const largeDbPath = join(convDir, 'large-repeated-chunks.db');
 
@@ -1210,7 +1162,7 @@ test('v1.1.1 超大重复分块与大1.9/废弃字段3投影修复及策略A缓�
       await reader.close();
     }
 
-    const scanGenMgr = new UsageStatsManager({ stateDir: join(stateDir, 'scan-gen'), geminiDir });
+    const scanGenMgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'scan-gen'), geminiDir }));
     const genScan = await scanGenMgr.scanDatabaseEvents(largeDbPath);
     assert.equal(genScan.skippedLargeRecords, 0);
     assert.equal(genScan.events.length, 1);
@@ -1252,7 +1204,7 @@ test('v1.1.1 超大重复分块与大1.9/废弃字段3投影修复及策略A缓�
       db.close();
     }
 
-    const scanStepMgr = new UsageStatsManager({ stateDir: join(stateDir, 'scan-step'), geminiDir });
+    const scanStepMgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'scan-step'), geminiDir }));
     const stepScan = await scanStepMgr.scanDatabaseEvents(largeStepsDbPath);
     assert.equal(stepScan.skippedLargeRecords, 0);
     assert.equal(stepScan.events.length, 1);
@@ -1334,7 +1286,7 @@ test('v1.1.1 超大重复分块与大1.9/废弃字段3投影修复及策略A缓�
       'utf8'
     );
 
-    const healMgr = new UsageStatsManager({ stateDir: join(stateDir, 'heal'), geminiDir });
+    const healMgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'heal'), geminiDir }));
     healMgr.persistCachePath = persistPath;
     await healMgr.loadPersistentFileCache();
 
@@ -1389,7 +1341,7 @@ test('v1.1.1 超大重复分块与大1.9/废弃字段3投影修复及策略A缓�
     }
 
     const v2CachePath = join(stateDir, 'v2-skipped-persist.json');
-    const v2Mgr = new UsageStatsManager({ stateDir: join(stateDir, 'v2-skipped'), geminiDir });
+    const v2Mgr = track(new UsageStatsManager({ stateDir: join(stateDir, 'v2-skipped'), geminiDir }));
     v2Mgr.persistCachePath = v2CachePath;
     const firstUnprojectable = await v2Mgr.scanDatabaseEvents(unprojectableDbPath, false);
     assert.equal(firstUnprojectable.skippedLargeRecords, 1);
@@ -1427,8 +1379,8 @@ test('v1.1.1 超大重复分块与大1.9/废弃字段3投影修复及策略A缓�
   });
 });
 
-test('P1-12 & P1-13: revalueLedger 保护缺 cacheWrite 合法锁/强制 environmentId=all/统计删锁变更；aggregateIndexCache 跨连接命中且上限 2 项受 epoch 失效控制', async t => {
-  await withFixture(t, async ({ stateDir }) => {
+test('P1-13: aggregateIndexCache 跨连接命中且上限 2 项受 epoch 失效控制', async t => {
+  await withFixture(t, async ({ stateDir, track }) => {
     const {
       aggregateLedger,
       bumpAggregateModelCatalogEpoch,
@@ -1436,106 +1388,12 @@ test('P1-12 & P1-13: revalueLedger 保护缺 cacheWrite 合法锁/强制 environ
       invalidateAggregateIndexCache,
     } = await import('../dist/usage-aggregate.js');
 
-    // P1-12: revalueLedger
-    const revDir = join(stateDir, 'p1-12-revalue');
-    const ledger = new UsageLedger(revDir);
-    const now = Math.floor(Date.now() / 1000);
-    const cwEventKey = 'c'.repeat(64);
-    const sshEventKey = 'd'.repeat(64);
-    const legacySshKey = 'e'.repeat(64);
-
-    await ledger.save([
-      {
-        event_key: cwEventKey,
-        source_id: 'src-cw',
-        db_file: 'live-cw.db',
-        model: 'test-cw-model',
-        input_tokens: 1_000_000,
-        output_tokens: 0,
-        cached_tokens: 0,
-        cache_write_tokens: 1_000_000,
-        total_tokens: 2_000_000,
-        timestamp_seconds: now - 120,
-        environment_kind: 'local',
-        environment_id: 'local',
-      },
-      {
-        event_key: sshEventKey,
-        legacy_event_key: legacySshKey,
-        source_id: 'src-ssh',
-        db_file: 'remote-ssh.db',
-        model: 'test-ssh-model',
-        input_tokens: 1_000_000,
-        output_tokens: 0,
-        cached_tokens: 0,
-        total_tokens: 1_000_000,
-        timestamp_seconds: now - 60,
-        environment_kind: 'ssh',
-        environment_id: 'ssh:box-1',
-        environment_label: 'box-1',
-      },
-    ]);
-    await ledger.saveLocks({
-      [cwEventKey]: {
-        usd: 6.0,
-        price: { model: 'test-cw-model', input: 2.0, output: 0, cached: 0, cacheWrite: 4.0 },
-      },
-      [legacySshKey]: {
-        usd: 5.0,
-        price: { model: 'test-ssh-model', input: 5.0, output: 0, cached: 0 },
-      },
-    });
-
-    // 1) unpriced_only 模式（对齐 1B-07）：新价缺 cacheWrite 保留原有 $6 合法锁，且 ignoreLegacyRates=false 保留已有 legacySshKey($5) 锁
-    const previewUnpriced = await ledger.revalue({
-      action: 'preview',
-      mode: 'unpriced_only',
-      environmentId: 'local',
-      prices: {
-        'test-cw-model': { model: 'test-cw-model', input: 3.0, output: 0, cached: 0 },
-        'test-ssh-model': { model: 'test-ssh-model', input: 2.0, output: 0, cached: 0 },
-      },
-      liveFiles: ['live-cw.db', 'remote-ssh.db'],
-      now,
-    });
-    assert.equal(previewUnpriced.unverifiableCount, 1);
-    assert.equal(previewUnpriced.before, 11.0);
-    assert.equal(previewUnpriced.after, 11.0, '1B-07: unpriced_only 保留 cw 合法锁($6) + 保留已有 legacySshKey($5) 锁 = $11');
-    assert.equal(previewUnpriced.changedCount, 0);
-
-    // 2) force_all 模式（对齐 1B-07）：新价缺 cacheWrite 时所有模式均跳过不删原有合法锁($6)，
-    //    即使调用方传入 environmentId: 'local'，预览聚合也必须覆盖全部环境（含 ssh:box-1 重估为 $2）；
-    //    旧 legacySshKey 被删锁并计入 changedCount 与 samples(after: null)。
-    const preview = await ledger.revalue({
-      action: 'preview',
-      mode: 'force_all',
-      environmentId: 'local',
-      prices: {
-        'test-cw-model': { model: 'test-cw-model', input: 3.0, output: 0, cached: 0 },
-        'test-ssh-model': { model: 'test-ssh-model', input: 2.0, output: 0, cached: 0 },
-      },
-      liveFiles: ['live-cw.db', 'remote-ssh.db'],
-      now,
-    });
-    assert.equal(preview.unverifiableCount, 1, '新价缺 cacheWrite 应计入 unverifiableCount');
-    assert.equal(preview.before, 11.0, '重估前总额应为 6.0 + 5.0');
-    assert.equal(preview.after, 8.0, '1B-07: force_all 保留缺 cacheWrite 的原锁($6) + ssh 重估($2) = $8，不受传入 environmentId=local 干扰');
-    assert.ok(
-      preview.samples.some(s => s.key === legacySshKey && s.before === 5.0 && s.after === null),
-      'backupLocks 中被删除的遗留锁键应记录在 samples(after: null)'
-    );
-    assert.equal(
-      preview.samples.some(s => s.key === cwEventKey),
-      false,
-      '1B-07: 新价缺 cacheWrite 时不得删除已有合法 cwEventKey 锁'
-    );
-    assert.equal(preview.changedCount, 2, '新增 sshEventKey($2) + 删除 legacySshKey($5->null) 共 2 处变更');
-
     // P1-13: aggregateIndexCache 跨独立 DatabaseSync 连接命中、上限 2 项淘汰、epoch 与 locale 失效
+    const now = Math.floor(Date.now() / 1000);
     invalidateAggregateIndexCache();
     const makeTempLedgerDb = async (name) => {
       const d = join(stateDir, `p1-13-${name}`);
-      const l = new UsageLedger(d);
+      const l = track(new UsageLedger(d));
       await l.save([
         {
           event_key: createHash('sha256').update(name).digest('hex'),

@@ -11,7 +11,9 @@
 /node_modules/
 /dist/
 /build/
+/.build/
 /.cache/
+/.wrangler/
 .cache/test-chrome*
 /reports/
 /质检报告/

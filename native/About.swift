@@ -15,11 +15,18 @@ final class AboutPage: NSObject {
     private(set) var statusLine: NSStackView!
     let autoUpdateSwitch = DesignSwitch()
     let versionSpecLabel = text("", size: 12.5, weight: .medium, color: .labelColor)
+    private var dataPathLabel: NSTextField?
     let revealDataBtn = button(L10n.t("about.reveal_data", fallback: "在访达中显示"), target: nil, action: #selector(revealDataFolder))
+    let websiteBtn = button(L10n.t("about.website.open", fallback: "首页"), target: nil, action: #selector(openWebsitePage))
+    let sponsorBtn = DesignButton(title: L10n.t("about.website.sponsor", fallback: "赞赏"), target: nil, action: #selector(openSponsorPage))
     let githubIssuesBtn = button("Issues", target: nil, action: #selector(openIssuesPage))
     let githubStarBtn = DesignButton(title: "Star", target: nil, action: #selector(openRepositoryPage))
     private let heroActions = horizontal([], spacing: 8)
     private var rateLimitRefreshTimer: Timer?
+
+    deinit {
+        rateLimitRefreshTimer?.invalidate()
+    }
 
     init(app: Assistant) {
         self.app = app
@@ -35,6 +42,16 @@ final class AboutPage: NSObject {
         releaseNotesBtn.target = self
         revealDataBtn.target = self
         revealDataBtn.controlSize = .small
+        websiteBtn.target = self
+        websiteBtn.controlSize = .small
+        websiteBtn.setAccessibilityLabel(L10n.t("about.website.open_a11y", fallback: "打开 GravityBox 官方网站"))
+        sponsorBtn.target = self
+        sponsorBtn.bezelStyle = .rounded
+        sponsorBtn.isBordered = false
+        sponsorBtn.font = .systemFont(ofSize: 12, weight: .medium)
+        sponsorBtn.controlSize = .small
+        sponsorBtn.imagePosition = .imageLeading
+        refreshSponsorButtonAppearance()
         githubIssuesBtn.target = self
         githubIssuesBtn.controlSize = .small
         githubStarBtn.target = self
@@ -139,7 +156,8 @@ final class AboutPage: NSObject {
         let dataPathLabel = text(displayStatePath, size: 12, weight: .regular, color: Design.secondary)
         dataPathLabel.lineBreakMode = .byTruncatingMiddle
         dataPathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        enableTextCopy(dataPathLabel, value: app.state.path, title: L10n.t("about.copy_data_path", fallback: "复制目录路径"))
+        self.dataPathLabel = dataPathLabel
+        refreshDataPathCopyValue()
 
         func specRow(icon: String, tint: NSColor, key: String, right: NSView) -> NSView {
             let iconBox = tintedIconBox(
@@ -176,7 +194,7 @@ final class AboutPage: NSObject {
         let specsCard = group([specsInner], inset: 14)
         specsCard.cornerRadius = Design.Radius.card
 
-        // 3. Open Source Repository Card
+        // 3. Open Source & Support Card (GitHub + Official Website, aligned 2x2 action columns)
         let projectButtons = horizontal([githubIssuesBtn, githubStarBtn], spacing: 6)
         projectButtons.alignment = .centerY
         projectButtons.setContentHuggingPriority(.required, for: .horizontal)
@@ -185,11 +203,38 @@ final class AboutPage: NSObject {
         let projectRow = settingRow(
             icon: "star.fill",
             tint: Design.GlassIconTone.amber.color,
-            title: L10n.t("about.project.title", fallback: "GitHub 开源项目"),
-            subtitle: L10n.t("about.project.subtitle", fallback: "MIT 开源免费 · 若对你有帮助，欢迎点亮 Star 或提交反馈"),
+            title: L10n.t("about.project.title", fallback: "GitHub"),
+            subtitle: L10n.t("about.project.subtitle", fallback: "MIT 开源免费 · 欢迎反馈问题，觉得好用可点亮 Star"),
             control: projectButtons
         )
-        let projectCard = group([projectRow], inset: 14)
+
+        let websiteButtons = horizontal([websiteBtn, sponsorBtn], spacing: 6)
+        websiteButtons.alignment = .centerY
+        websiteButtons.detachesHiddenViews = true
+        websiteButtons.setContentHuggingPriority(.required, for: .horizontal)
+        websiteButtons.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let websiteRow = settingRow(
+            icon: "safari",
+            tint: Design.GlassIconTone.blue.color,
+            title: L10n.t("about.website.title", fallback: "官方网站"),
+            subtitle: L10n.t("about.website.subtitle", fallback: "产品介绍与常见问题 · 若喜欢，也可自愿赞赏支持维护"),
+            control: websiteButtons
+        )
+
+        let supportInner = vertical([projectRow, divider(), websiteRow], spacing: 11)
+        for child in supportInner.arrangedSubviews { fillWidth(child, in: supportInner) }
+        if L10n.shared.isEnglish {
+            NSLayoutConstraint.activate([
+                websiteBtn.widthAnchor.constraint(equalTo: githubStarBtn.widthAnchor)
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                websiteBtn.widthAnchor.constraint(equalTo: githubIssuesBtn.widthAnchor),
+                sponsorBtn.widthAnchor.constraint(equalTo: githubStarBtn.widthAnchor)
+            ])
+        }
+        let projectCard = group([supportInner], inset: 14)
         projectCard.cornerRadius = Design.Radius.card
 
         func sectionGroup(_ title: String, card: NSView) -> NSStackView {
@@ -246,6 +291,11 @@ final class AboutPage: NSObject {
 
     private func resolvedAntigravityDisplay() -> String {
         let liveVer = app.statusValue.appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        #if NATIVE_UI_TEST
+        if Assistant.headlessOffscreenUI, !liveVer.isEmpty, liveVer != "fixture" {
+            return "Antigravity \(liveVer)"
+        }
+        #endif
         let now = Date()
         let bundleVer: String
         if let cached = cachedAntigravityBundleVersion,
@@ -424,56 +474,92 @@ final class AboutPage: NSObject {
         case .failed(let message):
             let manager = app.updateManager
             let failureKind = manager.checkFailureKind
+            let hasReleaseFailure = manager.availableRelease != nil && failureKind == nil
             let rateLimitActive = manager.isCheckRateLimitActive
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = accessibleWarningColor()
-            if failureKind != nil {
-                // 限流 / 拒绝访问文案自成一句，不再套「检查更新未完成：」前缀。
+            if hasReleaseFailure || failureKind != nil {
+                // 已发现新版本后的下载/校验/安装失败，或限流/拒绝访问文案自成一句，不误套「检查更新未完成：」前缀。
                 setUpdateStatus(message, color: .labelColor, isError: true)
             } else {
                 setUpdateStatus(L10n.t("about.status.failed", ["message": message], fallback: "检查更新未完成：\(message)"), color: .labelColor, isError: true)
             }
             updateMetaLabel.stringValue = L10n.t("about.status.retry_meta", fallback: "可重试")
-            updateMetaLabel.isHidden = failureKind == .rateLimited
-            // Hero 右侧始终仅 1 个按钮：限流解除前以「前往下载页」替代「检查更新」，到点自动恢复。
-            checkUpdateBtn.isHidden = rateLimitActive
-            checkUpdateBtn.setBusy(false, available: true)
-            installNowBtn.isHidden = true
-            cancelDownloadBtn.isHidden = true
-            releaseNotesBtn.title = L10n.t("about.open_download_page", fallback: "前往下载页")
-            releaseNotesBtn.isHidden = !rateLimitActive
-            if rateLimitActive, let until = manager.rateLimitedUntil {
-                let timer = Timer(timeInterval: max(1, until.timeIntervalSinceNow + 0.5), repeats: false) { [weak self] _ in
-                    self?.refreshUpdateState()
+            updateMetaLabel.isHidden = !hasReleaseFailure && failureKind == .rateLimited
+            if hasReleaseFailure {
+                checkUpdateBtn.isHidden = true
+                checkUpdateBtn.setBusy(false, available: true)
+                installNowBtn.title = L10n.t("update.sheet.retry", fallback: "重试更新")
+                installNowBtn.isEnabled = true
+                installNowBtn.isHidden = false
+                cancelDownloadBtn.isHidden = true
+                releaseNotesBtn.isHidden = true
+            } else {
+                // Hero 右侧始终仅 1 个按钮：限流解除前以「前往下载页」替代「检查更新」，到点自动恢复。
+                checkUpdateBtn.isHidden = rateLimitActive
+                checkUpdateBtn.setBusy(false, available: true)
+                installNowBtn.isHidden = true
+                cancelDownloadBtn.isHidden = true
+                releaseNotesBtn.title = L10n.t("about.open_download_page", fallback: "前往下载页")
+                releaseNotesBtn.isHidden = !rateLimitActive
+                if rateLimitActive, let until = manager.rateLimitedUntil {
+                    let timer = Timer(timeInterval: max(1, until.timeIntervalSinceNow + 0.5), repeats: false) { [weak self] _ in
+                        self?.refreshUpdateState()
+                    }
+                    RunLoop.main.add(timer, forMode: .common)
+                    rateLimitRefreshTimer = timer
                 }
-                RunLoop.main.add(timer, forMode: .common)
-                rateLimitRefreshTimer = timer
             }
         }
     }
 
+    private static let sponsorHeartColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.984, green: 0.443, blue: 0.522, alpha: 1.0)
+            : NSColor(srgbRed: 0.882, green: 0.114, blue: 0.282, alpha: 1.0)
+    }
+
+    func refreshSponsorButtonAppearance() {
+        let showSponsor = !L10n.shared.isEnglish
+        sponsorBtn.isHidden = !showSponsor
+        sponsorBtn.softAccentTint = nil
+        sponsorBtn.softAccentForeground = nil
+        let heartConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [Self.sponsorHeartColor]))
+        sponsorBtn.image = NSImage(systemSymbolName: "heart.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(heartConfig)
+        sponsorBtn.setAccessibilityLabel(L10n.t("about.website.sponsor_a11y", fallback: "前往官网赞赏支持 GravityBox"))
+        sponsorBtn.invalidateIntrinsicContentSize()
+        sponsorBtn.needsDisplay = true
+    }
+
     func refreshStarButtonAppearance() {
-        let dismissed = app.configuration.value.starPromptDismissed
         githubStarBtn.softAccentTint = nil
         githubStarBtn.softAccentForeground = nil
-        if dismissed {
-            githubStarBtn.image = nil
-        } else {
-            let starConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [UpdateSheetController.starWarmForeground]))
-            let starImg = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?
-                .withSymbolConfiguration(starConfig)
-            githubStarBtn.image = starImg
-        }
+        let starConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [UpdateSheetController.starWarmForeground]))
+        let starImg = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(starConfig)
+        githubStarBtn.image = starImg
         githubStarBtn.setAccessibilityLabel(L10n.t("about.project.star_a11y"))
         githubStarBtn.invalidateIntrinsicContentSize()
         githubStarBtn.needsDisplay = true
     }
 
+    private func refreshDataPathCopyValue() {
+        guard let dataPathLabel else { return }
+        let copyValue = AccountIdentity.isPrivacyMaskEnabled
+            ? AccountIdentity.maskUserPathsInText(app.state.path)
+            : app.state.path
+        enableTextCopy(dataPathLabel, value: copyValue, title: L10n.t("about.copy_data_path", fallback: "复制目录路径"))
+    }
+
     func update() {
         refreshSpecs()
+        refreshDataPathCopyValue()
         refreshUpdateState()
+        refreshSponsorButtonAppearance()
         refreshStarButtonAppearance()
     }
 
@@ -487,10 +573,6 @@ final class AboutPage: NSObject {
             return
         }
         app.presentUpdateSheet()
-    }
-
-    @objc func installAvailableUpdate() {
-        openUpdateSheet()
     }
 
     @objc func cancelActiveDownload() {
@@ -516,8 +598,19 @@ final class AboutPage: NSObject {
         NSWorkspace.shared.activateFileViewerSelecting([app.state])
     }
 
+    static let websiteZhURL = URL(string: "https://gravitybox.zanenx.com/?lang=zh-CN")!
+    static let websiteEnURL = URL(string: "https://gravitybox.zanenx.com/?lang=en")!
+    static let sponsorPageURL = URL(string: "https://gravitybox.zanenx.com/?lang=zh-CN#support")!
     static let repositoryPageURL = URL(string: "https://github.com/Enzoo404/gravitybox")!
     static let issuesPageURL = URL(string: "https://github.com/Enzoo404/gravitybox/issues")!
+
+    @objc func openWebsitePage() {
+        NSWorkspace.shared.open(L10n.shared.isEnglish ? Self.websiteEnURL : Self.websiteZhURL)
+    }
+
+    @objc func openSponsorPage() {
+        NSWorkspace.shared.open(Self.sponsorPageURL)
+    }
 
     @objc func openReleasesPage() {
         if let release = app.updateManager.availableRelease {

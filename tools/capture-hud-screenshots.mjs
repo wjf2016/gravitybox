@@ -1,30 +1,21 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CDP } from '../dist/cdp.js';
-import { TEST_CHROME_PATH } from './setup-test-browser.mjs';
+import { resolveChromeBinaryOrThrow } from './lib/chrome.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const defaultOutDir = join(root, 'assets', 'screenshots', 'hud');
 
 function resolveChromeBinary() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    process.env.CHROME_PATH,
-    process.env.PUPPETEER_EXECUTABLE_PATH,
-    TEST_CHROME_PATH,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  throw new Error('未找到可用的 Chromium / Chrome 可执行文件，请先运行 node tools/setup-test-browser.mjs 或设置 CHROME_BIN');
+  return resolveChromeBinaryOrThrow({
+    errorMessage: '未找到可用的 Chromium / Chrome 可执行文件，请先运行 node tools/setup-test-browser.mjs 或设置 CHROME_BIN',
+  });
 }
 
 function buildShowcaseHtml({ locale, dark, compactBarOnly }) {
@@ -40,7 +31,7 @@ function buildShowcaseHtml({ locale, dark, compactBarOnly }) {
     ? ' — all 36 unit tests passed with 96.7% cache hit rate.'
     : ' 的并发事务拆分与回归校验，36 个单元测试全部通过，缓存命中率保持在 96.7%。';
   const draftPlaceholder = isEn ? '@ledger.ts Add boundary tests' : '@ledger.ts 补充边界测试';
-  const modelPillLabel = 'Gemini 4 Hydrogen';
+  const modelPillLabel = 'Gemini Hydrogen';
 
   const bgGradient = dark
     ? 'linear-gradient(155deg, #0f131a 0%, #090c11 100%)'
@@ -329,10 +320,10 @@ function buildMetricsPayload(scenario, locale = 'zh-Hans') {
   };
 
   const useCompactExecLabel = locale === 'en' && scenario === 'context';
-  const execModelId = useCompactExecLabel ? 'gemini-3.8-flash' : 'gemini-4-hydrogen';
-  const execDisplayName = useCompactExecLabel ? 'Gemini 3.8 Flash' : 'Gemini 4 Hydrogen';
-  const execShortLabel = useCompactExecLabel ? 'Flash' : 'Hydrogen';
-  const execCompactLabel = useCompactExecLabel ? 'F' : 'H';
+  const execModelId = useCompactExecLabel ? 'gemini-helium' : 'gemini-4-hydrogen';
+  const execDisplayName = useCompactExecLabel ? 'Gemini Helium' : 'Gemini Hydrogen';
+  const execShortLabel = useCompactExecLabel ? 'Helium' : 'Hydrogen';
+  const execCompactLabel = useCompactExecLabel ? 'He' : 'H';
 
   const multiContext = {
     hasUsageData: true,
@@ -382,7 +373,7 @@ function buildMetricsPayload(scenario, locale = 'zh-Hans') {
         role: 'planner',
         section: 'primary',
         modelId: 'gemini-4-neon',
-        modelDisplayName: 'Gemini 4 Neon',
+        modelDisplayName: 'Gemini Neon',
         shortLabel: 'Neon',
         compactLabel: 'N',
         hasUsageData: true,
@@ -451,6 +442,8 @@ export async function captureHudScreenshots({ outDir = defaultOutDir } = {}) {
       [
         '--headless=new',
         '--disable-gpu',
+        '--use-mock-keychain',
+        '--password-store=basic',
         `--user-data-dir=${profileDir}`,
         '--remote-debugging-port=0',
         '--no-first-run',

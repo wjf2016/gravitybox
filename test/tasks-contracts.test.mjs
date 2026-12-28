@@ -1,14 +1,13 @@
 import test from "node:test";
 import { describe as describeContractGroup } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, writeFile, readFile, access } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, readFile, } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Tasks } from "../dist/tasks.js";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { pathToFileURL } from "node:url";
-import { createConnection } from "node:net";
 import { sendBackendRpc, stopBackendChild, waitForBackendReady } from "./test-ipc.mjs";
 
 // Fixture state and hooks are scoped to this group; child cases run serially.
@@ -88,7 +87,7 @@ test('高频进度合并写入、例行成功不挤满历史；重要失败保�
 // Fixture state and hooks are scoped to this group; child cases run serially.
 describeContractGroup("任务与取消 · refactor", { concurrency: false }, async () => {
 
-async function state() { const directory = await mkdtemp(join(tmpdir(), 'gb-test-')); await mkdir(join(directory, '词典')); return directory; }
+async function state() { return mkdtemp(join(tmpdir(), 'gb-test-')); }
 test('异步任务立即返回 ID，可取消并保留结果记录', async () => {
   const directory = await state(); const tasks = new Tasks(directory, () => {}); await tasks.start();
   try { const id = tasks.begin('synthetic', '模拟任务', signal => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))); assert.equal(typeof id, 'string'); assert.equal(tasks.list()[0].state, 'running'); tasks.cancel(id); await tasks.stop(); assert.equal(tasks.list()[0].state, 'cancelled'); const saved = JSON.parse(await readFile(join(directory, 'activity.json'))); assert.equal(saved[0].state, 'cancelled'); }

@@ -2,9 +2,12 @@ import Foundation
 
 enum ModelDisplayName {
     private static let standaloneGeminiRegex = try? NSRegularExpression(
-        pattern: "^gemini-((?:3\\.[5-9]|[4-9](?:\\.[0-9]+)?))-([a-z][a-z0-9]*(?:-[a-z0-9]+)*)$",
+        pattern: "^gemini-(?:((?:3\\.[5-9]|[4-9](?:\\.[0-9]+)?))-)?([a-z][a-z0-9]*(?:-[a-z0-9]+)*)$",
         options: [.caseInsensitive]
     )
+    private static let unversionedGeminiExcludedSlugs: Set<String> = [
+        "pro", "flash", "orchestrator", "worker", "coordinator", "default"
+    ]
     private static let catalogNames: [String: String] = {
         var urls: [URL] = []
         if let resource = Bundle.main.resourceURL {
@@ -32,8 +35,16 @@ enum ModelDisplayName {
             return nil
         }
         let ns = strippedValue as NSString
-        let ver = ns.substring(with: match.range(at: 1))
+        let verRange = match.range(at: 1)
         let rawSlug = ns.substring(with: match.range(at: 2))
+        if verRange.location == NSNotFound {
+            // 无版本号代号仅匹配单一词干（如 gemini-helium），避免误格式化带未知后缀的内部 slug
+            if rawSlug.contains("-") || unversionedGeminiExcludedSlugs.contains(rawSlug.lowercased()) {
+                return nil
+            }
+            return "Gemini \(rawSlug.capitalized)"
+        }
+        let ver = ns.substring(with: verRange)
         let code = rawSlug.split(separator: "-").map { $0.capitalized }.joined(separator: " ")
         return "Gemini \(ver) \(code)"
     }
@@ -128,6 +139,19 @@ enum InterfaceText {
         return trimmed
     }
 
+    static func modelDisplayLabel(_ item: [String: Any], modelKey: String = "model") -> String {
+        let raw = (item[modelKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if raw.isEmpty || raw == "未知模型" || raw.caseInsensitiveCompare("Unknown Model") == .orderedSame {
+            return localizedModelLabel(raw)
+        }
+        let explicit = ((item["displayName"] as? String) ?? (item["display_name"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty && explicit != "未知模型" && explicit.caseInsensitiveCompare("Unknown Model") != .orderedSame {
+            return explicit
+        }
+        return localizedModelLabel(ModelDisplayName.name(raw))
+    }
+
     static func isInternalDualWindowError(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty && (trimmed.contains("双周期") || trimmed.localizedCaseInsensitiveContains("dual window"))
@@ -208,8 +232,8 @@ enum InterfaceText {
     }
 
     static func quotaMessage(_ raw: String) -> String {
-        if raw.contains("3501") { return L10n.t("quota.msg.license_3501", fallback: "许可校验失败 · 3501") }
-        if raw.range(of: "HTTP\\s*403", options: .regularExpression) != nil { return L10n.t("quota.msg.http_403", fallback: "配额查询受限 · 403") }
+        if raw.contains("3501") { return L10n.t("quota.msg.license_3501", fallback: "账号许可校验失败") }
+        if raw.range(of: "HTTP\\s*403", options: .regularExpression) != nil { return L10n.t("quota.msg.http_403", fallback: "配额查询受限") }
         if raw.range(of: "HTTP\\s*401|invalid_grant", options: .regularExpression) != nil { return L10n.t("quota.msg.http_401", fallback: "登录已失效") }
         if raw.contains("凭据") || raw.localizedCaseInsensitiveContains("credential") { return L10n.t("quota.msg.credential", fallback: "登录凭据待更新") }
         if raw.contains("超时") || raw.localizedCaseInsensitiveContains("timeout") || raw.localizedCaseInsensitiveContains("timed out") { return L10n.t("quota.msg.timeout", fallback: "配额查询超时") }
@@ -232,11 +256,15 @@ enum InterfaceText {
         return parts.joined(separator: " · ")
     }
 
-    static func formatCompactTokens(_ count: Int, formatSmallWithLocale: Bool = false) -> String {
-        let value = max(0, count)
-        guard value >= 1_000 else { return formatSmallWithLocale ? formatInteger(value) : "\(value)" }
-        let scale = pow(10.0, floor(log10(Double(value))) - 2)
-        let rounded = (Double(value) / scale).rounded() * scale
+    static func formatCompactTokens(_ count: Double, formatSmallWithLocale: Bool = false) -> String {
+        guard count.isFinite else { return "0" }
+        let clamped = max(0.0, count)
+        guard clamped >= 1_000 else {
+            let roundedInt = Int(clamped.rounded())
+            return formatSmallWithLocale ? formatInteger(roundedInt) : "\(roundedInt)"
+        }
+        let scale = pow(10.0, floor(log10(clamped)) - 2)
+        let rounded = (clamped / scale).rounded() * scale
         let divisor = rounded >= 1e9 ? 1e9 : rounded >= 1e6 ? 1e6 : 1e3
         let unit = divisor == 1e9 ? "B" : divisor == 1e6 ? "M" : "K"
         let scaled = rounded / divisor
@@ -247,6 +275,10 @@ enum InterfaceText {
             if number.hasSuffix(".") { number.removeLast() }
         }
         return number + unit
+    }
+
+    static func formatCompactTokens(_ count: Int, formatSmallWithLocale: Bool = false) -> String {
+        formatCompactTokens(Double(max(0, count)), formatSmallWithLocale: formatSmallWithLocale)
     }
 
     static func formatCompactCount(_ count: Int, compactThreshold: Int = 10_000) -> String {
@@ -277,8 +309,14 @@ enum InterfaceText {
         return String(format: "$%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
     }
 
-    static func formatCompactUsd(_ value: Double) -> String {
-        guard value.isFinite, value >= 1_000 else {
+    static func formatCompactUsd(_ value: Double, allowNegative: Bool = false) -> String {
+        guard value.isFinite else { return "$0.00" }
+        if value < 0 {
+            guard allowNegative else { return "$0.00" }
+            let formattedAbs = formatCompactUsd(abs(value), allowNegative: false)
+            return formattedAbs == "$0.00" ? "$0.00" : "-" + formattedAbs
+        }
+        guard value >= 1_000 else {
             return formatUsd(value)
         }
         let scale = pow(10.0, floor(log10(value)) - 2)
@@ -337,11 +375,11 @@ enum UsageMetricsPresentation {
             .replacingOccurrences(of: " ", with: "_")
         switch key {
         case "minimal": return "Minimal"
-        case "extra_low", "extralow": return "Extra Low"
+        case "x_low", "xlow", "extra_low", "extralow": return "Extra Low"
         case "low": return "Low"
         case "medium": return "Medium"
         case "high": return "High"
-        case "xhigh", "extra_high", "extrahigh", "extra": return "XHigh"
+        case "x_high", "xhigh", "extra_high", "extrahigh", "extra": return "XHigh"
         case "max": return "Max"
         case "thinking": return "Thinking"
         default: return nil
@@ -373,7 +411,7 @@ enum UsageMetricsPresentation {
 
 enum ModelUsageFold {
     private static let thinkingSuffixRegex = try? NSRegularExpression(
-        pattern: "(?:-(?:tiered|extra-high|extra-low|xhigh|extra|high|medium|low|minimal|thinking|max))+$",
+        pattern: "(?:-(?:tiered|extra-high|extrahigh|extra-low|extralow|x-high|xhigh|x-low|xlow|extra|high|medium|low|minimal|thinking|max))+$",
         options: [.caseInsensitive]
     )
 
@@ -479,6 +517,14 @@ enum ModelUsageFold {
                 }
                 if raw.caseInsensitiveCompare(folded) == .orderedSame {
                     existing.row["model"] = raw
+                    if let disp = (item["displayName"] as? String) ?? (item["display_name"] as? String),
+                       !disp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        existing.row["displayName"] = disp
+                    }
+                } else if ((existing.row["displayName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          let disp = (item["displayName"] as? String) ?? (item["display_name"] as? String),
+                          !disp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    existing.row["displayName"] = disp
                 }
                 if (existing.row["pricingKey"] as? String ?? "").isEmpty,
                    let pk = item["pricingKey"] as? String, !pk.isEmpty {

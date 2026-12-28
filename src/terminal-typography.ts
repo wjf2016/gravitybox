@@ -353,12 +353,12 @@ export async function applyTerminalTypographyToTarget(
   let timer: NodeJS.Timeout | undefined;
   try {
     const res = await Promise.race([
-      cdp.evaluate(expr),
+      cdp.evaluate<boolean>(expr),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('terminal_typography_timeout')), timeoutMs);
       }),
     ]);
-    return res === true;
+    return (res as unknown) === true;
   } catch {
     return false;
   } finally {

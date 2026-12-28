@@ -170,1529 +170,9 @@ export function resolveSmokeBrowserBin({ env = process.env, platform = process.p
   return null;
 }
 
-/** Build the browser init script that installs a faithful Tauri 2 IPC & event mock using synthetic privacy-safe data. */
-export function buildTauriMockInitScript({ version = '1.4.0', initialLanguage = 'zh-Hans', initialTheme = 'light', fixtureProfile = 'default' } = {}) {
-  const configJson = JSON.stringify({ version, initialLanguage, initialTheme, fixtureProfile });
-  return `(() => {
-    const SEED = ${configJson};
-    const nowMs = Date.now();
-    const nowSec = Math.floor(nowMs / 1000);
-    const reset5hIso = new Date(nowMs + 2 * 3600 * 1000 + 35 * 60 * 1000).toISOString();
-    const resetWeeklyIso = new Date(nowMs + 4 * 86400 * 1000 + 6 * 3600 * 1000).toISOString();
-    const toIsoDay = (offsetDays) => {
-      const d = new Date(nowMs + offsetDays * 86400 * 1000);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return y + '-' + m + '-' + day;
-    };
-    const todayIso = toIsoDay(0);
-
-    const state = {
-      tauriCalls: [],
-      backendCommands: [],
-      usageEventsPayloads: [],
-      usageSummaryPayloads: [],
-      failNextQuotaRefresh: false,
-      failNextScopedUsage: false,
-      autostart: false,
-      darkMode: SEED.initialTheme === 'dark',
-      trayEnglish: SEED.initialLanguage === 'en',
-      uiConfig: {
-        schema: 2,
-        lastPage: 0,
-        quotaRefreshMinutes: 0,
-        hudEnabled: true,
-        autoPricingSyncEnabled: false,
-        autoDictionarySyncEnabled: false,
-        launchAntigravityOnStart: false,
-        syncAntigravityLifecycle: false,
-        autoUpdateEnabled: false,
-        accountsCollapsed: false,
-        menuSelectedTab: 0,
-        menuUsagePeriod: 0,
-        menuUsageEnvironmentId: 'all',
-        menuTrendMetric: 'tokens',
-        applicationChannel: 'stable',
-        appLanguage: SEED.initialLanguage,
-        themeMode: SEED.initialTheme,
-        antigravityProxyMode: 'off',
-        antigravityProxyManualUrl: '',
-        privacyMaskAccounts: false,
-      },
-      proxy: {
-        mode: 'off',
-        manualUrl: '',
-        effectiveUrl: null,
-        source: 'off',
-        runningState: 'matched',
-      },
-      autoSwitchConfig: {
-        enabled: true,
-        strategy: 'priority',
-        monitored_model: 'gemini-3-pro-high',
-        reserve_percentage: 20,
-        candidate_min_percentage: 50,
-      },
-      dictionarySync: {
-        autoSyncEnabled: false,
-        active: false,
-        builtinAntigravityVersion: '2.38.0',
-        latestAntigravityVersion: '2.38.0',
-        entryCount: 1420,
-        lastCheckAt: nowSec - 1800,
-        lastCheckSuccess: true,
-        lastSyncError: null,
-      },
-      pricingAutoSync: false,
-    };
-
-    const sshEnvironments = [
-      {
-        environmentId: 'ssh:dev-box.example.test',
-        kind: 'ssh',
-        hostLabel: 'dev-box.example.test',
-        lifecycleState: 'online',
-        online: true,
-        windowCount: 1,
-        accountEmail: 'alice@example.test',
-        accountName: 'Alice Demo',
-        subscriptionTier: 'PRO',
-        matchedLocalAccountId: 'acc-alice',
-        lastQuotaObservedAt: nowSec - 30,
-        lastUsageSyncedAt: nowSec - 45,
-        focused: false,
-        quota: {
-          quotaGroups: [
-            {
-              key: 'gemini_pro',
-              displayName: 'Gemini 3.1 Pro',
-              brands: ['gemini'],
-              availability: 'available',
-              quotaState: 'ok',
-              windows: [
-                { id: '5h', period: '5h', label: '5h', remaining: 0.82, resetTime: reset5hIso, known: true, stale: false },
-                { id: 'weekly', period: 'weekly', label: 'weekly', remaining: 0.74, resetTime: resetWeeklyIso, known: true, stale: false },
-              ],
-            },
-          ],
-        },
-      },
-      {
-        environmentId: 'ssh:prod-gpu-inference-node-us-west-01.example.test',
-        kind: 'ssh',
-        hostLabel: 'prod-gpu-inference-node-us-west-01.example.test',
-        lifecycleState: 'online',
-        online: true,
-        windowCount: 2,
-        accountEmail: 'alice@example.test',
-        accountName: 'Alice Demo',
-        subscriptionTier: 'PRO',
-        matchedLocalAccountId: 'acc-alice',
-        lastQuotaObservedAt: nowSec - 60,
-        lastUsageSyncedAt: nowSec - 90,
-        focused: false,
-        quota: {
-          quotaGroups: [
-            {
-              key: 'gemini_pro',
-              displayName: 'Gemini 3.1 Pro',
-              brands: ['gemini'],
-              availability: 'available',
-              quotaState: 'ok',
-              windows: [
-                { id: '5h', period: '5h', label: '5h', remaining: 0.82, resetTime: reset5hIso, known: true, stale: false },
-                { id: 'weekly', period: 'weekly', label: 'weekly', remaining: 0.74, resetTime: resetWeeklyIso, known: true, stale: false },
-              ],
-            },
-          ],
-        },
-      },
-      {
-        environmentId: 'ssh:build-node.example.test',
-        kind: 'ssh',
-        hostLabel: 'build-node.example.test',
-        lifecycleState: 'offline_recent',
-        online: false,
-        windowCount: 0,
-        accountEmail: 'bob@example.test',
-        accountName: 'Bob Standby',
-        subscriptionTier: 'ULTRA',
-        matchedLocalAccountId: 'acc-bob',
-        lastQuotaObservedAt: nowSec - 3600,
-        lastUsageSyncedAt: nowSec - 3600,
-        focused: false,
-      },
-      ...(SEED.fixtureProfile === 'd3_1_unsaved'
-        ? [
-            {
-              environmentId: 'ssh:unsaved-box.example.test',
-              kind: 'ssh',
-              hostLabel: 'unsaved-box.example.test',
-              lifecycleState: 'online',
-              online: true,
-              windowCount: 1,
-              accountEmail: 'unsaved-ssh@example.test',
-              accountName: 'Unsaved SSH',
-              subscriptionTier: 'PRO',
-              lastQuotaObservedAt: nowSec - 40,
-              lastUsageSyncedAt: nowSec - 45,
-              focused: false,
-              quota: {
-                quotaGroups: [
-                  {
-                    key: 'gemini_pro',
-                    displayName: 'Gemini 3.1 Pro',
-                    brands: ['gemini'],
-                    availability: 'available',
-                    quotaState: 'ok',
-                    windows: [
-                      { id: '5h', period: '5h', label: '5h', remaining: 0.72, resetTime: reset5hIso, known: true, stale: false },
-                      { id: 'weekly', period: 'weekly', label: 'weekly', remaining: 0.68, resetTime: resetWeeklyIso, known: true, stale: false },
-                    ],
-                  },
-                ],
-              },
-            },
-          ]
-        : []),
-    ];
-
-    const quotaGroupsPrimary = [
-      {
-        key: 'gemini_pro',
-        displayName: 'Gemini 3.1 Pro',
-        brands: ['gemini'],
-        availability: 'available',
-        quotaState: 'ok',
-        windows: [
-          { id: '5h', period: '5h', label: '5h', remaining: 0.82, resetTime: reset5hIso, known: true, stale: false },
-          { id: 'weekly', period: 'weekly', label: 'weekly', remaining: 0.74, resetTime: resetWeeklyIso, known: true, stale: false },
-        ],
-      },
-      {
-        key: 'claude_sonnet',
-        displayName: 'Claude Sonnet 4.6',
-        brands: ['claude'],
-        availability: 'available',
-        quotaState: 'ok',
-        windows: [
-          { id: '5h', period: '5h', label: '5h', remaining: 0.64, resetTime: reset5hIso, known: true, stale: false },
-          { id: 'weekly', period: 'weekly', label: 'weekly', remaining: 0.58, resetTime: resetWeeklyIso, known: true, stale: false },
-        ],
-      },
-    ];
-
-    const quotaGroupsStandby = [
-      {
-        key: 'gemini_pro',
-        displayName: 'Gemini 3.1 Pro',
-        brands: ['gemini'],
-        availability: 'available',
-        quotaState: 'ok',
-        windows: [
-          { id: '5h', period: '5h', label: '5h', remaining: 1.0, resetTime: reset5hIso, known: true, stale: false },
-          { id: 'weekly', period: 'weekly', label: 'weekly', remaining: 0.96, resetTime: resetWeeklyIso, known: true, stale: false },
-        ],
-      },
-    ];
-
-    const trayObsGroups = [
-      {
-        key: 'gemini_pro',
-        displayName: 'Gemini 3.1 Pro',
-        brands: ['gemini'],
-        availability: 'available',
-        quotaState: 'ok',
-        windows: [
-          {
-            id: '5h',
-            period: '5h',
-            label: '5h',
-            remaining: 0.88,
-            resetTime: reset5hIso,
-            known: true,
-            stale: false,
-            observedAt: nowSec - 120,
-          },
-        ],
-      },
-    ];
-
-    const accounts =
-      SEED.fixtureProfile === 'd3_1_local_unsaved'
-        ? []
-        : SEED.fixtureProfile === 'tray_observed_fallback'
-        ? [
-            {
-              id: 'acc-obs',
-              email: 'obs@example.test',
-              name: 'Obs Fallback',
-              subscription_tier: 'PRO',
-              disabled: false,
-              validation_blocked: false,
-              quotaSourceEnvironmentId: 'local',
-              credentialReadiness: { state: 'ready', message: 'Ready' },
-              quotaGroups: trayObsGroups,
-              quota: { quotaGroups: trayObsGroups },
-            },
-            {
-              id: 'acc-unknown-time',
-              email: 'unknown-time@example.test',
-              name: 'Unknown Timestamp',
-              subscription_tier: 'ULTRA',
-              disabled: false,
-              validation_blocked: false,
-              quotaSourceEnvironmentId: 'local',
-              credentialReadiness: { state: 'ready', message: 'Ready' },
-              quotaGroups: quotaGroupsStandby,
-              quota: { quotaGroups: quotaGroupsStandby },
-            },
-          ]
-        : [
-            {
-              id: 'acc-alice',
-              email: 'alice@example.test',
-              name: 'Alice Demo',
-              subscription_tier: 'PRO',
-              disabled: false,
-              validation_blocked: false,
-              quota_last_updated: nowSec - 25,
-              quotaSourceEnvironmentId: 'local',
-              activeRemoteEnvIds: ['ssh:dev-box.example.test'],
-              credentialReadiness: { state: 'ready', message: 'Ready' },
-              quotaGroups: quotaGroupsPrimary,
-              quota: { quotaGroups: quotaGroupsPrimary },
-            },
-            {
-              id: 'acc-bob',
-              email: 'bob@example.test',
-              name: 'Bob Standby',
-              subscription_tier: 'ULTRA',
-              disabled: false,
-              validation_blocked: false,
-              quota_last_updated: nowSec - 300,
-              quotaSourceEnvironmentId: 'local',
-              credentialReadiness: { state: 'ready', message: 'Ready' },
-              quotaGroups: quotaGroupsStandby,
-              quota: { quotaGroups: quotaGroupsStandby },
-            },
-          ];
-
-    const byModel = [
-      {
-        model: 'Claude Sonnet 4.6',
-        modelId: 'claude-sonnet-4-6',
-        promptTokens: 320000,
-        candidatesTokens: 48000,
-        cachedTokens: 210000,
-        cacheWriteTokens: 18000,
-        totalTokens: 596000,
-        requestCount: 42,
-        estimatedUsd: 2.34,
-        priced: true,
-        pricingStatus: 'current',
-        avgOutputTps: 68.4,
-        speedSampleCount: 38,
-        speedOutputTokens: 46200,
-        speedDurationSeconds: 675.4,
-      },
-      {
-        model: 'Gemini 3.1 Pro',
-        modelId: 'gemini-3.1-pro',
-        promptTokens: 410000,
-        candidatesTokens: 61500,
-        cachedTokens: 280000,
-        cacheWriteTokens: 0,
-        totalTokens: 751500,
-        requestCount: 55,
-        estimatedUsd: 1.82,
-        priced: true,
-        pricingStatus: 'current',
-        avgOutputTps: 94.2,
-        speedSampleCount: 51,
-        speedOutputTokens: 60100,
-        speedDurationSeconds: 638.0,
-      },
-    ];
-
-    const byModelEffort = [
-      {
-        model: 'Gemini 3.1 Pro',
-        modelId: 'gemini-3.1-pro-high',
-        thinkingEffort: 'high',
-        promptTokens: 260000,
-        candidatesTokens: 41500,
-        cachedTokens: 180000,
-        totalTokens: 481500,
-        requestCount: 34,
-        estimatedUsd: 1.24,
-        priced: true,
-        pricingStatus: 'current',
-        avgOutputTps: 88.5,
-        speedSampleCount: 32,
-        speedOutputTokens: 40500,
-        speedDurationSeconds: 457.6,
-      },
-      {
-        model: 'Gemini 3.1 Pro',
-        modelId: 'gemini-3.1-pro-low',
-        thinkingEffort: 'low',
-        promptTokens: 150000,
-        candidatesTokens: 20000,
-        cachedTokens: 100000,
-        totalTokens: 270000,
-        requestCount: 21,
-        estimatedUsd: 0.58,
-        priced: true,
-        pricingStatus: 'current',
-        avgOutputTps: 108.1,
-        speedSampleCount: 19,
-        speedOutputTokens: 19600,
-        speedDurationSeconds: 181.3,
-      },
-      {
-        model: 'Claude Sonnet 4.6',
-        modelId: 'claude-sonnet-4-6-thinking',
-        thinkingEffort: 'thinking',
-        promptTokens: 320000,
-        candidatesTokens: 48000,
-        cachedTokens: 210000,
-        cacheWriteTokens: 18000,
-        totalTokens: 596000,
-        requestCount: 42,
-        estimatedUsd: 2.34,
-        priced: true,
-        pricingStatus: 'current',
-        avgOutputTps: 68.4,
-        speedSampleCount: 38,
-        speedOutputTokens: 46200,
-        speedDurationSeconds: 675.4,
-      },
-    ];
-
-    const todayHourly = Array.from({ length: 24 }, (_, hour) => ({
-      hour,
-      totalTokens: hour >= 8 && hour <= 18 ? 45000 + ((hour * 19371) % 140000) : 0,
-      requestCount: hour >= 8 && hour <= 18 ? 4 + (hour % 9) : 0,
-      estimatedUsd: hour >= 8 && hour <= 18 ? Number((0.18 + (hour % 5) * 0.11).toFixed(2)) : 0,
-    }));
-
-    const dailyTrends = Array.from({ length: 14 }, (_, idx) => ({
-      date: toIsoDay(idx - 13),
-      totalTokens: 650000 + ((idx * 173241) % 900000),
-      requestCount: 48 + ((idx * 17) % 60),
-      estimatedUsd: Number((2.1 + (idx % 6) * 0.65).toFixed(2)),
-    }));
-
-    const availableAccounts = [
-      { id: 'acc-alice', label: 'Alice Demo (alice@example.test)', email: 'alice@example.test', name: 'Alice Demo', type: 'account', total_tokens: 1020000, request_count: 74 },
-      { id: 'acc-bob', label: 'Bob Standby (bob@example.test)', email: 'bob@example.test', name: 'Bob Standby', type: 'account', total_tokens: 327500, request_count: 23 },
-    ];
-
-    const scaleUsageEntries = (rows, multiplier) =>
-      rows.map((row) => ({
-        ...row,
-        promptTokens: Math.round((row.promptTokens || 0) * multiplier),
-        candidatesTokens: Math.round((row.candidatesTokens || 0) * multiplier),
-        cachedTokens: Math.round((row.cachedTokens || 0) * multiplier),
-        ...(typeof row.cacheWriteTokens === 'number'
-          ? { cacheWriteTokens: Math.round(row.cacheWriteTokens * multiplier) }
-          : {}),
-        totalTokens: Math.round((row.totalTokens || 0) * multiplier),
-        requestCount: Math.round((row.requestCount || 0) * multiplier),
-        estimatedUsd: Number(((row.estimatedUsd || 0) * multiplier).toFixed(2)),
-        speedSampleCount: Math.round((row.speedSampleCount || 0) * multiplier),
-        speedOutputTokens: Math.round((row.speedOutputTokens || 0) * multiplier),
-        speedDurationSeconds: Number(((row.speedDurationSeconds || 0) * multiplier).toFixed(1)),
-      }));
-
-    const buildUsageReply = (
-      period,
-      startDate,
-      endDate,
-      environmentId = 'all',
-      accountId = 'all',
-      startSec = null,
-      endExclusiveSec = null,
-    ) => {
-      const hasExactTs =
-        period === 'custom' &&
-        typeof startSec === 'number' &&
-        typeof endExclusiveSec === 'number' &&
-        endExclusiveSec > startSec;
-      const durationSec = hasExactTs ? endExclusiveSec - startSec : 0;
-      const multiplier =
-        hasExactTs
-          ? durationSec <= 6 * 3600
-            ? 0.85
-            : durationSec > 2 * 86400
-            ? 4.2
-            : 2.1
-          : period === 'today'
-          ? 1
-          : period === '7d'
-          ? 5
-          : period === '30d'
-          ? 14
-          : period === 'all'
-          ? 22
-          : 3;
-      const totalTokens = Math.round(1347500 * multiplier);
-      const requestCount = Math.round(97 * multiplier);
-      const estimatedUsd = Number((4.16 * multiplier).toFixed(2));
-      const scaledByModel = scaleUsageEntries(byModel, multiplier);
-      const scaledByModelEffort = scaleUsageEntries(byModelEffort, multiplier);
-      const isCustom = period === 'custom';
-      const resolvedStart = startDate || toIsoDay(-6);
-      const resolvedEnd = endDate || todayIso;
-      const parsedStart = Date.parse(resolvedStart + 'T00:00:00Z');
-      const parsedEnd = Date.parse(resolvedEnd + 'T00:00:00Z');
-      const dayCount = Number.isFinite(parsedStart) && Number.isFinite(parsedEnd) && parsedEnd >= parsedStart
-        ? Math.floor((parsedEnd - parsedStart) / 86400000) + 1
-        : 7;
-      return {
-        ok: true,
-        period,
-        snapshotId: 'snap-' + period + '-fixture',
-        selectedEnvironmentId: environmentId || 'all',
-        selectedAccountId: accountId || 'all',
-        availableAccounts,
-        availableEnvironments: sshEnvironments,
-        environmentBreakdown: {
-          localSharePct: 74,
-          sshSharePct: 26,
-          localTokens: Math.round(totalTokens * 0.74),
-          sshTokens: Math.round(totalTokens * 0.26),
-          localRequests: Math.round(requestCount * 0.74),
-          sshRequests: Math.round(requestCount * 0.26),
-          hasSshData: true,
-          offlineSshHosts: [],
-        },
-        summary: {
-          totalTokens,
-          promptTokens: Math.round(730000 * multiplier),
-          candidatesTokens: Math.round(109500 * multiplier),
-          cachedTokens: Math.round(490000 * multiplier),
-          cacheWriteTokens: Math.round(18000 * multiplier),
-          requestCount,
-          estimatedUsd,
-          cacheHitRate: 40.2,
-          avgOutputTps: 81.2,
-          medianOutputTps: 79.6,
-          speedSampleCount: Math.round(89 * multiplier),
-          speedOutputTokens: Math.round(106300 * multiplier),
-          speedDurationSeconds: Number((1313.4 * multiplier).toFixed(1)),
-          hasThinkingEffortVariants: true,
-          databasesScanned: 2,
-          databasesDiscovered: 2,
-          pricedModels: 2,
-          unpricedModels: 0,
-          lastScannedAt: nowSec - 15,
-          availability: 'live',
-        },
-        byModel: scaledByModel,
-        byModelEffort: scaledByModelEffort,
-        hasThinkingEffortVariants: true,
-        avgOutputTps: 81.2,
-        speedSampleCount: Math.round(89 * multiplier),
-        speedOutputTokens: Math.round(106300 * multiplier),
-        speedDurationSeconds: Number((1313.4 * multiplier).toFixed(1)),
-        todayHourly,
-        dailyTrends,
-        ...(isCustom
-          ? {
-              customRange: {
-                startDate: resolvedStart,
-                endDate: resolvedEnd,
-                ...(hasExactTs
-                  ? {
-                      startSec,
-                      endExclusiveSec,
-                      isExactTimestamp: true,
-                      useHourly: durationSec <= 48 * 3600,
-                    }
-                  : {}),
-                dayCount,
-                isSingleDay: resolvedStart === resolvedEnd,
-              },
-            }
-          : {}),
-      };
-    };
-
-    const buildMaintenanceScan = () => ({
-      ok: true,
-      retentionDays: 7,
-      safeBytes: 186400000,
-      statefulBytes: 42800000,
-      buckets: {
-        runtimeCache: { clearableBytes: 186400000, count: 2 },
-        historyLogs: { clearableBytes: 42800000, count: 1 },
-      },
-      entries: [
-        { id: 'gpu-cache', name: 'GPUPersistentCache', label: 'GPU Cache', category: 'safe', clearable: true, bytes: 124000000, path: 'C:\\\\Users\\\\demo\\\\AppData\\\\Roaming\\\\Antigravity\\\\GPUCache' },
-        { id: 'code-cache', name: 'CodeCache', label: 'Code Cache', category: 'safe', clearable: true, bytes: 62400000, path: 'C:\\\\Users\\\\demo\\\\AppData\\\\Roaming\\\\Antigravity\\\\Code Cache' },
-        { id: 'step-logs', name: 'AgentTaskStepLogs', label: 'Expired Task Logs', category: 'stateful', clearable: true, bytes: 42800000, path: 'C:\\Users\\demo\\.gemini\\antigravity\\logs' },
-      ],
-      protectedEntries: [
-        { id: 'state-db', name: 'state.vscdb', label: 'Workspace & Auth State', bytes: 18200000 },
-      ],
-      snapshots: [],
-    });
-
-    const buildPricingPayload = () => ({
-      ok: true,
-      synced: false,
-      prices: {
-        'gemini-3.1-pro': { input: 1.25, output: 10.0, cached: 0.3125 },
-        'claude-sonnet-4-6': { input: 3.0, output: 15.0, cached: 0.3, cacheWrite: 3.75 },
-      },
-      retiredPrices: {},
-      modelCatalogState: {
-        'gemini-3.1-pro': { availability: 'current', hostOrder: 1 },
-        'claude-sonnet-4-6': { availability: 'current', hostOrder: 2 },
-      },
-      pricingStatus: {
-        'gemini-3.1-pro': 'current',
-        'claude-sonnet-4-6': 'current',
-      },
-      unpricedLiveModels: [],
-      status: {
-        enabled: state.pricingAutoSync,
-        source: 'builtin',
-        lastCheckedAt: nowSec - 600,
-        lastSyncedAt: null,
-        updatedAt: '2026-11-01',
-      },
-    });
-
-    const handleBackendRequest = (payload = {}) => {
-      const command = String(payload.command || '');
-      state.backendCommands.push(command);
-      switch (command) {
-        case 'status':
-          return {
-            ok: true,
-            status: {
-              mode: 'connected',
-              appVersion: '2.38.0',
-              locale: state.uiConfig.appLanguage === 'en' ? 'en' : 'zh-Hans',
-              configuredLanguage: state.uiConfig.appLanguage || 'system',
-              translationEnabled: true,
-              hudEnabled: Boolean(state.uiConfig.hudEnabled),
-              applicationChannel: 'stable',
-              activeAccountEmail: 'alice@example.test',
-              activeFiveHourQuota: 82,
-              activeSubscriptionTier: 'PRO',
-              liveAccountEmail: 'alice@example.test',
-              accountsRevision: 'rev-1',
-              pricingRevision: 1,
-              runningTasks: 0,
-              environments: sshEnvironments,
-              remoteSessions: sshEnvironments,
-              sshWindowsCount: 1,
-              activeSshHosts: ['dev-box.example.test'],
-            },
-          };
-        case 'dashboard_summary': {
-          const today = buildUsageReply('today', undefined, undefined, payload.environmentId || 'all', 'all');
-          const dashAcc =
-            SEED.fixtureProfile === 'd3_1_local_unsaved'
-              ? {
-                  total: 0,
-                  currentAccountId: null,
-                  activeEmail: 'local-live@example.test',
-                  configuredEmail: 'local-live@example.test',
-                  isLiveVerified: true,
-                  activeName: 'Local Live Unsaved',
-                  activeTier: 'PRO',
-                  liveAccountEmail: 'local-live@example.test',
-                  readyCount: 1,
-                  autoSwitchEnabled: false,
-                  quotaGroups: quotaGroupsPrimary,
-                  quota: { quotaGroups: quotaGroupsPrimary },
-                }
-              : SEED.fixtureProfile === 'tray_observed_fallback'
-              ? {
-                  ...accounts[0],
-                  total: accounts.length,
-                  currentAccountId: 'acc-obs',
-                  activeEmail: 'obs@example.test',
-                  configuredEmail: 'obs@example.test',
-                  isLiveVerified: true,
-                  activeName: 'Obs Fallback',
-                  activeTier: 'PRO',
-                  liveAccountEmail: 'obs@example.test',
-                  readyCount: 2,
-                  autoSwitchEnabled: false,
-                }
-              : {
-                  ...accounts[0],
-                  total: accounts.length,
-                  currentAccountId: 'acc-alice',
-                  activeEmail: 'alice@example.test',
-                  configuredEmail: 'alice@example.test',
-                  isLiveVerified: true,
-                  activeName: 'Alice Demo',
-                  activeTier: 'PRO',
-                  liveAccountEmail: 'alice@example.test',
-                  readyCount: 2,
-                  autoSwitchEnabled: state.autoSwitchConfig.enabled,
-                };
-          return {
-            ok: true,
-            accounts: dashAcc,
-            usage: {
-              todayTokens: today.summary.totalTokens,
-              totalTokens: today.summary.totalTokens * 12,
-              estimatedUsd: today.summary.estimatedUsd,
-              allTimeEstimatedUsd: Number((today.summary.estimatedUsd * 12).toFixed(2)),
-              requestCount: today.summary.requestCount,
-              totalRequestCount: today.summary.requestCount * 12,
-              pricingModels: 2,
-              todayPricedModels: 2,
-              todayHourly,
-              byModel,
-            },
-            environments: sshEnvironments,
-            maintenance: { safeBytes: 186400000, statefulBytes: 42800000 },
-          };
-        }
-        case 'account_list':
-          return {
-            ok: true,
-            activeId: SEED.fixtureProfile === 'd3_1_local_unsaved' ? null : accounts[0]?.id ?? null,
-            currentAccountId: SEED.fixtureProfile === 'd3_1_local_unsaved' ? null : accounts[0]?.id ?? null,
-            identityState: 'verified',
-            accounts,
-            pendingSwitch: false,
-          };
-        case 'auto_switch_get':
-          return { ok: true, config: { ...state.autoSwitchConfig } };
-        case 'auto_switch_set':
-          state.autoSwitchConfig = { ...state.autoSwitchConfig, ...(payload.config || {}) };
-          return { ok: true, config: { ...state.autoSwitchConfig } };
-        case 'auto_switch_best':
-          return { ok: true, currentAccount: accounts[0], bestCandidate: accounts[1], account: accounts[1], shouldSwitch: false, reason: 'Current account has healthy quota' };
-        case 'usage_summary': {
-          state.usageSummaryPayloads.push({
-            period: payload.period,
-            environmentId: payload.environmentId || 'all',
-            accountId: payload.accountId || 'all',
-            startSec: payload.startSec ?? null,
-            endExclusiveSec: payload.endExclusiveSec ?? null,
-          });
-          if (state.failNextScopedUsage && ((payload.environmentId && payload.environmentId !== 'all') || (payload.accountId && payload.accountId !== 'all'))) {
-            const msg = typeof state.failNextScopedUsage === 'string' ? state.failNextScopedUsage : 'Simulated scoped ledger read error';
-            state.failNextScopedUsage = false;
-            throw new Error(msg);
-          }
-          const period = payload.period || 'today';
-          const base = buildUsageReply(
-            period,
-            payload.startDate,
-            payload.endDate,
-            payload.environmentId,
-            payload.accountId,
-            payload.startSec ?? null,
-            payload.endExclusiveSec ?? null,
-          );
-          if (period !== 'custom' && (!payload.accountId || payload.accountId === 'all') && (!payload.environmentId || payload.environmentId === 'all')) {
-            base.periods = {
-              today: buildUsageReply('today'),
-              '7d': buildUsageReply('7d'),
-              '30d': buildUsageReply('30d'),
-              all: buildUsageReply('all'),
-            };
-          }
-          return base;
-        }
-        case 'usage_events':
-          state.usageEventsPayloads.push({
-            period: payload.period,
-            startDate: payload.startDate,
-            endDate: payload.endDate,
-            startSec: payload.startSec,
-            endExclusiveSec: payload.endExclusiveSec,
-            environmentId: payload.environmentId,
-            accountId: payload.accountId,
-            offset: payload.offset,
-            force: payload.force,
-          });
-          return {
-            ok: true,
-            snapshot_id: 'snap-events-fixture',
-            total: 2,
-            rows: [
-              {
-                id: 'evt-1',
-                timestamp: nowSec - 120,
-                model: 'gemini-3.1-pro-high',
-                thinkingEffort: 'high',
-                promptTokens: 18400,
-                candidatesTokens: 2450,
-                cachedTokens: 12000,
-                totalTokens: 32850,
-                estimatedUsd: 0.052,
-                priced: true,
-                outputTps: 91.4,
-                environmentId: 'local',
-                accountEmail: 'alice@example.test',
-              },
-              {
-                id: 'evt-2',
-                timestamp: nowSec - 480,
-                model: 'claude-sonnet-4-6-thinking',
-                thinkingEffort: 'thinking',
-                promptTokens: 24100,
-                candidatesTokens: 3120,
-                cachedTokens: 16000,
-                totalTokens: 43220,
-                estimatedUsd: 0.124,
-                priced: true,
-                outputTps: 69.2,
-                environmentId: 'ssh:dev-box.example.test',
-                accountEmail: 'alice@example.test',
-              },
-            ],
-          };
-        case 'usage_snapshot_release':
-          return { ok: true };
-        case 'insights_summary': {
-          const isEn = state.uiConfig?.appLanguage === 'en';
-          const heatmapRow = [0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 6, 5, 3, 4, 5, 6, 5, 4, 3, 4, 7, 9, 11, 5];
-          return {
-            ok: true,
-            report: {
-              schema_version: 2,
-              meta: {
-                range: payload.range || '90d',
-                actual_start_date: '2026-09-10',
-                actual_end_date: todayIso,
-                covered_days: 88,
-                active_days: 42,
-                total_requests: 1480,
-                priced_token_pct: 100,
-                available_years: [2026, 2025],
-              },
-              filters: {
-                selected_account_id: payload.accountId || 'all',
-                selected_environment_id: payload.environmentId || 'all',
-                has_ssh_data: true,
-              },
-              available_accounts: [
-                { id: 'acc-1', email: 'alice@example.test', name: 'Alice', label: 'Alice' },
-                { id: 'acc-2', email: 'bob@example.test', name: 'Bob', label: 'Bob' },
-              ],
-              available_environments: [
-                { id: 'local', kind: 'local', label: isEn ? 'Local' : '本机' },
-                { id: 'ssh:dev-box.example.test', kind: 'ssh', host_label: 'dev-box', label: 'dev-box', online: true },
-              ],
-              card_order: ['quota_value', 'compute_value', 'model_mix', 'cache_hit', 'coding_rhythm', 'token_velocity', 'session_depth', 'dev_profile'],
-              card_groups: [
-                {
-                  id: 'spotlight',
-                  title: isEn ? 'Identity & Partners' : '核心画像与搭档',
-                  cards: [
-                    { id: 'dev_profile', weight: 'hero' },
-                    { id: 'model_mix', weight: 'wide' },
-                  ],
-                },
-                {
-                  id: 'efficiency_value',
-                  title: isEn ? 'Efficiency, Value & Quota' : '效率、价值与配额',
-                  cards: [
-                    { id: 'compute_value', weight: 'standard' },
-                    { id: 'cache_hit', weight: 'standard' },
-                  ],
-                },
-                {
-                  id: 'rhythm_experience',
-                  title: isEn ? 'Rhythm, Depth & Velocity' : '节律、深潜与体感',
-                  cards: [
-                    { id: 'coding_rhythm', weight: 'standard' },
-                    { id: 'session_depth', weight: 'standard' },
-                    { id: 'token_velocity', weight: 'standard' },
-                    { id: 'quota_value', weight: 'standard' },
-                  ],
-                },
-              ],
-              cards: {
-                quota_value: {
-                  id: 'quota_value',
-                  title: isEn ? 'Quota Value' : '额度价值',
-                  subtitle: isEn ? 'PRO 5h pool estimate' : 'PRO 5h 池估算',
-                  headline_value: '$42.6',
-                  headline_unit: '/ 5h',
-                  summary_line: isEn ? '4 valid cycles' : '4 个有效周期',
-                  badge: 'PRO',
-                  metrics: [
-                    { id: 'avg', label: isEn ? 'Cycle Avg' : '周期均值', value: '$42.2', detail: '4 cycles' },
-                    { id: 'latest', label: isEn ? 'Latest' : '最近周期', value: '$42.6', detail: '12-03' },
-                    { id: 'cache', label: isEn ? 'Avg Cache' : '平均缓存', value: '82%', detail: '5h' },
-                  ],
-                  insights: [
-                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Cycle Value Steady' : '满额等效稳定', detail: isEn ? 'Recent 4 cycles averaged $42.2 equivalent value.' : '近 4 个有效周期平均等效价值约 $42.2。' },
-                  ],
-                  narrative: [isEn ? 'Steady full-cycle equivalent value.' : '近 4 个有效周期平均等效价值约 $42.6。'],
-                  sparkline: [36.2, 41.8, 44.5, 42.6],
-                  has_data: true,
-                  data: {
-                    status: 'ready',
-                    valid_cycle_count: 4,
-                    series: [
-                      {
-                        series_id: 'claude-5h-pro',
-                        pool_key: 'claude',
-                        pool_display_name: 'Claude',
-                        window_kind: '5h',
-                        subscription_tier: 'PRO',
-                        avg_implied_full_usd: 42.2,
-                        points: [
-                          { snapshot_key: 'a1b2c3d4e5f60001', date_label: '2026-11-01', implied_full_usd: 36.2, cache_rate_pct: 78, is_rough: true },
-                          { snapshot_key: 'a1b2c3d4e5f60002', date_label: '2026-12-03', implied_full_usd: 42.6, cache_rate_pct: 84, is_rough: false },
-                        ],
-                      },
-                    ],
-                    series_summaries: [
-                      {
-                        series_id: 'claude-5h-pro',
-                        pool_key: 'claude',
-                        pool_display_name: 'Claude',
-                        window_kind: '5h',
-                        subscription_tier: 'PRO',
-                        headline_value: '$42.6',
-                        headline_unit: '/ 5h',
-                        avg_implied_full_usd: 42.2,
-                        metrics: [
-                          { id: 'avg', label: isEn ? 'Cycle Avg' : '周期均值', value: '$42.2', detail: '4 cycles' },
-                          { id: 'latest', label: isEn ? 'Latest' : '最近周期', value: '$42.6', detail: '12-03' },
-                          { id: 'cache', label: isEn ? 'Avg Cache' : '平均缓存', value: '82%', detail: '5h' },
-                        ],
-                      },
-                    ],
-                  },
-                },
-                compute_value: {
-                  id: 'compute_value',
-                  title: isEn ? 'Compute Value' : '算力账单',
-                  subtitle: isEn ? 'API equivalent' : '等效 API 价值',
-                  headline_value: '$410.25',
-                  headline_unit: isEn ? 'Saved $184' : '省 $184',
-                  summary_line: isEn ? '128M tokens' : '1.28 亿 tokens',
-                  metrics: [
-                    { id: 'gross', label: isEn ? 'Pre-cache' : '缓存前', value: '$594.3', detail: '-31%' },
-                    { id: 'saved', label: isEn ? 'Cache Saved' : '缓存省下', value: '$184.0', detail: '1.45×' },
-                    { id: 'unit', label: isEn ? 'Effective Rate' : '折合单价', value: '$3.2/1M', detail: '100%' },
-                  ],
-                  insights: [
-                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Cache Cut Cost 31%' : '缓存压低 31.0% 算力成本', detail: isEn ? 'Peak landed on 12-04 ($61.0).' : '峰值出现在 12-04（$61.0）。' },
-                  ],
-                  narrative: [isEn ? 'Balanced daily compute usage.' : '日均算力消耗平稳。'],
-                  sparkline: [24, 38, 52, 61],
-                  has_data: true,
-                  data: {
-                    pricing_coverage: 'full',
-                    total_usd: 410.25,
-                    total_cache_saved_usd: 184,
-                    total_gross_usd: 594.25,
-                    cache_save_pct: 31,
-                    cost_breakdown: { output_usd: 190, input_usd: 95, cache_write_usd: 75, cache_read_usd: 50.25, cache_read_gross_saved_usd: 205, cache_write_premium_usd: 21, net_cache_saved_usd: 184, has_breakdown: true },
-                    buckets: [
-                      { label: '2026-11-28', usd: 24, cache_saved_usd: 11, tokens: 9000000 },
-                      { label: '2026-12-04', usd: 61, cache_saved_usd: 28, tokens: 22800000 },
-                    ],
-                  },
-                },
-                model_mix: {
-                  id: 'model_mix',
-                  title: isEn ? 'Model Mix' : '模型偏好',
-                  subtitle: isEn ? 'Top model share' : '主力模型占比',
-                  headline_value: 'Claude Opus',
-                  headline_unit: '54%',
-                  badge: isEn ? 'Dual Core' : '双核主力',
-                  summary_line: isEn ? '4 models · 54% primary' : '4 款模型 · 主力占 54%',
-                  metrics: [
-                    { id: 'top', label: isEn ? 'Primary' : '主力引擎', value: '54%', detail: 'Claude Opus' },
-                    { id: 'deep', label: isEn ? 'Deep Effort' : '深度思考', value: '38%', detail: 'H/XH/MAX' },
-                    { id: 'handoff', label: isEn ? 'Multi-Model' : '多模接力', value: '22%', detail: '14 sessions' },
-                  ],
-                  insights: [
-                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Opus Leads Architecture' : 'Claude Opus 承担 54% 主力吞吐', detail: isEn ? 'Deep thinking concentrates in long sessions.' : '深度思考档集中于长会话攻坚。' },
-                  ],
-                  narrative: [isEn ? 'Claude Opus leads deep coding.' : 'Claude Opus 为主力编码模型。'],
-                  sparkline: [54, 31, 15],
-                  has_data: true,
-                  data: {
-                    default_sub_mode: 0,
-                    deep_thinking_share_pct: 38,
-                    has_other_trend_series: true,
-                    top_models: [
-                      { model: 'claude-opus-4-6', display_name: 'Claude Opus 4.6', short_name: 'Opus 4.6', share_pct: 54, requests: 640, tokens: 69000000, usd: 221.5 },
-                      { model: 'gemini-3-pro', display_name: 'Gemini 3 Pro', short_name: '3 Pro', share_pct: 31, requests: 480, tokens: 39000000, usd: 127.2 },
-                      { model: 'gemini-3-flash', display_name: 'Gemini 3 Flash', short_name: '3 Flash', share_pct: 15, requests: 360, tokens: 20000000, usd: 61.5 },
-                    ],
-                    trend_models: ['claude-opus-4-6', 'gemini-3-pro'],
-                    trend_model_labels: { 'claude-opus-4-6': 'Claude Opus 4.6', 'gemini-3-pro': 'Gemini 3 Pro' },
-                    trend_buckets: [
-                      { label: '2026-10', shares: { 'claude-opus-4-6': 44, 'gemini-3-pro': 41, __other__: 15 } },
-                      { label: '2026-11', shares: { 'claude-opus-4-6': 52, 'gemini-3-pro': 33, __other__: 15 } },
-                      { label: '2026-12', shares: { 'claude-opus-4-6': 58, 'gemini-3-pro': 29, __other__: 13 } },
-                    ],
-                    handoff_pairs: [
-                      { from_model: 'claude-opus-4-6', from_display_name: 'Claude Opus', to_model: 'gemini-3-flash', to_display_name: 'Gemini 3 Flash', count: 12 },
-                    ],
-                  },
-                },
-                cache_hit: {
-                  id: 'cache_hit',
-                  title: isEn ? 'Cache Hit' : '缓存效率',
-                  subtitle: isEn ? 'Prompt cache ratio' : '提示缓存命中率',
-                  headline_value: '82.4%',
-                  headline_unit: isEn ? 'Hit Rate' : '命中率',
-                  summary_line: isEn ? 'Saved ~$184' : '约省 $184',
-                  metrics: [
-                    { id: 'warm', label: isEn ? 'Warm Hit' : '热命中率', value: '86.1%', detail: '≥75%' },
-                    { id: 'reuse', label: isEn ? 'Write Reuse' : '读写回报', value: '6.8×', detail: 'Cache' },
-                    { id: 'gt200k', label: '>200K', value: '12%', detail: 'Prompt' },
-                  ],
-                  insights: [
-                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Healthy Context Reuse' : '长上下文缓存稳定高于 75% 基线', detail: isEn ? '82.4% of prompt tokens served from cache.' : '82.4% 的提示 Token 直接命中缓存。' },
-                  ],
-                  narrative: [isEn ? 'Strong context reuse.' : '长上下文复用良好。'],
-                  sparkline: [76, 80.5, 84.2, 82.4],
-                  has_data: true,
-                  data: {
-                    overall_hit_rate_pct: 82.4,
-                    cached_share_pct: 82.4,
-                    write_share_pct: 9.2,
-                    uncached_share_pct: 8.4,
-                    buckets: [
-                      { label: '2026-11', hit_rate_pct: 76, cached_tokens: 18000000 },
-                      { label: '2026-12', hit_rate_pct: 82.4, cached_tokens: 24000000 },
-                    ],
-                    by_model: [
-                      { display_name: 'Claude Opus', hit_rate_pct: 85.1, write_share_pct: 8.4, cached_tokens: 21000000, requests: 640 },
-                      { display_name: 'Gemini 3 Pro', hit_rate_pct: 78.2, write_share_pct: 10.1, cached_tokens: 14000000, requests: 480 },
-                    ],
-                    prompt_size_buckets: [
-                      { id: 'le_32k', requests: 420, share_pct: 28.4, tokens: 8000000 },
-                      { id: '32k_100k', requests: 610, share_pct: 41.2, tokens: 38000000 },
-                      { id: '100k_200k', requests: 290, share_pct: 19.6, tokens: 44000000 },
-                      { id: 'gt_200k', requests: 160, share_pct: 10.8, tokens: 38000000 },
-                    ],
-                  },
-                },
-                coding_rhythm: {
-                  id: 'coding_rhythm',
-                  title: isEn ? 'Coding Rhythm' : '编码节律',
-                  subtitle: isEn ? 'Peak hour' : '高频时段',
-                  headline_value: '22:00',
-                  headline_unit: isEn ? 'Peak' : '峰值',
-                  badge: isEn ? 'Evening Flow' : '晚间心流',
-                  summary_line: isEn ? '42 active days · 14d streak' : '活跃 42 天 · 最长连击 14 天',
-                  metrics: [
-                    { id: 'streak', label: isEn ? 'Streak' : '最长连击', value: isEn ? '14d' : '14 天', detail: '11-18 ~ 12-01' },
-                    { id: 'split', label: isEn ? 'Weekday' : '工作日', value: '74%', detail: '26%' },
-                    { id: 'night', label: isEn ? 'Late Night' : '深夜时刻', value: '01:40', detail: '11-24' },
-                  ],
-                  insights: [
-                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Golden Flow 21:00–23:59' : '黄金心流集中在 21:00–23:59', detail: isEn ? 'Weekday intensity dominates at 74%.' : '工作日占比 74%，最长连击 14 天。' },
-                  ],
-                  narrative: [isEn ? 'Evening focus window.' : '晚间集中编码。'],
-                  sparkline: [2, 8, 16, 38, 20],
-                  has_data: true,
-                  data: {
-                    peak_hour: 22,
-                    weekday_share_pct: 74,
-                    weekend_share_pct: 26,
-                    hourly_requests: [0, 0, 0, 0, 0, 0, 0, 2, 5, 12, 18, 16, 10, 14, 20, 22, 19, 15, 12, 18, 28, 34, 42, 21],
-                    heatmap_requests: [heatmapRow, heatmapRow, heatmapRow, heatmapRow, heatmapRow, heatmapRow, heatmapRow],
-                    daily: [
-                      { date: '2026-12-01', requests: 42, tokens: 3200000 },
-                      { date: '2026-12-02', requests: 28, tokens: 2100000 },
-                      { date: '2026-12-04', requests: 65, tokens: 5600000 },
-                    ],
-                  },
-                },
-                token_velocity: {
-                  id: 'token_velocity',
-                  title: isEn ? 'Token Velocity' : '生成速度',
-                  subtitle: isEn ? 'Weighted output speed' : '加权输出速率',
-                  headline_value: '148.6',
-                  headline_unit: 'tok/s',
-                  summary_line: isEn ? 'Median TTFT 1.42s · P90 3.10s' : '中位首字 1.42s · P90 3.10s',
-                  metrics: [
-                    { id: 'tps', label: isEn ? 'Avg Speed' : '加权速率', value: '148.6', detail: 'tok/s' },
-                    { id: 'ttft', label: isEn ? 'Median TTFT' : '中位首字', value: '1.42s', detail: 'P90 3.10s' },
-                    { id: 'stream', label: isEn ? 'Streaming' : '流式时长', value: '2.4h', detail: '90d' },
-                  ],
-                  insights: [
-                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Responsive Streaming' : '输出速率流畅，思考延迟税 +0.8s', detail: isEn ? 'Deep thinking adds 0.8s median TTFT.' : '深度思考档中位首字仅增加 0.8 秒。' },
-                  ],
-                  narrative: [isEn ? 'Smooth token streaming.' : '近期输出流畅。'],
-                  sparkline: [128, 142, 156, 148.6],
-                  has_data: true,
-                  data: {
-                    avg_tps: 148.6,
-                    median_ttft_sec: 1.42,
-                    p90_ttft_sec: 3.1,
-                    buckets: [
-                      { label: '2026-11', avg_tps: 132.4, median_ttft_sec: 1.55, p90_ttft_sec: 3.4 },
-                      { label: '2026-12', avg_tps: 148.6, median_ttft_sec: 1.42, p90_ttft_sec: 3.1 },
-                    ],
-                    by_model: [
-                      { display_name: 'Gemini 3 Flash', short_name: '3 Flash', avg_tps: 214.0, median_ttft_sec: 0.92, p90_ttft_sec: 1.8 },
-                      { display_name: 'Claude Opus', short_name: 'Opus 4.6', avg_tps: 118.4, median_ttft_sec: 1.85, p90_ttft_sec: 3.6 },
-                    ],
-                    by_effort: [
-                      { group: 'standard', requests: 920, avg_tps: 162.0, median_ttft_sec: 1.15, p90_ttft_sec: 2.3 },
-                      { group: 'deep', requests: 560, avg_tps: 128.5, median_ttft_sec: 1.95, p90_ttft_sec: 4.1 },
-                    ],
-                  },
-                },
-                session_depth: {
-                  id: 'session_depth',
-                  title: isEn ? 'Session Depth' : '会话深度',
-                  subtitle: isEn ? 'Steps per session' : '单会话推理步数',
-                  headline_value: '18.4',
-                  headline_unit: isEn ? 'steps' : '步/会话',
-                  badge: 'SSH 26%',
-                  summary_line: isEn ? 'Max 96 steps · P90 42 steps' : '最长 96 步 · P90 42 步',
-                  metrics: [
-                    { id: 'med', label: isEn ? 'Median' : '中位步数', value: isEn ? '14 steps' : '14 步', detail: 'P90 42' },
-                    { id: 'max', label: isEn ? 'Deepest' : '最长战役', value: isEn ? '96 steps' : '96 步', detail: 'Claude Opus' },
-                    { id: 'ssh', label: 'SSH', value: '26%', detail: 'dev-box' },
-                  ],
-                  insights: [
-                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Deep Multi-Step Threads' : '偏好多步长线攻坚', detail: isEn ? '36% of sessions exceed 20 reasoning steps.' : '36% 会话超过 20 步推理。' },
-                  ],
-                  narrative: [isEn ? 'Deep engineering sessions.' : '偏向多轮深度开发。'],
-                  sparkline: [18, 46, 28, 8],
-                  has_data: true,
-                  data: {
-                    median_turns: 14,
-                    p90_turns: 42,
-                    distribution: [
-                      { id: 'short', label: isEn ? 'Quick' : '短问', range_label: '1–5', sessions: 18, share_pct: 18 },
-                      { id: 'medium', label: isEn ? 'Standard' : '常规', range_label: '6–20', sessions: 46, share_pct: 46 },
-                      { id: 'long', label: isEn ? 'Deep' : '长线', range_label: '21–60', sessions: 28, share_pct: 28 },
-                      { id: 'deep', label: isEn ? 'Marathon' : '深潜', range_label: '61+', sessions: 8, share_pct: 8 },
-                    ],
-                    by_model: [
-                      { display_name: 'Claude Opus', sessions: 42, avg_turns: 24.5, median_turns: 19, p90_turns: 48, deep_share_pct: 45 },
-                      { display_name: 'Gemini 3 Pro', sessions: 31, avg_turns: 13.2, median_turns: 10, p90_turns: 28, deep_share_pct: 22 },
-                    ],
-                    environment_share: { has_ssh: true, local_share_pct: 74, ssh_share_pct: 26 },
-                  },
-                },
-                dev_profile: {
-                  id: 'dev_profile',
-                  title: isEn ? 'Dev Profile' : '开发画像',
-                  subtitle: isEn ? 'Local signature' : '本机特征画像',
-                  headline_value: isEn ? 'Night Architect' : '深夜架构师',
-                  headline_unit: '',
-                  badge: isEn ? '42 active days' : '42 活跃日',
-                  summary_line: isEn ? 'Deep focus · High cache' : '深度长会话 · 高缓存',
-                  insights: [
-                    { id: 'key_takeaway', kind: 'highlight', title: isEn ? 'Orthogonal Balance' : '高复用与深夜深潜双核驱动', detail: isEn ? 'Driven by 82.4% cache reuse and deep evening sessions.' : '由 82.4% 高缓存复用与晚间深度攻坚共同塑造。' },
-                  ],
-                  narrative: [isEn ? 'Late-evening deep dives.' : '晚间攻坚并善用缓存。'],
-                  sparkline: [82, 74, 91, 68],
-                  has_data: true,
-                  data: {
-                    status: 'ready',
-                    archetype_tagline: isEn ? 'Late-night deep architecture with disciplined context reuse.' : '擅长晚间深度攻坚与高复用长上下文协作。',
-                    modifiers: [
-                      { id: 'night_owl', label: isEn ? 'Night Owl' : '夜航选手', detail: '22:00' },
-                      { id: 'high_cache', label: isEn ? 'Cache Master' : '缓存达人', detail: '82.4%' },
-                    ],
-                    traits: isEn ? ['Night Owl', 'Cache Master'] : ['夜航选手', '缓存达人'],
-                    dimensions: [
-                      { id: 'cache_reuse', label: isEn ? 'Cache Reuse' : '上下文复用', axis_short_label: isEn ? 'Cache' : '复用', score_pct: 84, value_label: '82.4%', detail: '≥75%' },
-                      { id: 'deep_thinking', label: isEn ? 'Deep Thinking' : '深度思考', axis_short_label: isEn ? 'Thinking' : '思考', score_pct: 76, value_label: '38%', detail: 'H/XH/MAX' },
-                      { id: 'session_depth', label: isEn ? 'Session Depth' : '长线攻坚', axis_short_label: isEn ? 'Depth' : '深潜', score_pct: 81, value_label: '18.4', detail: 'P90 42' },
-                      { id: 'model_agility', label: isEn ? 'Model Agility' : '多模广度', axis_short_label: isEn ? 'Models' : '多模', score_pct: 68, value_label: '4', detail: 'Multi-model' },
-                      { id: 'cadence_stability', label: isEn ? 'Cadence' : '节律稳定', axis_short_label: isEn ? 'Cadence' : '节律', score_pct: 74, value_label: '42d', detail: '14d streak' },
-                    ],
-                    highlights: [
-                      { id: 'streak', label: isEn ? 'Longest Streak' : '最长连击', value: isEn ? '14 days' : '14 天', detail: '2026-11-18 ~ 12-01' },
-                      { id: 'peak', label: isEn ? 'Peak Day' : '单日巅峰', value: '5.6M', detail: '2026-12-04' },
-                      { id: 'deepest', label: isEn ? 'Deepest Dive' : '最长深潜', value: isEn ? '96 steps' : '96 步', detail: 'Claude Opus' },
-                    ],
-                  },
-                },
-              },
-            },
-          };
-        }
-        case 'annual_report': {
-          const isEn = state.uiConfig?.appLanguage === 'en';
-          return {
-            ok: true,
-            report: {
-              has_data: true,
-              available_years: [2026, 2025],
-              slides: [
-                { id: 'cover', eyebrow: '01 / 06', title: isEn ? 'Your 2026' : '你的 2026', headline_value: '128.0M', headline_unit: 'Tokens', caption: '2026-09-10 – ' + todayIso, bullets: [isEn ? '1,480 calls' : '1,480 次调用'], data: {} },
-                { id: 'model_journey', eyebrow: '02 / 06', title: isEn ? 'Your Core Engine & Stack' : '最默契的主力与演进', headline_value: 'Claude Opus', headline_unit: '54%', caption: isEn ? 'Model share & evolution' : '本命引擎与时代演变', bullets: [], data: { top_models: [{ display_name: 'Claude Opus', share_pct: 54 }, { display_name: 'Gemini Pro', share_pct: 31 }], months: [{ month: '2026-10', display_name: 'Gemini Pro', share_pct: 52, month_tokens: 40_000_000, intensity_pct: 80 }, { month: '2026-11', display_name: 'Claude Opus', share_pct: 60, month_tokens: 50_000_000, intensity_pct: 100 }] } },
-                { id: 'compute_alchemy', eyebrow: '03 / 06', title: isEn ? 'The Compound Power of Cache' : '上下文复用的复利奇迹', headline_value: '$410.25', headline_unit: '82.4%', caption: isEn ? 'Monthly spend & cache savings' : '月度算力与缓存节省', bullets: [], data: { monthly: [{ month: '2026-10', usd: 120, cache_saved_usd: 220 }, { month: '2026-11', usd: 180, cache_saved_usd: 340 }, { month: '2026-12', usd: 110.25, cache_saved_usd: 195 }] } },
-                { id: 'rhythm_and_depth', eyebrow: '04 / 06', title: isEn ? 'When Flow Runs Deep' : '心流节律与最深一役', headline_value: '22:00', headline_unit: isEn ? '96 steps' : '96 步', caption: isEn ? 'Hourly activity & deep threads' : '24 小时生物钟与深潜战役', bullets: [], data: { hourly_requests: [0,0,0,0,0,0,0,2,5,12,18,16,10,14,20,22,19,15,12,18,28,34,42,21] } },
-                { id: 'memorable_moments', eyebrow: '05 / 06', title: isEn ? 'Timestamps Worth Keeping' : '值得铭记的时间坐标', headline_value: '2026-10-18', headline_unit: '130.3M', caption: isEn ? 'Three real moments' : '三帧真实瞬间', bullets: [], data: {} },
-                { id: 'dev_profile', eyebrow: '06 / 06', title: isEn ? 'Developer Passport' : '年度开发者档案', headline_value: isEn ? 'Midnight Architect' : '午夜星轨建筑师', headline_unit: '2026', caption: 'GravityBox', bullets: [], data: { traits: isEn ? ['Night Owl', 'Cache Master'] : ['夜航选手', '缓存达人'] } },
-              ],
-            },
-          };
-        }
-        case 'insights_poster_svg': {
-          const isLong = payload.kind === 'annual_long';
-          const h = isLong ? 2400 : 1440;
-          const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="' + h + '" viewBox="0 0 1080 ' + h + '"><rect width="1080" height="' + h + '" fill="#111214"/><text x="68" y="120" fill="#F4F0E8" font-size="48">GravityBox</text></svg>';
-          if (isLong) {
-            return { ok: true, width: 1080, height: h, svg, suggestedFilename: 'GravityBox-Replay-2026-long.png' };
-          }
-          const pages = Array.from({ length: 6 }, () => ({ width: 1080, height: 1440, svg }));
-          return { ok: true, width: 1080, height: 1440, svg, pages, suggestedFilename: 'GravityBox-Replay-2026.png' };
-        }
-        case 'maintenance_scan':
-          return buildMaintenanceScan();
-        case 'maintenance_preflight':
-        case 'account_switch_preflight':
-          return { ok: true, state: 'safe', running: false, appRunning: false, uiRunning: false, stableRunning: false, insidersRunning: false, detachedDaemonCount: 0, safe: true };
-        case 'proxy_get':
-          return { ok: true, proxy: { ...state.proxy }, ...state.proxy };
-        case 'proxy_set': {
-          const nextMode = payload.mode || 'off';
-          const nextManual = payload.manualUrl || '';
-          const nextEffective = nextMode === 'manual' ? (nextManual || null) : null;
-          const isMismatch = nextEffective === 'http://127.0.0.1:10808';
-          state.proxy = {
-            mode: nextMode,
-            manualUrl: nextManual,
-            effectiveUrl: nextEffective,
-            source: nextMode,
-            runningState: nextMode === 'off' ? undefined : (isMismatch ? 'mismatch' : 'matched'),
-            runningActualUrl: nextMode === 'off' ? null : (isMismatch ? 'http://127.0.0.1:7890' : nextEffective),
-          };
-          return { ok: true, proxy: { ...state.proxy }, ...state.proxy };
-        }
-        case 'dictionary_sync_status':
-          return { ok: true, status: { ...state.dictionarySync } };
-        case 'dictionary_sync_set':
-          state.dictionarySync.autoSyncEnabled = Boolean(payload.enabled);
-          return { ok: true, status: { ...state.dictionarySync } };
-        case 'dictionary_sync_check':
-          state.dictionarySync.lastCheckAt = Math.floor(Date.now() / 1000);
-          state.dictionarySync.lastCheckSuccess = true;
-          state.dictionarySync.lastSyncError = null;
-          return {
-            ok: true,
-            synced: true,
-            upToDateWithBuiltin: true,
-            active: Boolean(state.dictionarySync.active),
-            entryCount: state.dictionarySync.entryCount,
-            builtinAntigravityVersion: state.dictionarySync.builtinAntigravityVersion,
-            latestAntigravityVersion: state.dictionarySync.latestAntigravityVersion,
-            status: { ...state.dictionarySync },
-          };
-        case 'dictionary_sync_clear':
-          state.dictionarySync.active = false;
-          return {
-            ok: true,
-            restored: true,
-            entryCount: state.dictionarySync.entryCount,
-            builtinAntigravityVersion: state.dictionarySync.builtinAntigravityVersion,
-            status: { ...state.dictionarySync },
-          };
-        case 'api_pricing_get':
-        case 'pricing_sync_check':
-          return buildPricingPayload();
-        case 'pricing_sync_set':
-          state.pricingAutoSync = Boolean(payload.enabled);
-          return { ok: true };
-        case 'release_update_check':
-          if (state.releaseUpdateReply) return state.releaseUpdateReply;
-          return {
-            ok: true,
-            currentVersion: SEED.version,
-            latestVersion: SEED.version,
-            hasUpdate: false,
-            releaseUrl: 'https://github.com/Enzoo404/gravitybox/releases/tag/v' + SEED.version,
-            publishedAt: '2026-11-28T00:00:00Z',
-          };
-        case 'release_update_download_start':
-          state.updateDownloadState = state.nextUpdateDownloadState || {
-            phase: 'downloading',
-            version: payload.version || '9.9.9',
-            tagName: payload.tagName || 'v9.9.9',
-            downloadedBytes: 12 * 1024 * 1024,
-            totalBytes: 25 * 1024 * 1024,
-            percent: 48,
-            silent: Boolean(payload.silent),
-            cached: false,
-            error: null,
-            errorCode: null,
-          };
-          return { ok: true, state: state.updateDownloadState };
-        case 'release_update_download_status':
-          return {
-            ok: true,
-            state: state.updateDownloadState || {
-              phase: 'idle',
-              version: null,
-              tagName: null,
-              downloadedBytes: 0,
-              totalBytes: null,
-              percent: null,
-              silent: false,
-              cached: false,
-              error: null,
-              errorCode: null,
-            },
-          };
-        case 'release_update_download_cancel':
-          state.updateDownloadState = {
-            ...(state.updateDownloadState || {}),
-            phase: 'cancelled',
-            silent: false,
-          };
-          return { ok: true, state: state.updateDownloadState };
-        case 'language_set':
-          state.uiConfig.appLanguage = payload.language || 'system';
-          return { ok: true };
-        case 'hud_set':
-          state.uiConfig.hudEnabled = Boolean(payload.enabled);
-          return { ok: true };
-        case 'privacy_mask_set':
-          state.uiConfig.privacyMaskAccounts = Boolean(payload.enabled);
-          return { ok: true, privacyMaskAccounts: Boolean(payload.enabled) };
-        case 'task_list':
-          return { ok: true, tasks: [] };
-        case 'account_save_current':
-        case 'account_export_backup':
-        case 'account_switch':
-        case 'account_switch_rollback':
-        case 'account_rename':
-        case 'account_delete':
-        case 'account_reorder':
-        case 'auto_switch_set':
-        case 'pause':
-        case 'resume':
-        case 'translation_set':
-          if (state.backendOverrides && Object.prototype.hasOwnProperty.call(state.backendOverrides, command)) {
-            const override = state.backendOverrides[command];
-            delete state.backendOverrides[command];
-            return typeof override === 'function' ? override(payload) : override;
-          }
-          return { ok: true };
-        case 'account_switch_preflight':
-          if (state.backendOverrides && Object.prototype.hasOwnProperty.call(state.backendOverrides, command)) {
-            const override = state.backendOverrides[command];
-            delete state.backendOverrides[command];
-            return typeof override === 'function' ? override(payload) : override;
-          }
-          return {
-            ok: true,
-            uiRunning: false,
-            insidersRunning: false,
-            detachedDaemonCount: 0,
-            detachedDaemonKinds: [],
-            detachedDaemonPids: [],
-          };
-        case 'quota_refresh_start':
-        case 'quota_refresh_all':
-        case 'quota_refresh':
-        case 'remote_quota_refresh':
-          if (state.failNextQuotaRefresh) {
-            const msg = typeof state.failNextQuotaRefresh === 'string' ? state.failNextQuotaRefresh : 'Simulated quota refresh error';
-            state.failNextQuotaRefresh = false;
-            throw new Error(msg);
-          }
-          return { ok: true, refreshed: true };
-        default:
-          throw new Error('Unregistered mock backend command: ' + String(command));
-      }
-    };
-
-    let nextCbId = 1;
-    const callbacks = new Map();
-    const listeners = new Map();
-
-    window.__GB_SMOKE_STATE__ = state;
-    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
-      unregisterListener(event, eventId) {
-        const set = listeners.get(event);
-        if (set) set.delete(eventId);
-      },
-    };
-    window.__TAURI_INTERNALS__ = {
-      transformCallback(callback, once = false) {
-        const id = nextCbId++;
-        callbacks.set(id, { callback, once });
-        return id;
-      },
-      unregisterCallback(id) {
-        callbacks.delete(id);
-      },
-      convertFileSrc(filePath, protocol = 'asset') {
-        return protocol + '://localhost/' + encodeURIComponent(String(filePath || ''));
-      },
-      async invoke(cmd, args = {}) {
-        state.tauriCalls.push(cmd);
-        switch (cmd) {
-          case 'plugin:event|listen': {
-            const id = nextCbId++;
-            if (!listeners.has(args.event)) listeners.set(args.event, new Set());
-            listeners.get(args.event).add(id);
-            return id;
-          }
-          case 'plugin:event|unlisten':
-            return null;
-          case 'backend_request':
-            return handleBackendRequest(args.payload);
-          case 'load_ui_config':
-            return { ...state.uiConfig };
-          case 'save_ui_config':
-            state.uiConfig = { ...state.uiConfig, ...(args.config || {}) };
-            return { ...state.uiConfig };
-          case 'broadcast_privacy_mask':
-            return null;
-          case 'get_app_info':
-            return {
-              version: SEED.version,
-              stateDir: 'C:\\\\Users\\\\demo\\\\AppData\\\\Roaming\\\\GravityBox',
-              pipeName: '\\\\\\\\.\\\\pipe\\\\gravitybox-0123456789abcdef-fedcba9876543210',
-              osLabel: 'Windows 11 x86_64 (Smoke Mock)',
-              installMode: state.installMode || 'nsis',
-              installDir: (state.installMode || 'nsis') === 'nsis'
-                ? 'C:\\\\Users\\\\demo\\\\AppData\\\\Local\\\\Programs\\\\GravityBox'
-                : null,
-              antigravity: {
-                installDir: 'C:\\\\Users\\\\demo\\\\AppData\\\\Local\\\\Programs\\\\Antigravity',
-                exePath: 'C:\\\\Users\\\\demo\\\\AppData\\\\Local\\\\Programs\\\\Antigravity\\\\Antigravity.exe',
-                installed: true,
-                version: '2.38.0',
-                running: true,
-                debugPortReady: true,
-              },
-            };
-          case 'consume_post_update_notice':
-            return state.postUpdateNotice || null;
-          case 'install_windows_update':
-            state.installedUpdateVersions = state.installedUpdateVersions || [];
-            state.installedUpdateVersions.push(args?.version || '');
-            if (state.holdInstallPending) {
-              return await new Promise((resolve, reject) => {
-                state.releasePendingInstall = resolve;
-                state.rejectPendingInstall = reject;
-              });
-            }
-            return null;
-          case 'get_autostart':
-            return state.autostart;
-          case 'set_autostart':
-            state.autostart = Boolean(args.enabled);
-            return null;
-          case 'get_antigravity_running':
-            return true;
-          case 'set_window_dark_mode':
-            state.darkMode = Boolean(args.isDark);
-            return null;
-          case 'sync_tray_language':
-            state.trayEnglish = Boolean(args.isEnglish);
-            return null;
-          case 'set_tray_autohide_suppressed':
-          case 'show_main_window':
-          case 'hide_tray_window_cmd':
-          case 'open_external_url':
-          case 'open_folder':
-          case 'reveal_in_explorer':
-          case 'open_recycle_bin':
-          case 'restart_backend':
-          case 'launch_antigravity_cmd':
-          case 'save_json_file':
-          case 'save_csv_file':
-          case 'save_binary_file':
-          case 'quit_app':
-            return null;
-          case 'plugin:dialog|save':
-            return state.nextSaveDialogPath || null;
-          case 'safe_relaunch_antigravity_cmd':
-            return { ok: true, debugPortReady: true, needsBackgroundExitConfirmation: false, reason: 'ready', message: 'Ready' };
-          case 'quit_antigravity_and_wait_cmd':
-            return { closed: true, reason: 'clean_exit' };
-          default:
-            return null;
-        }
-      },
-    };
-  })();`;
-}
-
-export class MinimalCDP {
-  constructor(wsUrl) {
-    this.wsUrl = wsUrl;
-    this.seq = 0;
-    this.pending = new Map();
-    this.listeners = new Map();
-    this.ws = null;
-  }
-  on(method, fn) {
-    if (!this.listeners.has(method)) this.listeners.set(method, []);
-    this.listeners.get(method).push(fn);
-  }
-  async connect() {
-    const ws = new WebSocket(this.wsUrl);
-    this.ws = ws;
-    await new Promise((resolveOpen, rejectOpen) => {
-      const timer = setTimeout(() => rejectOpen(new Error('CDP connect timeout')), 8000);
-      ws.addEventListener('open', () => { clearTimeout(timer); resolveOpen(); }, { once: true });
-      ws.addEventListener('error', () => { clearTimeout(timer); rejectOpen(new Error('CDP connect failed')); }, { once: true });
-    });
-    ws.addEventListener('message', (ev) => {
-      let msg;
-      try { msg = JSON.parse(String(ev.data)); } catch { return; }
-      if (typeof msg.id === 'number') {
-        const waiter = this.pending.get(msg.id);
-        if (!waiter) return;
-        this.pending.delete(msg.id);
-        clearTimeout(waiter.timer);
-        if (msg.error) waiter.reject(new Error(`CDP ${waiter.method} error: ${msg.error.message || msg.error.code}`));
-        else waiter.resolve(msg.result ?? {});
-      } else if (msg.method) {
-        for (const fn of this.listeners.get(msg.method) ?? []) fn(msg.params ?? {});
-      }
-    });
-  }
-  send(method, params = {}) {
-    const id = ++this.seq;
-    return new Promise((resolveCmd, rejectCmd) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        rejectCmd(new Error(`CDP timeout: ${method}`));
-      }, 15000);
-      this.pending.set(id, { method, resolve: resolveCmd, reject: rejectCmd, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  async evaluate(expression) {
-    const res = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-    if (res.exceptionDetails) {
-      const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Evaluation failed';
-      throw new Error(`Page eval exception: ${desc}`);
-    }
-    return res.result?.value;
-  }
-  close() {
-    for (const waiter of this.pending.values()) {
-      clearTimeout(waiter.timer);
-      waiter.reject(new Error('CDP closed'));
-    }
-    this.pending.clear();
-    try { this.ws?.close(); } catch {}
-  }
-}
+import { buildTauriMockInitScript } from './lib/mock-ipc.mjs';
+import { MinimalCDP } from './lib/cdp-client.mjs';
+export { buildTauriMockInitScript, MinimalCDP };
 
 async function waitUntil(fn, timeoutMs = 10000, label = 'condition') {
   const deadline = Date.now() + timeoutMs;
@@ -1709,7 +189,7 @@ async function waitUntil(fn, timeoutMs = 10000, label = 'condition') {
   throw new Error(`等待超时 [${label}]${lastErr ? ': ' + lastErr.message : ''}`);
 }
 
-export function startDistServer({ preview = false, version = '1.4.0' } = {}) {
+export function startDistServer({ preview = false, version = '1.4.5' } = {}) {
   const mockScript = preview ? buildTauriMockInitScript({ version }) : null;
   return new Promise((resolveSrv, rejectSrv) => {
     const server = createServer(async (req, res) => {
@@ -1787,7 +267,7 @@ async function assertViewHealthy(cdp, label, errors) {
 
 async function runSmoke({ screenshotDir = null } = {}) {
   const pkg = JSON.parse(await readFile(join(appRoot, 'package.json'), 'utf8'));
-  const version = pkg.version || '1.4.0';
+  const version = pkg.version || '1.4.5';
   if (!existsSync(join(distDir, 'index.html'))) {
     throw new Error(`未找到生产前端构建产物：${join(distDir, 'index.html')}，请先运行 npm --prefix windows/app run build`);
   }
@@ -1821,6 +301,8 @@ async function runSmoke({ screenshotDir = null } = {}) {
       [
         '--headless=new',
         '--disable-gpu',
+        '--use-mock-keychain',
+        '--password-store=basic',
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-background-networking',
@@ -1929,12 +411,12 @@ async function runSmoke({ screenshotDir = null } = {}) {
         const pills = Array.from(document.querySelectorAll('.gb-pill-truncate'));
         const missingEllipsis = pills.filter((p) => !p.querySelector('.gb-ellipsis-text')).length;
         return {
-          hasFriendlyModel: text.includes('Gemini 3 Pro') && !text.includes('gemini-3-pro-high'),
+          hasFriendlyModel: text.includes('Gemini Neon') && !text.includes('gemini-4-neon-high'),
           pillCount: pills.length,
           missingEllipsis,
         };
       })()`);
-      assert.equal(accountsCheck.hasFriendlyModel, true, '账号页备用推荐应展示友好模型名（Gemini 3 Pro），不应暴露原始 slug');
+      assert.equal(accountsCheck.hasFriendlyModel, true, '账号页备用推荐应展示友好模型名（Gemini Neon），不应暴露原始 slug');
       assert.ok(accountsCheck.pillCount > 0, '账号页应存在 .gb-pill-truncate 胶囊以验证省略结构');
       assert.equal(accountsCheck.missingEllipsis, 0, `存在 ${accountsCheck.missingEllipsis} 个 .gb-pill-truncate 缺少 .gb-ellipsis-text 子节点`);
       await captureShot(main, screenshotDir, '02-accounts-light.png');
@@ -2049,7 +531,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
 
     await runCheck('主窗口-用量页、1.3.0 按思考档切换、自定义日历与明细/定价弹窗', async () => {
       await main.evaluate(`document.querySelectorAll('.gb-nav-item')[2]?.click()`);
-      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('81.2') && document.body.innerText.includes('Claude Sonnet 4.6')`), 8000, 'usage loaded');
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('81.2') && document.body.innerText.includes('Claude Sonnet 5.5')`), 8000, 'usage loaded');
       await assertViewHealthy(main, '用量页-按模型', mainErrors);
       await captureShot(main, screenshotDir, '04-usage-model.png');
 
@@ -2233,7 +715,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
         return true;
       })()`);
       assert.equal(openedLog, true, '用量页未找到请求明细按钮');
-      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('.gb-modal-overlay')) && document.body.innerText.includes('gemini-3.1-pro-high')`), 5000, 'usage log modal');
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('.gb-modal-overlay')) && document.body.innerText.includes('Gemini Neon') && Boolean(document.querySelector('.gb-modal-overlay [title="gemini-4-neon-high"]'))`), 5000, 'usage log modal');
       await assertViewHealthy(main, '请求明细弹窗', mainErrors);
       const openedLogExport = await main.evaluate(`(() => {
         const btn = Array.from(document.querySelectorAll('.gb-modal-overlay button')).find(b => b.getAttribute('aria-haspopup') === 'menu');
@@ -2506,13 +988,13 @@ async function runSmoke({ screenshotDir = null } = {}) {
       assert.ok(/读取失败|Read failed/.test(uncachedErrText) && uncachedErrText.includes('Simulated scoped read error'), `无缓存 scoped 报错应显示 read_failed: ${uncachedErrText}`);
       assert.equal(/保留上次结果|showing previous|showing snapshot/i.test(uncachedErrText), false, `无缓存 scoped 报错不得误报「保留上次结果」: ${uncachedErrText}`);
       await main.evaluate(`document.querySelector('[data-testid="win-usage-read-error-retry-btn"]')?.click()`);
-      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-read-error-banner"]') && document.body.innerText.includes('Claude Sonnet 4.6')`), 5000, 'scoped read error recovered on retry');
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-read-error-banner"]') && document.body.innerText.includes('Claude Sonnet 5.5')`), 5000, 'scoped read error recovered on retry');
       await main.evaluate(`window.__GB_SMOKE_STATE__.failNextScopedUsage = 'Second scoped failure'; document.querySelector('[data-testid="win-usage-refresh-btn"]')?.click();`);
       await waitUntil(async () => main.evaluate(`(document.querySelector('[data-testid="win-usage-read-error-banner"]')?.innerText || '').includes('Second scoped failure')`), 5000, 'cached scoped refresh error banner');
       const cachedErrText = await main.evaluate(`document.querySelector('[data-testid="win-usage-read-error-banner"]')?.innerText || ''`);
       assert.ok(/保留上次结果|showing (previous|snapshot)/i.test(cachedErrText), `已有该查询缓存后二次刷新失败应提示保留上次结果: ${cachedErrText}`);
       await main.evaluate(`document.querySelector('[data-testid="win-usage-read-error-retry-btn"]')?.click()`);
-      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-read-error-banner"]') && document.body.innerText.includes('Claude Sonnet 4.6')`), 5000, 'second scoped read error recovered');
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-read-error-banner"]') && document.body.innerText.includes('Claude Sonnet 5.5')`), 5000, 'second scoped read error recovered');
       // Restore account & environment cleanly back to all
       await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-trigger"]')?.click()`);
       await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-env-all"]'))`), 5000, 'restore env all');
@@ -2558,6 +1040,10 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await waitUntil(async () => main.evaluate(`Boolean(document.getElementById('gb-insight-detail-title')) && Boolean(document.querySelector('[data-testid="insight-detail-takeaway"]')) && Boolean(document.querySelector('[data-testid="dev-profile-highlights"]'))`), 5000, 'dev_profile detail takeaway & highlights');
       const hasLegacyHighlightsHeading = await main.evaluate(`document.body.innerText.includes('本地高光战绩')`);
       assert.equal(hasLegacyHighlightsHeading, false, '开发画像展开卡片不应再显示多余的「本地高光战绩」标题行');
+      // Verify unified single Share menu on InsightDetailModal (Copy Image / Save Image, zero PDF)
+      await main.evaluate(`document.querySelector('[data-testid="insight-detail-share-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`document.querySelectorAll('[role="menuitem"]').length === 2 && Boolean(document.querySelector('[data-testid="insight-detail-copy-image"]')) && Boolean(document.querySelector('[data-testid="insight-detail-save-png"]'))`), 5000, 'insight detail share menu has 2 PNG items without PDF');
+      await main.evaluate(`document.querySelector('[data-testid="insight-detail-share-btn"]')?.click()`);
       await assertViewHealthy(main, '洞察详情弹窗-开发画像', mainErrors);
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
       await waitUntil(async () => main.evaluate(`!document.getElementById('gb-insight-detail-title')`), 5000, 'dev_profile detail closed');
@@ -2575,75 +1061,48 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
       await waitUntil(async () => main.evaluate(`!document.getElementById('gb-insight-detail-title')`), 5000, 'session_depth detail closed');
 
-      // Verify 1.4.0 hides all annual report entries on InsightsPage, then test standalone #annual gallery directly
-      const annualEntryCounts = await main.evaluate(`({
-        btn: document.querySelectorAll('[data-testid="insights-annual-report-btn"]').length,
-        card: document.querySelectorAll('[data-testid="insights-year-end-card"]').length,
-      })`);
-      assert.deepEqual(annualEntryCounts, { btn: 0, card: 0 }, '1.4.0 洞察页不应渲染任何年度回顾入口按钮或季节横幅卡片');
-
-      const { cdp: annualCdp, errors: annualErrors, targetId: annualTargetId } = await openMockedPage({
-        hash: '?year=2026&years=2026,2025&accountId=all&environmentId=all#annual',
-        width: 540,
-        height: 780,
-        initialTheme: 'light',
-        initialLanguage: 'zh-Hans',
-      });
-      await waitUntil(async () => annualCdp.evaluate(`Boolean(document.querySelector('[data-testid="annual-report-modal"]')) && Boolean(document.querySelector('[data-testid="annual-next-btn"]')) && Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg')) && document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '0'`), 5000, 'annual standalone window opened slide 0');
-      const noRedundantChrome = await annualCdp.evaluate(`!document.body.innerText.includes('← 上一页') && !document.body.innerText.includes('下一页 →') && !document.querySelector('[data-testid="annual-slide-counter"]') && !document.querySelector('[data-testid="annual-finale-bar"]')`);
-      assert.equal(noRedundantChrome, true, '年度回顾精简顶栏不应包含文字箭头、页码计数器或遮挡底栏的末页悬浮条');
-      await annualCdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
-      await waitUntil(async () => annualCdp.evaluate(`document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '1'`), 5000, 'annual report stepped to slide 1');
-      // Open Edit popover (Theme + Language + Hide Cost Switch + Apply Nickname, pure 3:4 stage + 7th long-scroll slide) & layered Esc
-      await annualCdp.evaluate(`document.querySelector('[data-testid="annual-style-btn"]')?.click()`);
-      await waitUntil(async () => annualCdp.evaluate(`Boolean(document.querySelector('[data-testid="annual-style-popover"]'))`), 5000, 'annual style popover opened');
-      const hasV60Controls = await annualCdp.evaluate(`!document.querySelector('[data-testid="annual-aspect-3-4"]') && !document.querySelector('[data-testid="annual-poster-aspect-segment"]') && Boolean(document.querySelector('[data-testid="annual-hide-cost-switch"]')) && Boolean(document.querySelector('[data-testid="annual-nickname-apply"]')) && document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-poster-aspect') === '3:4'`);
-      assert.equal(hasV60Controls, true, '6.0 编辑弹窗应锁定 3:4 画幅，并保留隐藏等效金额开关与署名应用按钮');
-      await annualCdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-      await waitUntil(async () => annualCdp.evaluate(`!document.querySelector('[data-testid="annual-style-popover"]') && Boolean(document.querySelector('[data-testid="annual-report-modal"]'))`), 5000, 'layered Escape closed popover only');
-      // Step directly to 7th page (Annual Long Scroll) via key '7'
-      await annualCdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '7', bubbles: true }))`);
-      await waitUntil(async () => annualCdp.evaluate(`document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '6'`), 5000, 'annual report stepped to 7th slide (annual_long)');
-      // Verify unified Share menu (Copy Image / Save Current PNG / Batch Save All 6 PNGs / Full Scroll PNG / Full Report PDF / Copy Share Caption)
-      await annualCdp.evaluate(`document.querySelector('[data-testid="annual-export-btn"]')?.click()`);
-      await waitUntil(async () => annualCdp.evaluate(`document.querySelectorAll('[role="menuitem"]').length === 6 && Boolean(document.querySelector('[data-testid="annual-export-all-pngs"]')) && Boolean(document.querySelector('[data-testid="annual-copy-image-item"]'))`), 5000, 'annual share menu has 6 items including batch export all 6 PNGs and copy image');
-      await annualCdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-      await assertViewHealthy(annualCdp, '年度回顾纵向画廊', annualErrors);
-      try { annualCdp.close(); } catch {}
-      await browserCdp.send('Target.closeTarget', { targetId: annualTargetId }).catch(() => {});
-    });
-
-    await runCheck('主窗口-设置页、词典热同步交互与中英实时切换', async () => {
-      await main.evaluate(`document.querySelectorAll('.gb-nav-item')[4]?.click()`);
-      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('刷新与同步') && document.body.innerText.includes('2.38.0')`), 8000, 'settings loaded');
-      await assertViewHealthy(main, '设置页-中文', mainErrors);
-      await captureShot(main, screenshotDir, '07-settings-zh.png');
-
-      // Trigger 1.3.0 dictionary hot-sync check and auto-sync toggle
-      const clickedDictCheck = await main.evaluate(`(() => {
-        const btn = Array.from(document.querySelectorAll('button')).find(b => /词典|dictionary/i.test(b.getAttribute('aria-label') || '') && /立即检查|Check Now/i.test(b.textContent || ''));
+      // Open annual report theater modal, check 01 / 08 -> 02 / 08, style popover + layered Esc
+      const hadYearEndBannerBefore = await main.evaluate(`Boolean(document.querySelector('[data-testid="insights-year-end-card"]'))`);
+      const openedAnnual = await main.evaluate(`(() => {
+        const btn = document.querySelector('[data-testid="insights-annual-report-btn"]');
         if (!btn) return false;
         btn.click();
         return true;
       })()`);
-      assert.equal(clickedDictCheck, true, '设置页未找到词典热同步「立即检查」按钮');
-      await waitUntil(async () => main.evaluate(`window.__GB_SMOKE_STATE__.backendCommands.includes('dictionary_sync_check')`), 5000, 'dictionary_sync_check invoked');
+      assert.equal(openedAnnual, true, '洞察页未找到年度回顾入口按钮');
+      await waitUntil(async () => main.evaluate(`Boolean(document.getElementById('gb-annual-report-title')) && document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '0' && Boolean(document.querySelector('[data-testid="annual-next-btn"]')) && Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg'))`), 5000, 'annual report modal opened slide 0');
+      const noRedundantChrome = await main.evaluate(`!document.body.innerText.includes('← 上一页') && !document.body.innerText.includes('下一页 →') && !document.querySelector('[data-testid="annual-slide-counter"]') && !document.querySelector('[data-testid="annual-finale-bar"]')`);
+      assert.equal(noRedundantChrome, true, '年度回顾精简顶栏不应包含文字箭头、页码计数器或遮挡底栏的末页悬浮条');
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '1'`), 5000, 'annual report stepped to slide 1');
+      // Open Edit popover (Theme + Language + Apply Nickname, pure 3:4 stage + 7th long-scroll slide) & layered Esc
+      await main.evaluate(`document.querySelector('[data-testid="annual-style-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="annual-style-popover"]'))`), 5000, 'annual style popover opened');
+      const hasV60Controls = await main.evaluate(`!document.querySelector('[data-testid="annual-aspect-3-4"]') && !document.querySelector('[data-testid="annual-poster-aspect-segment"]') && !document.querySelector('[data-testid="annual-hide-cost-switch"]') && Boolean(document.querySelector('[data-testid="annual-nickname-apply"]')) && document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-poster-aspect') === '3:4'`);
+      assert.equal(hasV60Controls, true, '编辑弹窗应锁定 3:4 画幅，移除隐藏等效金额开关并保留署名应用按钮');
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="annual-style-popover"]') && Boolean(document.getElementById('gb-annual-report-title'))`), 5000, 'layered Escape closed popover only');
+      // Step directly to 7th page (Annual Long Scroll) via key '7'
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '7', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`document.querySelector('[data-testid="annual-poster-stage"]')?.getAttribute('data-slide-index') === '6'`), 5000, 'annual report stepped to 7th slide (annual_long)');
+      // Verify unified Share menu (Current Page: Copy / Save Image; Full Replay: Save All 6 / Save Full Scroll; no PDF)
+      await main.evaluate(`document.querySelector('[data-testid="annual-export-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`document.querySelectorAll('[role="menuitem"]').length === 4 && Boolean(document.querySelector('[data-testid="annual-export-all-pngs"]')) && Boolean(document.querySelector('[data-testid="annual-copy-image-item"]')) && !document.querySelector('[data-testid="annual-export-pdf"]') && !document.querySelector('[data-testid="annual-copy-share-caption"]')`), 5000, 'annual share menu has 4 grouped items without PDF or share caption');
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await assertViewHealthy(main, '年度回顾纵向画廊', mainErrors);
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.getElementById('gb-annual-report-title')`), 5000, 'annual report modal closed');
+      if (hadYearEndBannerBefore) {
+        const stillVisibleAfterOpen = await main.evaluate(`Boolean(document.querySelector('[data-testid="insights-year-end-card"]'))`);
+        assert.equal(stillVisibleAfterOpen, true, '打开年度回顾不应静默隐藏顶部年度回顾横幅卡片（仅显式关闭按钮才隐藏）');
+      }
+    });
 
-      const toggledDictOn = await main.evaluate(`(() => {
-        const sw = Array.from(document.querySelectorAll('button[role="switch"]')).find(b => /词典|Dictionary/i.test(b.getAttribute('aria-label') || ''));
-        if (!sw) return false;
-        sw.click();
-        return true;
-      })()`);
-      assert.equal(toggledDictOn, true, '设置页未找到「自动同步汉化词典」开关');
-      await waitUntil(async () => main.evaluate(`window.__GB_SMOKE_STATE__.backendCommands.includes('dictionary_sync_set') && Array.from(document.querySelectorAll('button[role="switch"]')).some(b => /词典|Dictionary/i.test(b.getAttribute('aria-label') || '') && b.getAttribute('aria-checked') === 'true')`), 5000, 'dictionary_sync_set on');
-      // Restore toggle off
-      await main.evaluate(`(() => {
-        const sw = Array.from(document.querySelectorAll('button[role="switch"]')).find(b => /词典|Dictionary/i.test(b.getAttribute('aria-label') || ''));
-        sw?.click();
-      })()`);
-      await waitUntil(async () => main.evaluate(`Array.from(document.querySelectorAll('button[role="switch"]')).some(b => /词典|Dictionary/i.test(b.getAttribute('aria-label') || '') && b.getAttribute('aria-checked') === 'false')`), 5000, 'dictionary_sync_set off');
-      await assertViewHealthy(main, '设置页-词典热同步交互', mainErrors);
+    await runCheck('主窗口-设置页、代理与中英实时切换', async () => {
+      await main.evaluate(`document.querySelectorAll('.gb-nav-item')[4]?.click()`);
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('刷新与同步') && document.body.innerText.includes('对话状态栏')`), 8000, 'settings loaded');
+      await assertViewHealthy(main, '设置页-中文', mainErrors);
+      await captureShot(main, screenshotDir, '07-settings-zh.png');
 
       // Verify Windows proxy runningState rendering (matched hides relaunch; mismatch shows actualUrl + relaunch)
       const proxySelectReady = await main.evaluate(`(() => {
@@ -2717,7 +1176,18 @@ async function runSmoke({ screenshotDir = null } = {}) {
 
     await runCheck('主窗口-关于页与受控更新检查', async () => {
       await main.evaluate(`document.querySelectorAll('.gb-nav-item')[5]?.click()`);
-      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('v${version}') && document.body.innerText.includes('Antigravity 2.38.0')`), 8000, 'about loaded');
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('v${version}') && document.body.innerText.includes('Antigravity 2.43.1')`), 8000, 'about loaded');
+      const aboutLinks = await main.evaluate(`(() => {
+        const text = document.body.innerText;
+        const btns = Array.from(document.querySelectorAll('button')).map((b) => (b.textContent || '').trim());
+        return {
+          hasWebsiteTitle: text.includes('官方网站'),
+          hasGitHubTitle: text.includes('GitHub') && !text.includes('GitHub 开源项目'),
+          hasHomeBtn: btns.includes('首页'),
+          hasSponsorBtn: btns.includes('赞赏'),
+        };
+      })()`);
+      assert.deepEqual(aboutLinks, { hasWebsiteTitle: true, hasGitHubTitle: true, hasHomeBtn: true, hasSponsorBtn: true }, '中文关于页应渲染官方网站（首页 + 赞赏）与精简 GitHub 行');
       await main.evaluate(`(() => {
         const btn = Array.from(document.querySelectorAll('button')).find(b => /检查更新|Check for Updates/i.test(b.textContent || ''));
         btn?.click();
@@ -2798,6 +1268,18 @@ async function runSmoke({ screenshotDir = null } = {}) {
         5000,
         'silent pre-download does not displace release notes',
       );
+      const updatePreloadCheck = await main.evaluate(`(() => {
+        const primary = document.querySelector('[data-testid="win-update-sheet"] [data-update-primary="true"]');
+        const toast = document.querySelector('[role="status"]');
+        return {
+          primaryText: primary?.textContent?.trim() || '',
+          toastInBody: toast ? toast.parentElement === document.body : null,
+        };
+      })()`);
+      assert.equal(updatePreloadCheck.primaryText, '查看进度', `UX-18: 静默预下载期间更新弹窗主按钮应为「查看进度」，实际 ${updatePreloadCheck.primaryText}`);
+      if (updatePreloadCheck.toastInBody !== null) {
+        assert.equal(updatePreloadCheck.toastInBody, true, 'P1-1: 弹窗打开期间 ToastBanner 必须通过 Portal 挂在 document.body，避免被 #root.inert 锁死');
+      }
       await captureShot(main, screenshotDir, '08d-update-sheet-preloading-light.png');
 
       // 推进后台下载完成进入 readyToInstall：标题变为「更新已就绪」，主按钮变为「重启并安装」
@@ -2937,22 +1419,11 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
       await waitUntil(async () => main.evaluate(`!document.getElementById('gb-insight-detail-title')`), 5000, 'detail modal closed 880x580');
 
-      const darkAnnualEntryCounts = await main.evaluate(`({
-        btn: document.querySelectorAll('[data-testid="insights-annual-report-btn"]').length,
-        card: document.querySelectorAll('[data-testid="insights-year-end-card"]').length,
-      })`);
-      assert.deepEqual(darkAnnualEntryCounts, { btn: 0, card: 0 }, '880x580 深色洞察页不应渲染年度回顾入口');
-      const { cdp: annualDarkCdp, targetId: annualDarkTargetId } = await openMockedPage({
-        hash: '?year=2026&years=2026,2025&accountId=all&environmentId=all#annual',
-        width: 440,
-        height: 640,
-        initialTheme: 'dark',
-        initialLanguage: 'zh-Hans',
-      });
-      await waitUntil(async () => annualDarkCdp.evaluate(`Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg')) && Boolean(document.querySelector('[data-testid="annual-next-btn"]')) && Boolean(document.querySelector('[data-testid="annual-close-btn"]'))`), 5000, 'annual vertical gallery dark');
+      await main.evaluate(`document.querySelector('[data-testid="insights-annual-report-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="annual-poster-stage"]')) && Boolean(document.querySelector('[data-testid="annual-close-btn"]'))`), 5000, 'annual vertical gallery 880x580');
       await new Promise((r) => setTimeout(r, 260));
-      const annualFit = await annualDarkCdp.evaluate(`(() => {
-        const panel = document.querySelector('[data-testid="annual-report-modal"]');
+      const annualFit = await main.evaluate(`(() => {
+        const panel = document.querySelector('.gb-modal-panel');
         const closeBtn = document.querySelector('[data-testid="annual-close-btn"]');
         const stage = document.querySelector('[data-testid="annual-poster-stage"]');
         if (!panel || !closeBtn || !stage) return { ok: false, reason: 'missing' };
@@ -2973,10 +1444,71 @@ async function runSmoke({ screenshotDir = null } = {}) {
           winH: window.innerHeight,
         };
       })()`);
-      assert.equal(annualFit.ok, true, `深色独立年度回顾纵向画廊被裁切或未呈纵向展开: ${JSON.stringify(annualFit)}`);
-      await captureShot(annualDarkCdp, screenshotDir, '10b-annual-dark-880x580.png');
-      try { annualDarkCdp.close(); } catch {}
-      await browserCdp.send('Target.closeTarget', { targetId: annualDarkTargetId }).catch(() => {});
+      assert.equal(annualFit.ok, true, `880x580 下年度回顾纵向画廊被裁切或未呈纵向展开: ${JSON.stringify(annualFit)}`);
+      await captureShot(main, screenshotDir, '10b-annual-dark-880x580.png');
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.getElementById('gb-annual-report-title')`), 5000, 'annual theater closed 880x580');
+
+      // R-01 + R-12 + T3-03 + T3-04: Standalone #annual window regression test (theme switch, refocus, same-year switch, real mask/unmask)
+      const { cdp: annualStandalone, errors: annualStandaloneErrors, targetId: annualStandaloneTargetId } = await openMockedPage({
+        hash: '?year=2026&years=2026,2025&accountId=acc-1&environmentId=ssh:dev-box.example.test&scope=Alice%20Demo%20%C2%B7%20dev-box.example.test#annual',
+        width: 440,
+        height: 640,
+        initialTheme: 'dark',
+        initialLanguage: 'zh-Hans',
+      });
+      await waitUntil(
+        async () => annualStandalone.evaluate(`Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg')) && Boolean(document.querySelector('[data-testid="annual-close-btn"]')) && document.body.innerText.includes('Alice Demo') && document.body.innerText.includes('dev-box.example.test')`),
+        8000,
+        'standalone #annual initial render with visible unmasked scopeLabel'
+      );
+      // 1) Toggle theme dark -> light via ui-config-changed (previously wiped reportReadyKey -> permanent blank stage)
+      const firedTheme = await annualStandalone.evaluate(`window.__GB_SMOKE_EMIT__('ui-config-changed', { themeMode: 'light' })`);
+      assert.ok(firedTheme >= 1, 'standalone #annual 应注册 ui-config-changed 监听器');
+      await waitUntil(
+        async () => annualStandalone.evaluate(`document.documentElement.dataset.theme === 'light' && Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg'))`),
+        5000,
+        'standalone #annual stays rendered after theme toggle'
+      );
+      // 2) Refocus with fresh availableYears array reference via gb:annual-report-params
+      const firedRefocus = await annualStandalone.evaluate(`window.__GB_SMOKE_EMIT__('gb:annual-report-params', { year: 2026, availableYears: [2026, 2025], accountId: 'acc-1', environmentId: 'ssh:dev-box.example.test', scopeLabel: 'Alice Demo · dev-box.example.test' })`);
+      assert.ok(firedRefocus >= 1, 'standalone #annual 应注册 gb:annual-report-params 监听器');
+      await new Promise((r) => setTimeout(r, 200));
+      const stillHasSvgAfterRefocus = await annualStandalone.evaluate(`Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg'))`);
+      assert.equal(stillHasSvgAfterRefocus, true, 'R-01: 独立 #annual 窗口二次聚焦后不得白屏卡死');
+      // 3) T3-03: User selects 2025 inside #annual, then main window refocuses with year: 2025 -> must stay rendered
+      await annualStandalone.evaluate(`(() => {
+        const sel = document.querySelector('select');
+        if (!sel) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(sel, '2025');
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await waitUntil(
+        async () => annualStandalone.evaluate(`document.querySelector('select')?.value === '2025' && Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg'))`),
+        5000,
+        'standalone #annual switched to 2025'
+      );
+      await annualStandalone.evaluate(`window.__GB_SMOKE_EMIT__('gb:annual-report-params', { year: 2025, availableYears: [2026, 2025], accountId: 'acc-1', environmentId: 'ssh:dev-box.example.test', scopeLabel: 'Alice Demo · dev-box.example.test' })`);
+      await new Promise((r) => setTimeout(r, 200));
+      const stillHasSvgAfterSameYear = await annualStandalone.evaluate(`Boolean(document.querySelector('[data-testid="annual-poster-stage"] svg'))`);
+      assert.equal(stillHasSvgAfterSameYear, true, 'T3-03: 独立 #annual 窗口切至 2025 后收到同年份聚焦事件不得白屏');
+      // 4) T3-04: Privacy mask toggle masks AND cleanly unmasks SSH host & nickname segments in standalone scopeLabel
+      await annualStandalone.evaluate(`window.__GB_SMOKE_EMIT__('ui-privacy-mask-session', { privacyMaskAccounts: true })`);
+      await waitUntil(
+        async () => annualStandalone.evaluate(`!document.body.innerText.includes('dev-box.example.test') && !document.body.innerText.includes('Alice Demo')`),
+        4000,
+        'standalone #annual privacy masks host and nickname'
+      );
+      await annualStandalone.evaluate(`window.__GB_SMOKE_EMIT__('ui-privacy-mask-session', { privacyMaskAccounts: false })`);
+      await waitUntil(
+        async () => annualStandalone.evaluate(`document.body.innerText.includes('dev-box.example.test') && document.body.innerText.includes('Alice Demo')`),
+        4000,
+        'standalone #annual privacy unmasks host and nickname'
+      );
+      assert.deepEqual(annualStandaloneErrors, [], `独立 #annual 窗口运行出现前端错误: ${annualStandaloneErrors.join('; ')}`);
+      try { annualStandalone.close(); } catch {}
+      await browserCdp.send('Target.closeTarget', { targetId: annualStandaloneTargetId }).catch(() => {});
 
       // Open English 880x580 UsageCustomRangePopover and verify zero left/right clipping & single-row header
       const { cdp: mainEn, errors: mainEnErrors } = await openMockedPage({ hash: '#main', width: 880, height: 580, initialTheme: 'light', initialLanguage: 'en' });
@@ -3034,7 +1566,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
       const trayLightWcag = await tray.evaluate(`(() => {
         ${BROWSER_WCAG_HELPER}
         const activePeriod = document.querySelector('.gb-tray-period-chips .gb-tray-period-chip.active, .gb-segmented-full .gb-segmented-btn.active');
-        const activeMetric = Array.from(document.querySelectorAll('.gb-tray-card .gb-segmented-btn')).find((b) => parseColor(getComputedStyle(b).backgroundColor).a > 0.01);
+        const activeMetric = Array.from(document.querySelectorAll('.gb-tray-card .gb-tray-metric-chip, .gb-tray-card .gb-segmented-btn')).find((b) => parseColor(getComputedStyle(b).backgroundColor).a > 0.01);
         return {
           periodContrast: activePeriod ? contrastRatio(activePeriod) : 0,
           metricContrast: activeMetric ? contrastRatio(activeMetric) : 0,
@@ -3053,7 +1585,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
         return true;
       })()`);
       assert.equal(switchedQuotaTab, true, '托盘窗口未找到配额标签按钮');
-      await waitUntil(async () => tray.evaluate(`document.body.innerText.includes('82%') && document.body.innerText.includes('Gemini 3.1 Pro')`), 5000, 'tray quota tab');
+      await waitUntil(async () => tray.evaluate(`document.body.innerText.includes('82%') && document.body.innerText.includes('Gemini') && document.body.innerText.includes('Claude') && !document.body.innerText.includes('Claude/GPT')`), 5000, 'tray quota tab');
       await assertViewHealthy(tray, '托盘窗口-配额', trayErrors);
       const trayLightPro = await tray.evaluate(`(() => {
         ${BROWSER_WCAG_HELPER}
@@ -3083,7 +1615,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
       const trayDarkWcag = await trayDark.evaluate(`(() => {
         ${BROWSER_WCAG_HELPER}
         const activePeriod = document.querySelector('.gb-tray-period-chips .gb-tray-period-chip.active, .gb-segmented-full .gb-segmented-btn.active');
-        const activeMetric = Array.from(document.querySelectorAll('.gb-tray-card .gb-segmented-btn')).find((b) => parseColor(getComputedStyle(b).backgroundColor).a > 0.01);
+        const activeMetric = Array.from(document.querySelectorAll('.gb-tray-card .gb-tray-metric-chip, .gb-tray-card .gb-segmented-btn')).find((b) => parseColor(getComputedStyle(b).backgroundColor).a > 0.01);
         return {
           periodContrast: activePeriod ? contrastRatio(activePeriod) : 0,
           metricContrast: activeMetric ? contrastRatio(activeMetric) : 0,
@@ -3199,6 +1731,222 @@ async function runSmoke({ screenshotDir = null } = {}) {
       })()`);
       await waitUntil(async () => trayObs.evaluate(`document.body.innerText.includes('采样时间未知')`), 5000, 'tray unknown_time fallback visible');
       await assertViewHealthy(trayObs, 'Win-P2-5-托盘采样时间兜底', trayObsErrs);
+
+      // 4. UX Audit Regressions (UX-02 Portal/inert, UX-04 Strict Int + UX-08 Live Clear, UX-05 Scroll Isolation, UX-12 EN Calendar Year, UX-13 Trend Chart Keyboard)
+      const { cdp: uxMain, errors: uxMainErrs } = await openMockedPage({
+        hash: '#main',
+        width: 880,
+        height: 580,
+        initialTheme: 'dark',
+        initialLanguage: 'en',
+      });
+      await waitUntil(async () => uxMain.evaluate(`Boolean(document.querySelector('.gb-page-scroll'))`), 5000, 'ux main ready');
+      // UX-05: Scroll on Settings must survive switching to short About page and back, and must not bleed into Usage
+      await uxMain.evaluate(`(() => { Array.from(document.querySelectorAll('.gb-nav-item')).find((b) => /Settings/i.test(b.textContent || ''))?.click(); })()`);
+      await waitUntil(async () => uxMain.evaluate(`document.querySelector('.gb-page-title')?.textContent?.includes('Settings')`), 5000, 'ux settings page');
+      await uxMain.evaluate(`(() => { const el = document.querySelector('.gb-page-scroll'); if (el) { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); } })()`);
+      await uxMain.evaluate(`(() => { Array.from(document.querySelectorAll('.gb-nav-item')).find((b) => /About/i.test(b.textContent || ''))?.click(); })()`);
+      await waitUntil(async () => uxMain.evaluate(`document.querySelector('.gb-page-title')?.textContent?.includes('About')`), 5000, 'ux about page');
+      const aboutArrivalScroll = await uxMain.evaluate(`document.querySelector('.gb-page-scroll')?.scrollTop ?? -1`);
+      assert.equal(aboutArrivalScroll, 0, `UX-05: 切至关于页不应继承设置页滚动位置，实际 scrollTop=${aboutArrivalScroll}`);
+      await uxMain.evaluate(`(() => { Array.from(document.querySelectorAll('.gb-nav-item')).find((b) => /Settings/i.test(b.textContent || ''))?.click(); })()`);
+      await waitUntil(async () => uxMain.evaluate(`document.querySelector('.gb-page-title')?.textContent?.includes('Settings')`), 5000, 'ux settings page return');
+      const settingsReturnScroll = await uxMain.evaluate(`document.querySelector('.gb-page-scroll')?.scrollTop ?? -1`);
+      assert.ok(settingsReturnScroll >= 100, `UX-05: 从短页返回设置页后应恢复原滚动位置 (>=100)，实际 scrollTop=${settingsReturnScroll}`);
+      await uxMain.evaluate(`(() => { Array.from(document.querySelectorAll('.gb-nav-item')).find((b) => /Usage/i.test(b.textContent || ''))?.click(); })()`);
+      await waitUntil(async () => uxMain.evaluate(`document.querySelector('.gb-page-title')?.textContent?.includes('Usage')`), 5000, 'ux usage page');
+      const usageArrivalScroll = await uxMain.evaluate(`document.querySelector('.gb-page-scroll')?.scrollTop ?? -1`);
+      assert.equal(usageArrivalScroll, 0, `UX-05: 切至用量页不应继承设置页滚动位置，实际 scrollTop=${usageArrivalScroll}`);
+
+      // UX-02: Scroll Usage, open Request Log -> modal overlay is portaled to document.body, covers full 880px width, and #root is inert
+      await uxMain.evaluate(`(() => { const el = document.querySelector('.gb-page-scroll'); if (el) { el.scrollTop = 64; el.dispatchEvent(new Event('scroll')); } })()`);
+      await uxMain.evaluate(`document.querySelector('[data-testid="win-usage-request-details-btn"]')?.click()`);
+      await waitUntil(async () => uxMain.evaluate(`Boolean(document.querySelector('.gb-modal-overlay'))`), 5000, 'ux request log modal');
+      const modalLayout = await uxMain.evaluate(`(() => {
+        const ov = document.querySelector('.gb-modal-overlay');
+        const root = document.getElementById('root');
+        const r = ov ? ov.getBoundingClientRect() : null;
+        return {
+          inBody: ov ? ov.parentElement === document.body : false,
+          left: r ? Math.round(r.left) : -1,
+          width: r ? Math.round(r.width) : 0,
+          rootInert: Boolean(root && root.inert),
+        };
+      })()`);
+      assert.equal(modalLayout.inBody, true, 'UX-02: Modal overlay 必须通过 Portal 挂载到 document.body');
+      assert.equal(modalLayout.left, 0, `UX-02: Modal overlay 左边界必须为 0，实际 ${modalLayout.left}`);
+      assert.ok(modalLayout.width >= 878, `UX-02: Modal overlay 应覆盖整个窗口宽度，实际 ${modalLayout.width}`);
+      assert.equal(modalLayout.rootInert, true, 'UX-02: 打开弹窗时 #root 必须设为 inert 防穿透');
+      await uxMain.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => uxMain.evaluate(`!document.querySelector('.gb-modal-overlay')`), 5000, 'ux request log closed');
+
+      // UX-12: English calendar header must not truncate year in 224px grid
+      await uxMain.evaluate(`document.querySelector('[data-testid="win-usage-custom-trigger"]')?.click()`);
+      await waitUntil(async () => uxMain.evaluate(`Boolean(document.querySelector('[data-testid="win-calendar-title-btn"]'))`), 5000, 'ux calendar open');
+      const calTitleCheck = await uxMain.evaluate(`(() => {
+        const txt = document.querySelector('.gb-calendar-title-text');
+        return {
+          text: txt?.textContent || '',
+          truncated: txt ? txt.scrollWidth > txt.clientWidth + 1 : true,
+        };
+      })()`);
+      assert.equal(calTitleCheck.truncated, false, `UX-12: 英文日历标题不应截断年份: ${JSON.stringify(calTitleCheck)}`);
+      assert.match(calTitleCheck.text, /\b20\d{2}\b/, `UX-12: 英文日历标题应包含完整年份: ${calTitleCheck.text}`);
+      await uxMain.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+
+      // UX-04 + UX-08: Policy modal must reject "10.9" and "1e1" without sending auto_switch_set, and clear error on valid edit
+      await uxMain.evaluate(`(() => { Array.from(document.querySelectorAll('.gb-nav-item')).find((b) => /Accounts/i.test(b.textContent || ''))?.click(); })()`);
+      await waitUntil(async () => uxMain.evaluate(`document.querySelector('.gb-page-title')?.textContent?.includes('Accounts')`), 5000, 'ux accounts page');
+      await uxMain.evaluate(`(() => { const b = Array.from(document.querySelectorAll('button')).find((el) => /Configure/i.test(el.textContent || '')); b?.click(); })()`);
+      await waitUntil(async () => uxMain.evaluate(`Boolean(document.getElementById('gb-policy-modal-title'))`), 5000, 'ux policy modal');
+      const policyCheck = await uxMain.evaluate(`(async () => {
+        const beforeCount = window.__GB_SMOKE_STATE__.backendCommands.filter((c) => c === 'auto_switch_set').length;
+        const inputs = Array.from(document.querySelectorAll('.gb-modal-panel input'));
+        const saveBtn = Array.from(document.querySelectorAll('.gb-modal-panel button')).find((b) => /Save/i.test(b.textContent || ''));
+        const setInput = (el, val) => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+          setter?.call(el, val);
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        setInput(inputs[0], '10.9');
+        setInput(inputs[1], '50');
+        saveBtn?.click();
+        await new Promise((r) => setTimeout(r, 60));
+        const errAfterDecimal = document.querySelector('.gb-modal-panel')?.textContent?.includes('1–98') || document.querySelector('.gb-modal-panel [aria-invalid="true"]') !== null;
+        setInput(inputs[0], '1e1');
+        saveBtn?.click();
+        await new Promise((r) => setTimeout(r, 60));
+        const errAfterExp = document.querySelector('.gb-modal-panel [aria-invalid="true"]') !== null;
+        const afterInvalidCount = window.__GB_SMOKE_STATE__.backendCommands.filter((c) => c === 'auto_switch_set').length;
+        // UX-08: Fix value to valid 20 -> error must clear immediately without pressing Save
+        setInput(inputs[0], '20');
+        await new Promise((r) => setTimeout(r, 60));
+        const invalidAfterFix = document.querySelector('.gb-modal-panel [aria-invalid="true"]') !== null;
+        return { beforeCount, afterInvalidCount, errAfterDecimal, errAfterExp, invalidAfterFix };
+      })()`);
+      assert.equal(policyCheck.errAfterDecimal, true, 'UX-04: 输入 10.9 必须拦截并标记错误');
+      assert.equal(policyCheck.errAfterExp, true, 'UX-04: 输入 1e1 必须拦截并标记错误');
+      assert.equal(policyCheck.afterInvalidCount, policyCheck.beforeCount, 'UX-04: 非法阈值输入不得触发 auto_switch_set 请求');
+      assert.equal(policyCheck.invalidAfterFix, false, 'UX-08: 修正为合法阈值后错误态应实时清除');
+      await uxMain.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+
+      // C04 + C09 + R05: Overview KPI cards & active model rows are native <button>, model row has no inline background blocking :hover,
+      // and clicking KPI card to navigate to Usage lands focus on the new page heading instead of BODY
+      await uxMain.evaluate(`(() => { Array.from(document.querySelectorAll('.gb-nav-item')).find((b) => /Overview/i.test(b.textContent || ''))?.click(); })()`);
+      await waitUntil(async () => uxMain.evaluate(`document.querySelector('.gb-page-title')?.textContent?.includes('Overview')`), 5000, 'c04 overview page');
+      const overviewA11y = await uxMain.evaluate(`(() => {
+        const kpiBtns = Array.from(document.querySelectorAll('.gb-overview-kpi-grid > button'));
+        const modelRowBtn = document.querySelector('button.gb-bento-row-hover');
+        const scrollEl = document.querySelector('.gb-page-scroll');
+        const gutter = scrollEl ? getComputedStyle(scrollEl).scrollbarGutter : '';
+        return {
+          kpiBtnCount: kpiBtns.length,
+          gutter,
+          hasModelRowBtn: Boolean(modelRowBtn),
+          modelRowInlineBg: modelRowBtn ? modelRowBtn.style.background : '',
+        };
+      })()`);
+      assert.equal(overviewA11y.kpiBtnCount, 3, `C04: 总览三张 KPI 卡必须为原生 button，实际 ${overviewA11y.kpiBtnCount}`);
+      assert.ok(overviewA11y.gutter.includes('stable'), `C09: .gb-page-scroll 必须设置 scrollbar-gutter: stable，实际 ${overviewA11y.gutter}`);
+      if (overviewA11y.hasModelRowBtn) {
+        assert.equal(overviewA11y.modelRowInlineBg, '', `R05: 总览模型行按钮不得设置内联 background 覆盖 :hover 悬停底色，实际 ${overviewA11y.modelRowInlineBg}`);
+      }
+      // C04 focus check: focus & click KPI button -> Usage page heading receives focus (not BODY)
+      const c04FocusCheck = await uxMain.evaluate(`(async () => {
+        const kpi = document.querySelector('.gb-overview-kpi-grid > button');
+        if (!kpi) return { ok: false, reason: 'no-kpi' };
+        kpi.focus();
+        kpi.click();
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => setTimeout(r, 40));
+          const title = document.querySelector('.gb-page-title');
+          if (title && /Usage/i.test(title.textContent || '') && document.activeElement === title) {
+            return { ok: true, activeTag: document.activeElement?.tagName, activeClass: document.activeElement?.className };
+          }
+        }
+        return { ok: false, activeTag: document.activeElement?.tagName, title: document.querySelector('.gb-page-title')?.textContent };
+      })()`);
+      assert.equal(c04FocusCheck.ok, true, `C04: 总览 KPI 跳转用量页后焦点应落在新页标题而非 BODY: ${JSON.stringify(c04FocusCheck)}`);
+
+      // R06 + C11: Usage TrendChart requests mode a11y label must not say Token Usage; Usage & Insights header h1 top aligned within 1px
+      const usageR06AndHeader = await uxMain.evaluate(`(async () => {
+        const reqBtn = Array.from(document.querySelectorAll('.gb-segmented-btn')).find((b) => /Requests|请求/i.test(b.textContent || ''));
+        reqBtn?.click();
+        await new Promise((r) => setTimeout(r, 60));
+        const chartGroup = document.querySelector('[role="group"][tabindex="0"]');
+        const h1 = document.querySelector('.gb-page-title');
+        return {
+          chartAriaLabel: chartGroup?.getAttribute('aria-label') || '',
+          usageH1Top: h1 ? Math.round(h1.getBoundingClientRect().top) : -1,
+        };
+      })()`);
+      if (usageR06AndHeader.chartAriaLabel) {
+        assert.equal(/Token Usage|Token 用量/i.test(usageR06AndHeader.chartAriaLabel), false, `R06: 请求数模式下趋势图 aria-label 不得仍强调 Token: ${usageR06AndHeader.chartAriaLabel}`);
+      }
+      // UX-13: TrendChart keyboard traversal (focus -> ArrowRight -> End -> Escape) updates aria-label and polite live region
+      const ux13ChartKbd = await uxMain.evaluate(`(async () => {
+        const chartGroup = document.querySelector('[role="group"][tabindex="0"]');
+        if (!chartGroup) return { skipped: true };
+        chartGroup.focus();
+        await new Promise((r) => setTimeout(r, 40));
+        const liveEl = chartGroup.querySelector('[aria-live="polite"]');
+        const afterFocus = liveEl?.textContent?.trim() || '';
+        chartGroup.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+        await new Promise((r) => setTimeout(r, 40));
+        const afterEnd = liveEl?.textContent?.trim() || '';
+        chartGroup.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+        await new Promise((r) => setTimeout(r, 40));
+        const afterHome = liveEl?.textContent?.trim() || '';
+        chartGroup.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await new Promise((r) => setTimeout(r, 40));
+        const afterEsc = liveEl?.textContent?.trim() || '';
+        return { skipped: false, afterFocus, afterEnd, afterHome, afterEsc };
+      })()`);
+      if (!ux13ChartKbd.skipped) {
+        assert.ok(ux13ChartKbd.afterFocus.length > 0, `UX-13: 聚焦趋势图后应选中首个非零柱并写入 aria-live: ${JSON.stringify(ux13ChartKbd)}`);
+        assert.notEqual(ux13ChartKbd.afterEnd, ux13ChartKbd.afterHome, `UX-13: End 与 Home 键应切换不同时间槽: ${JSON.stringify(ux13ChartKbd)}`);
+        assert.equal(ux13ChartKbd.afterEsc, '', `UX-13: Escape 应清除当前键盘高亮并清空播报: ${JSON.stringify(ux13ChartKbd)}`);
+      }
+
+      // C02 + C06 + C11 + R04: Insights range tablist supports ArrowRight; header top matches Usage within 1px;
+      // Year-End card outer edge hit-tests main button and dismiss does not open modal
+      await uxMain.evaluate(`(() => { Array.from(document.querySelectorAll('.gb-nav-item')).find((b) => /Insights/i.test(b.textContent || ''))?.click(); })()`);
+      await waitUntil(async () => uxMain.evaluate(`document.querySelector('.gb-page-title')?.textContent?.includes('Insights')`), 5000, 'c02 insights page');
+      await uxMain.evaluate(`new Promise((r) => setTimeout(r, 220))`);
+      const insightsH1Top = await uxMain.evaluate(`Math.round(document.querySelector('.gb-page-title')?.getBoundingClientRect().top ?? -1)`);
+      assert.ok(Math.abs(usageR06AndHeader.usageH1Top - insightsH1Top) <= 1, `C11: 用量页与洞察页主标题顶对齐偏差须 <= 1px (usage=${usageR06AndHeader.usageH1Top}, insights=${insightsH1Top})`);
+      const c06RangeCheck = await uxMain.evaluate(`(async () => {
+        const tabs = Array.from(document.querySelectorAll('[role="tablist"] [role="tab"]'));
+        if (tabs.length < 2) return { ok: false, count: tabs.length };
+        const beforeSelected = tabs.findIndex((t) => t.getAttribute('aria-selected') === 'true');
+        tabs[beforeSelected]?.focus();
+        tabs[beforeSelected]?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        await new Promise((r) => setTimeout(r, 60));
+        const afterTabs = Array.from(document.querySelectorAll('[role="tablist"] [role="tab"]'));
+        const afterSelected = afterTabs.findIndex((t) => t.getAttribute('aria-selected') === 'true');
+        return { ok: beforeSelected >= 0 && afterSelected !== beforeSelected, beforeSelected, afterSelected };
+      })()`);
+      assert.equal(c06RangeCheck.ok, true, `C06: 洞察时间分段控件必须支持 ArrowRight 键盘切换: ${JSON.stringify(c06RangeCheck)}`);
+      const r04AndC02Check = await uxMain.evaluate(`(() => {
+        const card = document.querySelector('[data-testid="insights-year-end-card"]');
+        const openBtn = document.querySelector('[data-testid="insights-year-end-open-btn"]');
+        const dismissBtn = document.querySelector('[data-testid="insights-year-end-dismiss-btn"]');
+        if (!card || !openBtn || !dismissBtn) return { skipped: true };
+        const outerIsButtonRole = card.getAttribute('role') === 'button';
+        const cardRect = card.getBoundingClientRect();
+        const edgeHit = document.elementFromPoint(cardRect.left + 6, cardRect.top + 6);
+        const edgeHitsOpenBtn = Boolean(edgeHit && (edgeHit === openBtn || openBtn.contains(edgeHit)));
+        dismissBtn.focus();
+        dismissBtn.click();
+        const modalOpened = Boolean(document.querySelector('[data-testid="win-annual-report-modal"]'));
+        return { skipped: false, outerIsButtonRole, edgeHitsOpenBtn, modalOpened };
+      })()`);
+      if (!r04AndC02Check.skipped) {
+        assert.equal(r04AndC02Check.outerIsButtonRole, false, 'C02: 年度邀请卡外层不得保留 role=button 嵌套按钮');
+        assert.equal(r04AndC02Check.edgeHitsOpenBtn, true, 'R04: 年度邀请卡左上边缘 6px 处必须直接命中主打开按钮，无点击死区');
+        assert.equal(r04AndC02Check.modalOpened, false, 'C02: 触发暂不提示不得反向打开年度回顾');
+      }
+      await assertViewHealthy(uxMain, 'UX-Audit-Regressions', uxMainErrs);
     });
 
     const invokedSummary = await main.evaluate(`({
@@ -3208,9 +1956,6 @@ async function runSmoke({ screenshotDir = null } = {}) {
     assert.ok(invokedSummary.backendUnique.includes('dashboard_summary'), '未触发 dashboard_summary');
     assert.ok(invokedSummary.backendUnique.includes('account_list'), '未触发 account_list');
     assert.ok(invokedSummary.backendUnique.includes('usage_summary'), '未触发 usage_summary');
-    assert.ok(invokedSummary.backendUnique.includes('dictionary_sync_status'), '未触发 dictionary_sync_status');
-    assert.ok(invokedSummary.backendUnique.includes('dictionary_sync_check'), '未触发 dictionary_sync_check');
-    assert.ok(invokedSummary.backendUnique.includes('dictionary_sync_set'), '未触发 dictionary_sync_set');
     assert.ok(invokedSummary.backendUnique.includes('proxy_get'), '未触发 proxy_get');
     assert.ok(invokedSummary.backendUnique.includes('maintenance_scan'), '未触发 maintenance_scan');
     process.stdout.write(`[smoke-win-ui] 全部 ${checks.length} 项前端冒烟通过；覆盖后端 IPC 命令 ${invokedSummary.backendUnique.length} 个 (${invokedSummary.backendUnique.join(', ')})\n`);
@@ -3251,7 +1996,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
 
 async function runPreview() {
   const pkg = JSON.parse(await readFile(join(appRoot, 'package.json'), 'utf8'));
-  const version = pkg.version || '1.4.0';
+  const version = pkg.version || '1.4.5';
   if (!existsSync(join(distDir, 'index.html'))) {
     throw new Error(`未找到生产前端构建产物：${join(distDir, 'index.html')}，请先运行 npm --prefix windows/app run build`);
   }

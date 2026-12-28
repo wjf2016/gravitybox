@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import { AccountsManager } from '../dist/accounts.js';
 import { commitAccountAndIndex } from '../dist/files.js';
 
-function makeAccount(id, email, label = null) {
+function _makeAccount(id, email, label = null) {
   const now = Math.floor(Date.now() / 1000);
   return {
     id,
@@ -35,7 +35,7 @@ function makeAccount(id, email, label = null) {
   };
 }
 
-test('S2 并发事务: upsertAccount 在并发刷新间隙不覆盖更新后的云端配额 (H2 防退回)', async () => {
+test('S2 并发事务: upsertAccount 在并发刷新间隙不覆盖更新后的配额快照 (H2 防退回)', async () => {
   const sandbox = await mkdtemp(join(tmpdir(), 'gb-race-upsert-'));
   try {
     const mgr = new AccountsManager(sandbox);

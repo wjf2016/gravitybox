@@ -42,9 +42,7 @@ struct AppConfiguration: Codable {
     var navigationVersion: Int?
     var quotaRefreshMinutes = 0
     var hudEnabled = true
-    var translationEnabled: Bool? = nil
     var autoPricingSyncEnabled = false
-    var autoDictionarySyncEnabled = false
     var launchAntigravityOnStart = false
     var autoUpdateEnabled = false
     var lastCleanedVersion = ""
@@ -67,7 +65,7 @@ struct AppConfiguration: Codable {
     static let maxStarPromptVersions = 3
 
     enum CodingKeys: String, CodingKey {
-        case autoPricingSyncEnabled, autoDictionarySyncEnabled, hudEnabled, translationEnabled, quotaRefreshMinutes, schema, lastPage, navigationVersion, launchAntigravityOnStart, autoUpdateEnabled, lastCleanedVersion, accountsCollapsed, menuSelectedTab, menuUsagePeriod, menuUsageEnvironmentId, menuTrendMetric, applicationChannel, appLanguage, antigravityProxyMode, antigravityProxyManualUrl, antigravityProxyAuthRef, privacyMaskAccounts, starPromptDismissed, starPromptShownVersions
+        case autoPricingSyncEnabled, hudEnabled, quotaRefreshMinutes, schema, lastPage, navigationVersion, launchAntigravityOnStart, autoUpdateEnabled, lastCleanedVersion, accountsCollapsed, menuSelectedTab, menuUsagePeriod, menuUsageEnvironmentId, menuTrendMetric, applicationChannel, appLanguage, antigravityProxyMode, antigravityProxyManualUrl, antigravityProxyAuthRef, privacyMaskAccounts, starPromptDismissed, starPromptShownVersions
     }
 
     init() {}
@@ -75,9 +73,7 @@ struct AppConfiguration: Codable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         autoPricingSyncEnabled = (try? container.decode(Bool.self, forKey: .autoPricingSyncEnabled)) ?? false
-        autoDictionarySyncEnabled = (try? container.decode(Bool.self, forKey: .autoDictionarySyncEnabled)) ?? false
         hudEnabled = (try? container.decode(Bool.self, forKey: .hudEnabled)) ?? true
-        translationEnabled = try? container.decodeIfPresent(Bool.self, forKey: .translationEnabled)
         quotaRefreshMinutes = (try? container.decode(Int.self, forKey: .quotaRefreshMinutes)) ?? 0
         schema = (try? container.decode(Int.self, forKey: .schema)) ?? 2
         lastPage = (try? container.decode(Int.self, forKey: .lastPage)) ?? 0
@@ -243,8 +239,10 @@ final class ConfigurationStore {
         }
         if let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if raw["schema"] != nil && (raw["schema"] as? Int) != 2 { throw BackendFailure(message: L10n.t("config.error.unsupported_version")) }
-            if let channel = raw["applicationChannel"], !(channel is String && ["stable", "insiders"].contains(channel as! String)) {
-                throw BackendFailure(message: L10n.t("config.error.invalid_channel"))
+            if let channel = raw["applicationChannel"] {
+                guard let ch = channel as? String, ["stable", "insiders"].contains(ch) else {
+                    throw BackendFailure(message: L10n.t("config.error.invalid_channel"))
+                }
             }
             retainedDocument = raw
             if let current = try? JSONDecoder().decode(AppConfiguration.self, from: data) {

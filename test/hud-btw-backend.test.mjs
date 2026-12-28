@@ -7,7 +7,6 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   CdpHudBridge,
   ConversationMetricsEngine,
-  buildConversationHudMetrics,
 } from '../dist/hud.js';
 import {
   runHudDbScanInWorker,
@@ -845,7 +844,13 @@ test('(f) CdpHudBridge 独立管理 paneKind: "btw" 生命周期与指标隔离 
     })
   );
 
-  await new Promise(resolve => setTimeout(resolve, 150));
+  const waitDeadline = Date.now() + 2000;
+  while (Date.now() < waitDeadline) {
+    const hasMain = sent.some(s => s.includes(`"paneSlotId":"main-slot"`));
+    const hasSide = sent.some(s => s.includes(`"paneSlotId":"side-slot"`));
+    if (hasMain && hasSide) break;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
 
   const panes = bridge.getActivePanes();
   assert.equal(panes.length, 2);

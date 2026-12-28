@@ -1,17 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createConnection } from 'node:net';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sendBackendRpc, stopBackendChild } from './test-ipc.mjs';
+import { handleSystemWriteCommand } from '../dist/ipc/handlers/write-system.js';
 import {
   bt,
   detectSystemLocales,
   getActiveLocale,
-  listSupportedLocales,
   loadLocalePacks,
   normalizeLocale,
   parseAppleLanguagesOutput,
@@ -43,7 +42,7 @@ test('assets/i18n 语言包结构合法、命名空间 Key 与占位符 100% 对
     assert.equal(file, `${parsed.meta.code}.json`, `${file} 文件名必须与 meta.code 一致`);
     assert.equal(typeof parsed.meta?.nativeName, 'string', `${file} 必须声明 meta.nativeName`);
     assert.equal(typeof parsed.meta?.fallback, 'string', `${file} 必须声明 meta.fallback`);
-    assert.equal(typeof parsed.meta?.hasTargetDictionary, 'boolean', `${file} 必须声明 meta.hasTargetDictionary`);
+    assert.equal('hasTargetDictionary' in (parsed.meta || {}), false, `${file} 不得残留已退役的 meta.hasTargetDictionary`);
     for (const ns of ['app', 'backend', 'hud']) {
       assert.ok(parsed[ns] && typeof parsed[ns] === 'object' && !Array.isArray(parsed[ns]), `${file} 缺少 ${ns} 命名空间`);
     }
@@ -70,7 +69,7 @@ test('assets/i18n 语言包结构合法、命名空间 Key 与占位符 100% 对
 });
 
 test('src/i18n 支持语言规范化、系统语言解析、多级回退与旧偏好迁移', async () => {
-  const supported = listSupportedLocales().map((m) => m.code);
+  const supported = [...loadLocalePacks().keys()];
   assert.ok(supported.includes('zh-Hans') && supported.includes('en'));
 
   assert.equal(normalizeLocale('zh-CN'), 'zh-Hans');
@@ -109,7 +108,7 @@ test('src/i18n 支持语言规范化、系统语言解析、多级回退与旧�
     await writeFile(
       join(temp, 'en.json'),
       JSON.stringify({
-        meta: { code: 'en', nativeName: 'English', fallback: 'en', hasTargetDictionary: false },
+        meta: { code: 'en', nativeName: 'English', fallback: 'en' },
         app: { 'hello.user': 'Hello, {name}!' },
         backend: { 'only.en': 'Fallback English', 'shared.msg': 'English {n}' },
         hud: {},
@@ -118,7 +117,7 @@ test('src/i18n 支持语言规范化、系统语言解析、多级回退与旧�
     await writeFile(
       join(temp, 'ja.json'),
       JSON.stringify({
-        meta: { code: 'ja', nativeName: '日本語', fallback: 'en', hasTargetDictionary: false },
+        meta: { code: 'ja', nativeName: '日本語', fallback: 'en' },
         app: {},
         backend: { 'shared.msg': '日本語 {n}' },
         hud: {},
@@ -144,11 +143,7 @@ test('后端运行时 bt() 与 setActiveLocale() 多语言切换与插值行为�
     assert.equal(bt('quota.countdown.hours_mins', { hours: 2, mins: 15 }), 'Resets in 2h 15m');
     assert.equal(bt('usage.all_accounts'), 'All Accounts');
     assert.equal(bt('scanner.err.access_denied'), 'Directory access denied');
-    assert.equal(bt('candidate.route.settings'), 'Settings');
-    assert.equal(
-      bt('status.connected_adaptive_new', { version: '2.25.0', count: 12 }),
-      'Connected (Adaptive mode: v2.25.0, 12 new strings found)'
-    );
+    assert.equal(bt('status.connected_hud_disabled'), 'Connected (Session HUD disabled)');
 
     setActiveLocale('zh-Hans');
     assert.equal(getActiveLocale(), 'zh-Hans');
@@ -156,11 +151,7 @@ test('后端运行时 bt() 与 setActiveLocale() 多语言切换与插值行为�
     assert.equal(bt('quota.countdown.hours_mins', { hours: 2, mins: 15 }), '2小时 15分后重置');
     assert.equal(bt('usage.all_accounts'), '全部账号');
     assert.equal(bt('scanner.err.access_denied'), '目录访问受限');
-    assert.equal(bt('candidate.route.settings'), '设置');
-    assert.equal(
-      bt('status.connected_adaptive_new', { version: '2.25.0', count: 12 }),
-      '已连接（兼容模式：版本 2.25.0 发现 12 条新词）'
-    );
+    assert.equal(bt('status.connected_hud_disabled'), '已连接（对话状态栏已关闭）');
   } finally {
     setActiveLocale(previous);
   }
@@ -187,15 +178,18 @@ test('macOS 无 LANG 环境或遵循 AppleLanguages 时 system 语言解析与�
 
     delete process.env.GRAVITYBOX_SYSTEM_LOCALES;
     if (process.platform === 'darwin') {
+      let appleRaw = null;
       try {
-        const appleRaw = execFileSync('/usr/bin/defaults', ['read', '-g', 'AppleLanguages'], { encoding: 'utf8' });
+        appleRaw = execFileSync('/usr/bin/defaults', ['read', '-g', 'AppleLanguages'], { encoding: 'utf8' });
+      } catch {
+        // ignore if defaults AppleLanguages is absent on runner
+      }
+      if (appleRaw !== null) {
         const expected = parseAppleLanguagesOutput(appleRaw);
         if (expected.length > 0) {
           const detected = detectSystemLocales();
           assert.equal(detected[0], expected[0], 'macOS 下即使未设置 LANG/LC_ALL 也必须优先读取 AppleLanguages');
         }
-      } catch {
-        // ignore if defaults AppleLanguages is absent on runner
       }
     }
   } finally {
@@ -209,12 +203,11 @@ test('macOS 无 LANG 环境或遵循 AppleLanguages 时 system 语言解析与�
     else process.env.LC_MESSAGES = prevLcMsg;
   }
 
-  // 验证真实后端进程在无 LANG 环境下通过 --locale system + --system-locales 与 language_set 正确启用中文翻译
+  // 验证真实后端进程在无 LANG 环境下通过 --locale system + --system-locales 与 language_set 正确启用中文界面语言
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const rpc = (directory, payload) => sendBackendRpc(directory, payload, { timeoutMs: 8000 });
 
   const directory = await mkdtemp(join(tmpdir(), 'gb-i18n-ipc-'));
-  await mkdir(join(directory, '词典'), { recursive: true });
   const env = { ...process.env, GRAVITYBOX_PROBE_LS: 'false' };
   delete env.LANG;
   delete env.LC_ALL;
@@ -234,7 +227,7 @@ test('macOS 无 LANG 环境或遵循 AppleLanguages 时 system 语言解析与�
       '--app-support-dir', directory,
       '--gemini-dir', join(directory, 'gemini'),
     ],
-    { stdio: ['ignore', 'ignore', 'pipe'], env }
+    { stdio: 'ignore', env }
   );
   const closed = new Promise((resolve) => child.once('close', resolve));
   try {
@@ -250,12 +243,10 @@ test('macOS 无 LANG 环境或遵循 AppleLanguages 时 system 语言解析与�
     assert.equal(statusResp?.ok, true);
     assert.equal(statusResp.status.configuredLanguage, 'system');
     assert.equal(statusResp.status.locale, 'zh-Hans');
-    assert.equal(statusResp.status.translationEnabled, true);
 
     const switchEn = await rpc(directory, { command: 'language_set', language: 'en' });
     assert.equal(switchEn.ok, true);
     assert.equal(switchEn.status.locale, 'en');
-    assert.equal(switchEn.status.translationEnabled, false);
 
     const switchSys = await rpc(directory, {
       command: 'language_set',
@@ -265,7 +256,6 @@ test('macOS 无 LANG 环境或遵循 AppleLanguages 时 system 语言解析与�
     assert.equal(switchSys.ok, true);
     assert.equal(switchSys.status.configuredLanguage, 'system');
     assert.equal(switchSys.status.locale, 'zh-Hans');
-    assert.equal(switchSys.status.translationEnabled, true);
 
     await rpc(directory, { command: 'stop' });
     await closed;
@@ -347,7 +337,7 @@ test('P2 i18n 清理：files.optional_json_read_failed 双语可用，且 12 个
   }
 });
 
-test('P1-13 & P1-14 & P2-19: app/backend 命名空间禁绝占位符冲突重名键，中文模式暂停网页翻译时保持状态与深度扫描中文语境', async () => {
+test('P1-13 & P1-14 & P2-19: app/backend 命名空间禁绝占位符冲突重名键，中文模式关闭 HUD 时保持中文语境', async () => {
   const [zhPack, enPack] = await Promise.all([
     readFile(join(i18nDir, 'zh-Hans.json'), 'utf8').then((raw) => JSON.parse(raw)),
     readFile(join(i18nDir, 'en.json'), 'utf8').then((raw) => JSON.parse(raw)),
@@ -382,31 +372,24 @@ test('P1-13 & P1-14 & P2-19: app/backend 命名空间禁绝占位符冲突重名
     }
   }
 
-  // P2-19: 英文 category(s) 语法修正与深度扫描报告文件名双语键就绪
+  // P2-19: 英文 category(s) 语法修正
   assert.equal(enPack.app['maintenance.simple.confirm_running_detail'].includes('category(s)'), false);
   assert.equal(enPack.app['maintenance.simple.confirm_running_detail'].includes('categories'), true);
-  assert.equal(zhPack.backend['deep_scan.report_filename'], '界面深度扫描报告.md');
-  assert.equal(enPack.backend['deep_scan.report_filename'], 'UI-Deep-Scan-Report.md');
 
-  // P1-14: Controller 在 zh-Hans 环境下暂停网页翻译时，status.locale 与文案仍保持中文，不强切为英文
+  // P1-14: Controller 在 zh-Hans 环境下关闭 HUD 时，status.locale 仍保持中文，不强切为英文
   const { Controller } = await import('../dist/controller.js');
-  const { dictionaryFromEntries } = await import('../dist/dictionary.js');
   const ctrl = new Controller({
     appPath: '/nonexistent',
     profile: '/nonexistent-profile',
-    dictionary: dictionaryFromEntries({}),
     hudEnabled: false,
     locale: 'zh-Hans',
     configuredLanguage: 'zh-Hans',
     onStatus() {},
   });
   try {
-    await ctrl.pause();
-    const pausedStatus = ctrl.snapshot();
-    assert.equal(pausedStatus.mode, 'paused');
-    assert.equal(pausedStatus.translationEnabled, false);
-    assert.equal(pausedStatus.locale, 'zh-Hans');
-    assert.equal(pausedStatus.message, zhPack.backend['status.paused']);
+    const snap = ctrl.snapshot();
+    assert.equal(snap.hudEnabled, false);
+    assert.equal(snap.locale, 'zh-Hans');
   } finally {
     await ctrl.stop();
   }
@@ -488,4 +471,61 @@ test('src/** 后端所有静态 i18n 调用必须命中对应命名空间，且�
   } finally {
     setActiveLocale(prevLocale);
   }
+});
+
+test('B06-08: Windows 启动后端始终传 --locale 与 --system-locales，英文系统首启解析为 en', async () => {
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const rustBackendSrc = await readFile(join(repoRoot, 'windows/app/src-tauri/src/backend.rs'), 'utf8');
+  assert.match(rustBackendSrc, /fn GetUserPreferredUILanguages\(/);
+  assert.match(rustBackendSrc, /detect_system_preferred_locales\(/);
+  assert.match(rustBackendSrc, /\.unwrap_or\("system"\)/);
+  assert.match(rustBackendSrc, /cmd\.arg\("--system-locales"\)/);
+
+  const resolvedEn = resolveInitialRuntimeLanguage({
+    configuredLanguage: 'system',
+    systemLocales: ['en-US'],
+  });
+  assert.deepEqual(resolvedEn, { configuredLanguage: 'system', resolvedLocale: 'en' });
+
+  const resolvedZh = resolveInitialRuntimeLanguage({
+    configuredLanguage: 'system',
+    systemLocales: ['zh-CN', 'en-US'],
+  });
+  assert.deepEqual(resolvedZh, { configuredLanguage: 'system', resolvedLocale: 'zh-Hans' });
+});
+
+test('B06-09: 已退役控制命令绝不改写显示语言，且 main.ts 正确透传 applyLocalePreference 选项参数', async (t) => {
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const prevLocale = getActiveLocale();
+  t.after(() => setActiveLocale(prevLocale));
+  setActiveLocale('en');
+
+  const replies = [];
+  let appliedLocale = null;
+  const ctx = {
+    async applyLocalePreference(requested, resolved) {
+      appliedLocale = { requested, resolved };
+    },
+  };
+
+  for (const cmd of ['translation_set', 'resume', 'reapply']) {
+    const outcome = await handleSystemWriteCommand(
+      cmd,
+      cmd === 'translation_set' ? { command: cmd, enabled: true } : { command: cmd },
+      (r) => replies.push(r),
+      ctx,
+    );
+    assert.equal(outcome, 'unhandled');
+  }
+  assert.equal(replies.length, 0);
+
+  const langOutcome = await handleSystemWriteCommand('language_set', { language: 'zh-Hans' }, (r) => replies.push(r), ctx);
+  assert.equal(langOutcome, 'status');
+  assert.deepEqual(appliedLocale, { requested: 'zh-Hans', resolved: 'zh-Hans' });
+
+  const mainSrc = await readFile(join(repoRoot, 'src/main.ts'), 'utf8');
+  assert.match(
+    mainSrc,
+    /applyLocalePreference:\s*\(requested,\s*resolved\)\s*=>\s*applyLocalePreference\(requested,\s*resolved\)/,
+  );
 });

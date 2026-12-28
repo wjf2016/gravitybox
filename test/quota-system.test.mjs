@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, readFile, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AccountsManager, accountErrorCode, normalizedModelFromStored, accountCredentialReadiness, cloudOriginFromCommand } from '../dist/accounts.js';
+import { AccountsManager, accountErrorCode, normalizedModelFromStored, accountCredentialReadiness } from '../dist/accounts.js';
 import { buildLiveProbeResultFromRpc } from '../dist/account-probe.js';
 import { normalizeFraction, normalizeCloudModels, normalizeLiveModels, normalizeCloudGroups, normalizeLiveGroups,
   familyWindowsFromGroups, buildArgonStatus, buildCarbonStatus, buildStandaloneModels, applyFamilyWindows, mergeGroupSets,
   mergeGroupsWithPrevious, mergeModelsWithPrevious, mergeModelCatalogues, familyModelQuotaFromModels } from '../dist/quota.js';
 import { projectQuotaContract, buildDashboardAggregate } from '../dist/main.js';
+import { mergeLiveQuotaSnapshot } from '../dist/account-quota.js';
 
 const now = Date.now(), stamp = Math.floor(now / 1000);
 const future = new Date(now + 3600000).toISOString();
@@ -379,12 +380,58 @@ test('离线备用账号刷新绝不直连云端或 OAuth 接口，保留既有�
   }
 }));
 
-test('仅采纳官方进程的固定Google服务端点', async () => {
-  const { applicationTarget, resolveBundleLayout } = await import('../dist/application-target.js');
-  const rawLs = resolveBundleLayout(applicationTarget('stable').appPath).languageServerPath;
-  const lsCmd = /\s/.test(rawLs) ? `"${rawLs}"` : rawLs;
-  const origin = 'https://daily-cloudcode-pa.googleapis.com';
-  assert.equal(cloudOriginFromCommand(`${lsCmd} --cloud_code_endpoint ` + origin), origin);
-  assert.equal(cloudOriginFromCommand('/tmp/fake --cloud_code_endpoint ' + origin), null);
-  assert.equal(cloudOriginFromCommand(`${lsCmd} --cloud_code_endpoint https://attacker.invalid`), null);
+test('account-quota: mergeLiveQuotaSnapshot 统一保留缺失历史分组为 stale 并保守取最早 last_updated', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  const prevQuota = {
+    last_updated: nowSec - 600,
+    models: [],
+    quota_groups: [
+      {
+        group_id: 'claude',
+        display_name: 'Claude',
+        family: 'claude',
+        observed_at: nowSec - 600,
+        buckets: [{ bucket_id: 'claude-5h', window: '5h', remaining_fraction: 0.7, reset_time: futureIso }],
+      },
+      {
+        group_id: 'gemini',
+        display_name: 'Gemini',
+        family: 'gemini',
+        observed_at: nowSec - 600,
+        buckets: [{ bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, reset_time: futureIso }],
+      },
+    ],
+  };
+  const freshPartialQuota = {
+    last_updated: nowSec,
+    models: [],
+    quota_groups: [
+      {
+        group_id: 'gemini',
+        display_name: 'Gemini',
+        family: 'gemini',
+        observed_at: nowSec,
+        buckets: [{ bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.85, reset_time: futureIso }],
+      },
+    ],
+  };
+
+  const merged = mergeLiveQuotaSnapshot({
+    fresh: freshPartialQuota,
+    previous: prevQuota,
+    subscriptionTier: 'PRO',
+    baseRefreshState: { complete: true, missingWindows: [], carriedGroups: 0, carriedModels: 0 },
+    staleSeconds: 1800,
+    nowMs: nowSec * 1000,
+    source: 'live',
+  });
+
+  assert.equal(merged.complete, false);
+  assert.equal(merged.carriedGroups, 1);
+  assert.equal(merged.quota.source, 'live');
+  assert.equal(merged.quota.subscription_tier, 'PRO');
+  assert.equal(merged.quota.last_updated, nowSec - 600);
+  assert.equal(merged.quota.quota_groups.length, 2);
+  assert.equal(merged.quota.refresh_state.carriedGroups, 1);
 });

@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { basename, join, win32 as win32Path } from 'node:path';
 import { promisify } from 'node:util';
 import type { CDP } from './cdp.js';
-import { compareLayers } from './dictionary.js';
+import { compareAppVersions } from './semver.js';
 import { defaultAntigravityProfileDir, isWindows, processTree, type Win32ProcessTreeEntry } from './platform/index.js';
 
 const execFileRaw = promisify(execFile);
@@ -66,13 +66,28 @@ export function sanitizeHostLabel(raw: unknown): string {
 }
 
 /**
- * 清洗主机显示名为纯主机名（剥离 UI 层可能拼接的 `SSH:` / `SSH · ` 前缀并规整空白）。
+ * 清洗主机显示名为纯主机名（与 macOS/Windows 三端统一：剥离 `SSH:` / `SSH · ` / `SSH - ` / `host:` 前缀、离线后缀并拒绝裸 `ssh`）。
  */
 export function cleanHostLabel(raw: unknown): string {
   const sanitized = sanitizeHostLabel(raw);
   if (!sanitized) return '';
-  const stripped = sanitized.replace(/^(?:SSH\s*(?:[:·]|-\s)\s*)+/i, '').trim();
-  return stripped.slice(0, 256);
+  let result = sanitized;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const withoutSuffix = result.replace(/(?:\s*(?:（离线）|\(离线\)|\(Offline\)))+$/i, '').trim();
+    if (withoutSuffix !== result) {
+      result = withoutSuffix;
+      changed = true;
+    }
+    const withoutPrefix = result.replace(/^(?:ssh\s*(?:[:·]|-\s)\s*|host:\s*)+/i, '').trim();
+    if (withoutPrefix !== result) {
+      result = withoutPrefix;
+      changed = true;
+    }
+  }
+  if (!result || result.toLowerCase() === 'ssh') return '';
+  return result.slice(0, 256);
 }
 
 /**
@@ -82,7 +97,7 @@ export function supportsSshRemoteBridge(appVersion: string | undefined): boolean
   if (typeof appVersion !== 'string') return false;
   const trimmed = appVersion.trim();
   if (!/^\d+\.\d+\.\d+/.test(trimmed)) return false;
-  return compareLayers(`${trimmed}.json`, '2.33.0.json') >= 0;
+  return compareAppVersions(trimmed, '2.33.0') >= 0;
 }
 
 /**
@@ -116,14 +131,15 @@ export async function probeMainWorldSshRemote(
         timer = setTimeout(() => reject(new Error('ssh_probe_timeout')), timeoutMs);
       }),
     ]);
-    if (!raw || typeof raw !== 'object' || (raw as any).ready !== true) {
+    const rawObj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    if (!rawObj || rawObj.ready !== true) {
       return { ready: false };
     }
     return {
       ready: true,
-      kind: typeof (raw as any).kind === 'string' ? (raw as any).kind : undefined,
-      currentHost: sanitizeHostLabel((raw as any).currentHost),
-      connectedCount: Number.isFinite((raw as any).connectedCount) ? Number((raw as any).connectedCount) : 0,
+      kind: typeof rawObj.kind === 'string' ? rawObj.kind : undefined,
+      currentHost: sanitizeHostLabel(rawObj.currentHost),
+      connectedCount: typeof rawObj.connectedCount === 'number' && Number.isFinite(rawObj.connectedCount) ? rawObj.connectedCount : 0,
     };
   } catch {
     return { ready: false };
@@ -296,16 +312,65 @@ export async function hasActiveAntigravitySshTunnel(
 
 const LOG_TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d{3})?)/;
 
+const processStartMsCache = new Map<number, { checkedAt: number; startMs?: number }>();
+
+/**
+ * 查询指定 PID 的进程启动时间戳（毫秒），用于限定 `main.log` 校验窗口。
+ * 无法安全获取时返回 `undefined`，调用方须降级为 `'process'`，绝不信任无界历史日志。
+ */
+export async function resolveProcessStartTimeMs(
+  pid: number,
+  deps?: { execFile?: ExecFileFn }
+): Promise<number | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  if (!deps?.execFile) {
+    const cached = processStartMsCache.get(pid);
+    if (cached && Date.now() - cached.checkedAt < 60_000) {
+      return cached.startMs;
+    }
+  }
+  if (isWindows() && !deps?.execFile) {
+    return undefined;
+  }
+  const exec = deps?.execFile ?? defaultExecFile;
+  try {
+    const { stdout } = await exec('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+      timeout: 1500,
+      maxBuffer: 64 * 1024,
+    });
+    const firstLine = stdout.split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? '';
+    const parsedMs = firstLine ? Date.parse(firstLine) : Number.NaN;
+    const result = Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : undefined;
+    if (!deps?.execFile) {
+      processStartMsCache.set(pid, { checkedAt: Date.now(), startMs: result });
+      if (processStartMsCache.size > 32) {
+        const oldest = processStartMsCache.keys().next().value;
+        if (oldest !== undefined) processStartMsCache.delete(oldest);
+      }
+    }
+    return result;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * 可选只读增强校验：读取 Antigravity main.log 末尾 256KB，确认当前进程周期内的连接端口记录。
- * 日志轮转或延迟刷盘时安全返回 false，不作为硬阻断。
+ * 要求必须提供真实 `hostLabel`（禁止 `'SSH Host'` 通用回退）；调用方（`verifyRemotePageWindow`）
+ * 须传入当前主进程启动时间 `sinceMs`，无法获取时降级 `'process'`。
  */
 export async function matchMainLogRemotePort(
   originPort: string,
   hostLabel: string,
   options?: { logPath?: string; sinceMs?: number }
 ): Promise<boolean> {
-  if (!originPort || !hostLabel) return false;
+  if (!originPort || !hostLabel || hostLabel === 'SSH Host') return false;
+  if (
+    options?.sinceMs !== undefined &&
+    (typeof options.sinceMs !== 'number' || !Number.isFinite(options.sinceMs) || options.sinceMs <= 0)
+  ) {
+    return false;
+  }
   const defaultLogPath = isWindows()
     ? join(defaultAntigravityProfileDir(), 'logs', 'main.log')
     : join(homedir(), 'Library', 'Logs', 'Antigravity', 'main.log');
@@ -331,11 +396,10 @@ export async function matchMainLogRemotePort(
         if (!needles.some(needle => line.includes(needle))) continue;
         if (options?.sinceMs !== undefined) {
           const tsMatch = line.match(LOG_TIMESTAMP_RE);
-          if (tsMatch) {
-            const parsedMs = Date.parse(tsMatch[1]!.replace(' ', 'T'));
-            if (Number.isFinite(parsedMs) && parsedMs < options.sinceMs - 10_000) {
-              continue;
-            }
+          if (!tsMatch) continue;
+          const parsedMs = Date.parse(tsMatch[1]!.replace(' ', 'T'));
+          if (!Number.isFinite(parsedMs) || parsedMs < options.sinceMs - 10_000) {
+            continue;
           }
         }
         return true;
@@ -408,12 +472,22 @@ export async function verifyRemotePageWindow(params: {
     return { status: 'rejected', reason: 'no_active_ssh_tunnel' };
   }
 
-  const hostLabel = cleanHostLabel(probe.currentHost) || 'SSH Host';
+  const cleanedHost = cleanHostLabel(probe.currentHost);
+  const hostLabel = cleanedHost || 'SSH Host';
   const origin = parsedUrl.origin;
-  const logMatched = await matchMainLogRemotePort(parsedUrl.port, hostLabel, {
-    logPath: params.deps?.logPath,
-    sinceMs: params.deps?.mainLogSinceMs,
-  });
+  const effectiveSinceMs =
+    typeof params.deps?.mainLogSinceMs === 'number' &&
+    Number.isFinite(params.deps.mainLogSinceMs) &&
+    params.deps.mainLogSinceMs > 0
+      ? params.deps.mainLogSinceMs
+      : await resolveProcessStartTimeMs(params.antigravityPid, params.deps);
+  const logMatched =
+    Boolean(cleanedHost) && effectiveSinceMs !== undefined
+      ? await matchMainLogRemotePort(parsedUrl.port, cleanedHost, {
+          logPath: params.deps?.logPath,
+          sinceMs: effectiveSinceMs,
+        })
+      : false;
 
   return {
     status: 'verified',

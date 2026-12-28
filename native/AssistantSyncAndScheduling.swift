@@ -2,20 +2,13 @@ import Cocoa
 
 extension Assistant {
     func standbyRefreshMode(_ acc: [String: Any]) -> String? {
-        if let activeRemoteIds = acc["activeRemoteEnvIds"] as? [String], !activeRemoteIds.isEmpty {
-            return nil
-        }
-        if quotaSourceEnvironment(forAccount: acc) != nil {
-            return nil
-        }
         let remoteHosts = canonicalRemoteHosts()
-        if !remoteHosts.isEmpty && SshEnvironmentResolver.matchingHosts(forAccount: acc, hosts: remoteHosts).contains(where: { $0.state == .online }) {
-            return nil
-        }
-        guard let status = acc["standbyRefreshStatus"] as? [String: Any],
-              let mode = status["mode"] as? String else { return nil }
-        let trimmed = mode.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        let matching = remoteHosts.isEmpty ? [] : SshEnvironmentResolver.matchingHosts(forAccount: acc, hosts: remoteHosts)
+        return SshEnvironmentResolver.resolveStandbyRefreshMode(
+            forAccount: acc,
+            matchingHosts: matching,
+            sourceEnvironment: quotaSourceEnvironment(forAccount: acc)
+        )
     }
 
     func isStandbySnapshotOnly(_ acc: [String: Any]) -> Bool {
@@ -217,11 +210,14 @@ extension Assistant {
     func configureRefreshTimer(){
         guard !quitting else { return }
         timer?.invalidate()
-        // 前台可见/菜单展开采用 3s；全隐藏驻留健康态靠 status.json 文件事件实时推送，轮询兜底放宽至 60s（不健康/任务中保持 12s）。
+        // 前台健康稳态已由 status.json 文件事件实时推送（~40ms），轮询降级为 15s ETag 轻量心跳；
+        // 仅在活跃任务/配额刷新期间保持 3s；全隐藏健康态放宽至 60s（不健康/任务中保持 12s）。
         let visible = menuTracking || contentVisible
-        let hiddenHealthy = !visible && reachable && !quotaRefreshing && pendingAccountTaskId == nil
-        let interval: TimeInterval = visible ? 3 : (hiddenHealthy ? 60 : 12)
-        let tolerance: TimeInterval = visible ? 0.5 : (hiddenHealthy ? 15 : 3)
+        let activeBusy = quotaRefreshing || pendingAccountTaskId != nil
+        let hiddenHealthy = !visible && reachable && !activeBusy
+        let visibleSteady = visible && reachable && !activeBusy
+        let interval: TimeInterval = visible ? (visibleSteady ? 15 : 3) : (hiddenHealthy ? 60 : 12)
+        let tolerance: TimeInterval = visible ? (visibleSteady ? 2.0 : 0.5) : (hiddenHealthy ? 15 : 3)
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.refresh() }
         timer?.tolerance = tolerance
         if let timer { RunLoop.main.add(timer, forMode: .common) }
@@ -245,12 +241,13 @@ extension Assistant {
         #endif
     }
 
-    func windowWillClose(_ notification:Notification){DispatchQueue.main.async{[weak self]in guard let self else{return};PosterExportRenderer.hideOffscreenHostIfIdle();self.configureRefreshTimer();self.syncActivationPolicy()}}
-    func windowDidMiniaturize(_ notification:Notification){configureRefreshTimer();syncActivationPolicy()}
-    func windowDidDeminiaturize(_ notification:Notification){configureRefreshTimer();syncActivationPolicy();refresh()}
+    func windowWillClose(_ notification:Notification){DispatchQueue.main.async{[weak self]in guard let self else{return};PosterExportRenderer.hideOffscreenHostIfIdle();self.scheduleIdleWindowRelease();self.configureRefreshTimer();self.syncActivationPolicy()}}
+    func windowDidMiniaturize(_ notification:Notification){cancelIdleWindowRelease();configureRefreshTimer();syncActivationPolicy()}
+    func windowDidDeminiaturize(_ notification:Notification){cancelIdleWindowRelease();configureRefreshTimer();syncActivationPolicy();refresh()}
     func windowDidChangeOcclusionState(_ notification:Notification){
         configureRefreshTimer()
         if contentVisible {
+            cancelIdleWindowRelease()
             updateViews()
             refresh()
         }
@@ -292,20 +289,52 @@ extension Assistant {
         if reachable, let instance = statusEnvironmentInstanceId {
             request["environmentsInstanceIdSince"] = instance
         }
+        if reachable, !lastStatusEtag.isEmpty, lastStatusIncludeAccounts == includeAccounts {
+            request["statusEtagSince"] = lastStatusEtag
+        }
         bridge.send(request) { [weak self] result in guard let self else { return }; self.refreshInFlight = false
+            var shouldUpdateViews = true
             switch result {
             case .success(let value):
+                let wasReachable = self.reachable
                 self.updateManager.cleanupAfterSuccessfulLaunch()
+                self.reachable = true; self.recoveryAttempts = 0; self.autoRestartAttempts = 0
+                if !wasReachable {
+                    self.usageFetchErrorsByPeriod.removeAll()
+                    self.usageNextRetryAtByPeriod.removeAll()
+                }
+                if let incomingEtag = value["statusEtag"] as? String, !incomingEtag.isEmpty {
+                    self.lastStatusEtag = incomingEtag
+                    self.lastStatusIncludeAccounts = includeAccounts
+                }
+                if value["notModified"] as? Bool == true {
+                    shouldUpdateViews = !wasReachable
+                    if includeAccounts {
+                        let periodicAccountRefreshDue = !self.accountListInFlight
+                            && (self.menuTracking || (self.contentVisible && self.currentPage == 1))
+                            && Date().timeIntervalSince(self.lastAccountListFetchAt) >= 45.0
+                        if (!self.hasLoadedAccountsOnce && !self.accountListInFlight) || periodicAccountRefreshDue {
+                            self.fetchAccountList(notifyPage: true)
+                        }
+                    }
+                    if !wasReachable {
+                        self.triggerActivePageRefreshAfterReconnect()
+                    }
+                    self.checkAndTriggerOverdueQuotaRefreshIfNeeded()
+                    break
+                }
                 let prevRemoteSyncRevision = self.statusValue.remoteSyncRevision
                 let prevEnvironmentsRevision = self.environmentsRevision
                 let prevEnvironmentInstanceId = self.statusEnvironmentInstanceId
                 let prevFocusedContextKey = self.statusValue.focusedContextKey
-                self.reachable = true; self.recoveryAttempts = 0; self.autoRestartAttempts = 0
                 var raw=value["status"] as? [String:Any] ?? [:]
                 raw["taskRevision"]=value["taskRevision"];raw["runningTasks"]=value["runningTasks"]
                 if raw["environments"] == nil, let topEnvs = value["environments"] { raw["environments"] = topEnvs }
                 if raw["environmentsRevision"] == nil, let topEnvRev = value["environmentsRevision"] { raw["environmentsRevision"] = topEnvRev }
                 if raw["focusedEnvironmentId"] == nil, let topFocused = value["focusedEnvironmentId"] { raw["focusedEnvironmentId"] = topFocused }
+                if let pid = (raw["pid"] as? NSNumber)?.int32Value ?? self.bridge.ownedPID {
+                    self.lastObservedBackendPid = pid
+                }
                 self.statusValue=self.mergeStatusSnapshot(raw, previous:self.statusValue)
                 let incomingEnvRev = (raw["environmentsRevision"] as? NSNumber)?.intValue ?? (raw["environmentsRevision"] as? Int)
                 if raw["environments"] != nil {
@@ -314,10 +343,11 @@ extension Assistant {
                 }
                 let incomingFocusedEnv = (raw["focusedEnvironmentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let incomingFocusedKey = (raw["focusedContextKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasChangedFocusedEnv = incomingFocusedEnv.map { !$0.isEmpty && $0 != self.focusedEnvironmentId } ?? false
                 let shouldSyncEnvironments = raw["environments"] != nil
                     || raw["remoteSessions"] != nil
                     || (incomingEnvRev != nil && incomingEnvRev != prevEnvironmentsRevision)
-                    || (incomingFocusedEnv != nil && !incomingFocusedEnv!.isEmpty && incomingFocusedEnv != self.focusedEnvironmentId)
+                    || hasChangedFocusedEnv
                     || (incomingFocusedKey != nil && incomingFocusedKey != prevFocusedContextKey)
                 if shouldSyncEnvironments {
                     self.syncEnvironmentsFromPayload(raw, notifyUI: true, notifyMenuPanel: false)
@@ -360,8 +390,12 @@ extension Assistant {
                 }
                 self.checkAndTriggerOverdueQuotaRefreshIfNeeded()
                 self.handlePricingRevisionIfChanged()
+                if !wasReachable {
+                    self.triggerActivePageRefreshAfterReconnect()
+                }
             case .failure:
                 self.reachable = false
+                self.lastStatusEtag = ""
                 self.statusEnvironmentInstanceId = nil
                 self.statusEnvironmentRevision = -1
                 self.failPendingQuotaRefresh(L10n.t("assistant.service_disconnected_keep_quota", fallback: "本机服务连接中断，保留上次配额"))
@@ -375,7 +409,9 @@ extension Assistant {
                     }
                 }
             }
-            self.updateViews()
+            if shouldUpdateViews {
+                self.updateViews()
+            }
             if !self.quitting && (self.pendingRefreshRequested || self.pendingTaskPollRequested) {
                 let needsFull = self.pendingRefreshRequested
                 self.pendingRefreshRequested = false
@@ -437,6 +473,28 @@ extension Assistant {
         }
     }
 
+    /// 当后端从启动/断连态恢复为 reachable 时，立即唤醒当前活跃页面拉取实时数据，消除启动期报错残留或 15s 退避等待。
+    func triggerActivePageRefreshAfterReconnect() {
+        guard reachable, !quitting else { return }
+        if contentVisible || window?.isVisible == true {
+            switch currentPage {
+            case 0:
+                overview?.update(force: true)
+            case 1:
+                accountsPage?.update()
+            case 2:
+                usagePage?.update(force: true)
+            case 3:
+                insightsPage?.update()
+            default:
+                break
+            }
+        }
+        if isMenuPanelShown || menuTracking {
+            menuPanelController?.syncFromAssistant()
+        }
+    }
+
     func updateViews() {
         if Design.isTrackingPopUpMenu {
             pendingViewUpdateAfterPopUpMenu = true
@@ -477,7 +535,28 @@ extension Assistant {
         if !statusValue.activeAccountEmail.isEmpty { known.append(statusValue.activeAccountEmail) }
         known.append(contentsOf: remoteSessions.compactMap { ($0["email"] as? String) ?? ($0["accountEmail"] as? String) })
         known.append(contentsOf: backendEnvironmentNodes.map(\.email))
-        return AccountIdentity.maskEmailsInText(raw, knownEmails: known, masked: true)
+
+        var hostReplacements: [(token: String, replacement: String)] = []
+        let appendHost: (String, String?) -> Void = { rawHost, envId in
+            let cleaned = SshEnvironmentResolver.cleanHostLabel(rawHost)
+            let token = cleaned.isEmpty ? rawHost.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+            guard token.count >= 2 else { return }
+            let repl = SshEnvironmentResolver.displayHostLabel(token, environmentId: envId, masked: true)
+            hostReplacements.append((token: token, replacement: repl))
+        }
+        for host in statusValue.activeSshHosts {
+            appendHost(host, nil)
+        }
+        for session in remoteSessions {
+            let envId = (session["environmentId"] as? String) ?? (session["environment_id"] as? String)
+            if let host = (session["hostLabel"] as? String) ?? (session["host"] as? String) ?? (session["environmentLabel"] as? String) {
+                appendHost(host, envId)
+            }
+        }
+        for node in backendEnvironmentNodes where node.kind == "ssh" || node.environmentId.hasPrefix("ssh:") {
+            appendHost(node.hostLabel, node.environmentId)
+        }
+        return AccountIdentity.maskSensitiveText(raw, knownEmails: known, hostReplacements: hostReplacements, masked: true)
     }
 
     func showMessage(_ message: String, error: Bool = false) {
@@ -522,9 +601,14 @@ extension Assistant {
                 guard let data = try? Data(contentsOf: statusURL),
                       let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.bridge.ownedPID == nil || (raw["pid"] as? NSNumber)?.int32Value == self.bridge.ownedPID else { return }
+                    let rawPid = (raw["pid"] as? NSNumber)?.int32Value
+                    guard let self, self.bridge.ownedPID == nil || rawPid == self.bridge.ownedPID else { return }
                     let rawTaskRev = raw["taskRevision"] as? Int ?? 0
-                    if self.reachable && rawTaskRev < self.statusValue.taskRevision { return }
+                    let pidChanged = rawPid != nil && self.lastObservedBackendPid != nil && rawPid != self.lastObservedBackendPid
+                    if self.reachable && !pidChanged && rawTaskRev < self.statusValue.taskRevision { return }
+                    if let rawPid {
+                        self.lastObservedBackendPid = rawPid
+                    }
                     let wasReachable = self.reachable
                     let taskChanged = self.statusValue.taskRevision != rawTaskRev
                     let prevRemoteSyncRevision = self.statusValue.remoteSyncRevision
@@ -532,6 +616,7 @@ extension Assistant {
                     let prevEnvironmentInstanceId = self.statusEnvironmentInstanceId
                     self.reachable = true
                     self.recoveryAttempts = 0
+                    self.lastStatusEtag = ""
                     self.statusValue = self.mergeStatusSnapshot(raw, previous: self.statusValue)
                     let incomingEnvInstanceId = (raw["environmentsInstanceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let incomingEnvInstanceId, !incomingEnvInstanceId.isEmpty {
@@ -551,6 +636,11 @@ extension Assistant {
                     }
                     self.handlePricingRevisionIfChanged()
                     self.updateViews()
+                    if !wasReachable {
+                        self.usageFetchErrorsByPeriod.removeAll()
+                        self.usageNextRetryAtByPeriod.removeAll()
+                        self.triggerActivePageRefreshAfterReconnect()
+                    }
                     if !wasReachable || (taskChanged && (self.pendingAccountTaskId != nil || self.quotaRefreshing)) {
                         self.refresh()
                     }
@@ -564,7 +654,6 @@ extension Assistant {
     /// 合并 status.json 快照：其中缺失的账号字段沿用上一次 socket status 的值，避免账号/费用 UI 瞬时清空。
     func mergeStatusSnapshot(_ raw: [String: Any], previous: LiveStatus) -> LiveStatus {
         var merged = LiveStatus(raw)
-        if raw["translationEnabled"] == nil { merged.translationEnabled = previous.translationEnabled }
         if raw["hudEnabled"] == nil { merged.hudEnabled = previous.hudEnabled }
         if raw["activeAccountEmail"] == nil { merged.activeAccountEmail = previous.activeAccountEmail }
         if raw["activeFiveHourQuota"] == nil { merged.activeFiveHourQuota = previous.activeFiveHourQuota }
@@ -585,11 +674,6 @@ extension Assistant {
             let resolvedLang = L10n.shared.resolveLocale(langTarget)
             merged.configuredLanguage = langTarget
             merged.locale = resolvedLang
-            let explicitDisabled = configuration?.value.translationEnabled == false
-            merged.translationEnabled = resolvedLang != "en" && !explicitDisabled
-        }
-        if let transTarget = pendingTranslationTarget {
-            merged.translationEnabled = transTarget
         }
         if let hudTarget = pendingHudTarget {
             merged.hudEnabled = hudTarget

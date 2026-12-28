@@ -3,15 +3,30 @@ name: Sync Homebrew Tap
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: '已公开的正式版本标签（如 v1.4.0）'
+        required: true
+        type: string
+      allow_skip_missing_token:
+        description: '缺少 HOMEBREW_TAP_TOKEN 时仅告警跳过（由 publish-release.yml 链式调用时启用）'
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      HOMEBREW_TAP_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
-        description: '已公开的正式版本标签（如 v1.3.1）'
+        description: '已公开的正式版本标签（如 v1.4.0）'
         required: true
         type: string
 
 permissions:
   contents: read
+  attestations: read
 
 concurrency:
   group: sync-homebrew-tap
@@ -21,45 +36,63 @@ jobs:
   sync-cask:
     name: Update Enzoo404/homebrew-tap Cask
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.release.draft == false && github.event.release.prerelease == false)
+      (github.event_name == 'release' && github.event.release.draft == false && github.event.release.prerelease == false) ||
+      (github.event_name != 'release' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      ALLOW_SKIP_MISSING_TOKEN: ${{ inputs.allow_skip_missing_token == true || (github.event_name == 'release' && inputs.tag == '') }}
     steps:
-      - name: Validate Tag & Token
+      - name: Validate Ref, Tag & Token
+        id: guard
         shell: bash
         run: |
           set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" != "release" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "仅允许从 refs/heads/main 触发 Homebrew Tap 同步，当前：$GITHUB_REF" >&2
+            exit 1
+          fi
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
             echo "仅同步 vX.Y.Z 正式版本标签，当前：$RELEASE_TAG" >&2
             exit 1
           }
           if [ -z "$TAP_TOKEN" ]; then
-            echo "缺少 Secret HOMEBREW_TAP_TOKEN，无法推送至 Enzoo404/homebrew-tap" >&2
-            exit 1
+            if [ "$ALLOW_SKIP_MISSING_TOKEN" != "true" ]; then
+              echo "缺少 Secret HOMEBREW_TAP_TOKEN，无法推送至 Enzoo404/homebrew-tap" >&2
+              exit 1
+            fi
+            echo "::warning title=Homebrew Tap 同步已跳过::未配置 Secret HOMEBREW_TAP_TOKEN，已跳过 ${RELEASE_TAG} 的自动同步。"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Main Repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.guard.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           path: main-repo
+          persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.guard.outputs.enabled == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
 
       - name: Verify Published Release State & Download Assets
+        if: steps.guard.outputs.enabled == 'true'
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
           DMG_NAME="GravityBox-${VERSION}-arm64.dmg"
-          REL_JSON=$(gh api "repos/${{ github.repository }}/releases/tags/${RELEASE_TAG}")
+          REL_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")
           node -e '
             const rel = JSON.parse(process.argv[1]);
             if (rel.draft !== false || rel.prerelease !== false) {
@@ -70,20 +103,23 @@ jobs:
           DL_DIR="$RUNNER_TEMP/gravitybox-tap-assets"
           mkdir -p "$DL_DIR"
           gh release download "$RELEASE_TAG" \
-            --repo "${{ github.repository }}" \
+            --repo "$GITHUB_REPOSITORY" \
             --pattern "release-manifest.json" \
+            --pattern "${DMG_NAME}" \
             --pattern "${DMG_NAME}.sha256" \
             --dir "$DL_DIR"
+          gh attestation verify "$DL_DIR/$DMG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+            --source-ref "refs/tags/${RELEASE_TAG}"
+          # shellcheck disable=SC2016
           node -e '
             const fs = require("node:fs");
             const crypto = require("node:crypto");
-            const { execFileSync } = require("node:child_process");
             const path = require("node:path");
             const rel = JSON.parse(process.argv[1]);
             const dmgName = process.argv[2];
             const dlDir = process.argv[3];
-            const repo = process.argv[4];
-            const tag = process.argv[5];
             const sidecar = fs.readFileSync(path.join(dlDir, dmgName + ".sha256"), "utf8").trim().split(/\s+/)[0].toLowerCase();
             const dmgAsset = (rel.assets || []).find(a => a.name === dmgName);
             if (!dmgAsset) {
@@ -96,27 +132,26 @@ jobs:
                 console.error(`SHA-256 与 Release 资产摘要不一致: sidecar=${sidecar}, api=${apiHash}`);
                 process.exit(1);
               }
-            } else {
-              // 11-04: 远端 API 缺失有效 sha256 摘要时绝不静默跳过，下载真实安装包复算字节摘要。
-              execFileSync("gh", ["release", "download", tag, "--repo", repo, "--pattern", dmgName, "--dir", dlDir], { stdio: "inherit" });
-              const actualHash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dlDir, dmgName))).digest("hex");
-              if (actualHash !== sidecar) {
-                console.error(`下载 DMG 实测 SHA-256 与 sidecar 不一致: sidecar=${sidecar}, actual=${actualHash}`);
-                process.exit(1);
-              }
             }
-          ' "$REL_JSON" "$DMG_NAME" "$DL_DIR" "${{ github.repository }}" "$RELEASE_TAG"
+            const actualHash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dlDir, dmgName))).digest("hex");
+            if (actualHash !== sidecar) {
+              console.error(`下载 DMG 实测 SHA-256 与 sidecar 不一致: sidecar=${sidecar}, actual=${actualHash}`);
+              process.exit(1);
+            }
+          ' "$REL_JSON" "$DMG_NAME" "$DL_DIR"
           echo "DL_DIR=$DL_DIR" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Checkout Homebrew Tap Repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.guard.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Enzoo404/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap-repo
 
       - name: Render & Verify Casks/gravitybox.rb
+        if: steps.guard.outputs.enabled == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -135,6 +170,7 @@ jobs:
             --check
 
       - name: Commit & Push Updated Cask
+        if: steps.guard.outputs.enabled == 'true'
         working-directory: tap-repo
         shell: bash
         run: |

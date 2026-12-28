@@ -296,11 +296,11 @@ test('quota_cycle_snapshots persists in usage-ledger-v2.sqlite keeping user_vers
     assert.equal(row.last_observed_at, t3);
     assert.equal(row.observation_count, 3);
 
-    // Verify PRAGMA user_version stays 2 and 0600 permissions on POSIX
+    // Verify PRAGMA user_version stays 3 and 0600 permissions on POSIX
     const db = new DatabaseSync(ledger.path, { readOnly: true });
     try {
       const uv = Number(db.prepare('PRAGMA user_version').get()?.user_version);
-      assert.equal(uv, 2);
+      assert.equal(uv, 3);
     } finally {
       db.close();
     }
@@ -310,7 +310,7 @@ test('quota_cycle_snapshots persists in usage-ledger-v2.sqlite keeping user_vers
     }
   } finally {
     await ledger.close(1000);
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -383,8 +383,8 @@ test('UsageStatsManager throttles unchanged observations and AccountsManager tri
     assert.equal(observed[0].environmentKind, 'local');
   } finally {
     await usageManager.shutdown(1000);
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(geminiDir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(geminiDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

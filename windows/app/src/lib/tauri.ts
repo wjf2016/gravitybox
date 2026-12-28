@@ -8,28 +8,18 @@ import type {
   SafeRelaunchResult,
   UiConfig,
 } from './types';
+import { createDefaultUiConfig } from './ui-config-defaults';
+
+import {
+  BackendRequestError,
+  isBackendRequestError,
+  unwrapBackendResponse,
+} from './backend-response';
+
+export { BackendRequestError, isBackendRequestError, unwrapBackendResponse };
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-}
-
-export class BackendRequestError extends Error {
-  readonly errorCode?: string;
-  readonly payload?: Record<string, unknown>;
-
-  constructor(
-    message: string,
-    options?: { errorCode?: string; payload?: Record<string, unknown> },
-  ) {
-    super(message);
-    this.name = 'BackendRequestError';
-    this.errorCode = options?.errorCode;
-    this.payload = options?.payload;
-  }
-}
-
-export function isBackendRequestError(err: unknown): err is BackendRequestError {
-  return err instanceof BackendRequestError;
 }
 
 export async function backendRequestRaw<T = Record<string, unknown>>(
@@ -45,22 +35,7 @@ export async function backendRequest<T = Record<string, unknown>>(
   payload: Record<string, unknown>,
 ): Promise<T> {
   const res = await backendRequestRaw<T>(payload);
-  if (!res || typeof res !== 'object' || Array.isArray(res)) {
-    throw new BackendRequestError('Invalid backend response');
-  }
-  const rec = res as Record<string, unknown>;
-  if (rec.ok !== true) {
-    const message =
-      (typeof rec.error === 'string' && rec.error.trim()) ||
-      (typeof rec.message === 'string' && rec.message.trim()) ||
-      'Backend request failed';
-    const errorCode =
-      typeof rec.errorCode === 'string' && rec.errorCode.trim()
-        ? rec.errorCode.trim()
-        : undefined;
-    throw new BackendRequestError(message, { errorCode, payload: rec });
-  }
-  return res;
+  return unwrapBackendResponse<T>(res);
 }
 
 export async function restartBackend(): Promise<void> {
@@ -86,7 +61,7 @@ export async function installWindowsUpdate(version: string, expectedSha256?: str
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
-      version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.0',
+      version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.5',
       stateDir: 'C:\\Users\\demo\\AppData\\Roaming\\GravityBox',
       pipeName: '\\\\.\\pipe\\gravitybox-dev',
       osLabel: 'Windows x86_64',
@@ -96,7 +71,7 @@ export async function getAppInfo(): Promise<AppInfo> {
         installDir: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity',
         exePath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe',
         installed: true,
-        version: '2.34.0',
+        version: '2.43.1',
         running: false,
         debugPortReady: false,
       },
@@ -143,6 +118,7 @@ export async function getAntigravityRunning(): Promise<boolean> {
 
 const ALLOWED_EXTERNAL_HOSTS = new Set([
   'github.com',
+  'gravitybox.zanenx.com',
   'raw.githubusercontent.com',
   'cdn.jsdelivr.net',
   'accounts.google.com',
@@ -211,30 +187,7 @@ export async function setAutostart(enabled: boolean): Promise<void> {
 
 export async function loadUiConfig(): Promise<UiConfig> {
   if (!isTauriRuntime()) {
-    return {
-      schema: 2,
-      lastPage: 0,
-      lastPageKey: 'overview',
-      navigationVersion: 6,
-      quotaRefreshMinutes: 0,
-      hudEnabled: true,
-      autoPricingSyncEnabled: false,
-      autoDictionarySyncEnabled: false,
-      launchAntigravityOnStart: false,
-      syncAntigravityLifecycle: false,
-      autoUpdateEnabled: false,
-      accountsCollapsed: false,
-      menuSelectedTab: 0,
-      menuUsagePeriod: 0,
-      menuUsageEnvironmentId: 'all',
-      menuTrendMetric: 'tokens',
-      applicationChannel: 'stable',
-      appLanguage: 'system',
-      themeMode: 'system',
-      antigravityProxyMode: 'off',
-      antigravityProxyManualUrl: '',
-      privacyMaskAccounts: false,
-    };
+    return createDefaultUiConfig();
   }
   return invoke<UiConfig>('load_ui_config');
 }
@@ -312,9 +265,37 @@ export async function saveCsvFile(path: string, content: string): Promise<void> 
   await invoke('save_csv_file', { path, content });
 }
 
-export async function saveBinaryFile(path: string, bytes: Uint8Array, format: 'png' | 'pdf'): Promise<void> {
+export async function saveBinaryFile(path: string, bytes: Uint8Array, format: 'png'): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('save_binary_file', { path, bytes: Array.from(bytes), format });
+}
+
+export async function pngBatchOpen(parentDir: string, folderBaseName: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Not running inside GravityBox desktop runtime');
+  }
+  return invoke<string>('png_batch_open', { parentDir, folderBaseName });
+}
+
+export async function pngBatchWrite(sessionId: string, fileName: string, bytes: Uint8Array): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('png_batch_write', { sessionId, fileName, bytes: Array.from(bytes) });
+}
+
+export async function pngBatchCommit(sessionId: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Not running inside GravityBox desktop runtime');
+  }
+  return invoke<string>('png_batch_commit', { sessionId });
+}
+
+export async function pngBatchAbort(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('png_batch_abort', { sessionId });
+  } catch {
+    // Best-effort cleanup
+  }
 }
 
 export async function openExportStream(path: string, format: 'json' | 'csv'): Promise<string> {
@@ -382,16 +363,6 @@ export async function pickSavePngPath(title: string, defaultPath: string): Promi
     title,
     defaultPath,
     filters: [{ name: 'PNG', extensions: ['png'] }],
-  });
-  return result ?? null;
-}
-
-export async function pickSavePdfPath(title: string, defaultPath: string): Promise<string | null> {
-  if (!isTauriRuntime()) return null;
-  const result = await dialogSave({
-    title,
-    defaultPath,
-    filters: [{ name: 'PDF', extensions: ['pdf'] }],
   });
   return result ?? null;
 }

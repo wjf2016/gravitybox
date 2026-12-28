@@ -1,27 +1,17 @@
 # GravityBox Windows Scoop Bucket 分发说明
 
-本目录维护 Windows x64 便携版的 Scoop Manifest 模板与自动同步工作流示例（严格隔离于 macOS `sourceDigest` 之外）。
+维护 Windows x64 便携版 Scoop Manifest 模板与自动同步（独立于 macOS `sourceDigest`）。
 
-## 1. 本地生成与校验 Manifest
-
-在已构建 `成品/GravityBox-<ver>-win-x64.zip.sha256` 后，可直接渲染并校验：
+## 1. 本地生成与校验
 
 ```bash
-node tools/update-scoop-manifest.mjs \
-  --version 1.3.1 \
-  --sidecar 成品/GravityBox-1.3.1-win-x64.zip.sha256 \
-  --out build/scoop/gravitybox.json
-
-node tools/update-scoop-manifest.mjs \
-  --version 1.3.1 \
-  --sidecar 成品/GravityBox-1.3.1-win-x64.zip.sha256 \
-  --out build/scoop/gravitybox.json \
-  --check
+node tools/update-scoop-manifest.mjs --version <ver> --sidecar 成品/GravityBox-<ver>-win-x64.zip.sha256 --out build/scoop/gravitybox.json
+node tools/update-scoop-manifest.mjs --version <ver> --sidecar 成品/GravityBox-<ver>-win-x64.zip.sha256 --out build/scoop/gravitybox.json --check
 ```
 
-## 2. 启用发布后自动同步至 Scoop Bucket
+## 2. 发布后自动同步
 
-1. 创建公开仓库 `Enzoo404/scoop-bucket`（包含 `bucket/` 目录）。
-2. 在主仓库配置最小权限 Fine-grained PAT Secret：`SCOOP_BUCKET_TOKEN`（仅授予 `Enzoo404/scoop-bucket` 的 `Contents: Read and write`）。
-3. 确认主仓 [`.github/workflows/sync-scoop-bucket.yml`](../../.github/workflows/sync-scoop-bucket.yml) 已在默认分支启用（源自 [sync-scoop-bucket.yml.example](./sync-scoop-bucket.yml.example)）。
-4. 正式 Release 附挂 `GravityBox-<ver>-win-x64.zip.sha256` 后，可同步校验并更新 `bucket/gravitybox.json`。默认 `GITHUB_TOKEN` 发布产生的 `release: published` 事件不会触发下游工作流。请从 `main` 手动运行 **Sync Scoop Bucket**（`workflow_dispatch`）并填写标签，或为公开 Release 的工作流配置可触发工作流、具备最小所需权限的自定义 PAT。
+1. 创建公开仓库 `Enzoo404/scoop-bucket`（含 `bucket/`）。
+2. 主仓配置 Fine-grained PAT Secret `SCOOP_BUCKET_TOKEN`（仅 `Enzoo404/scoop-bucket` 的 `Contents: Read and write`）。
+3. 启用主仓 [`.github/workflows/sync-scoop-bucket.yml`](../../.github/workflows/sync-scoop-bucket.yml)。
+4. 在 GitHub Releases 页面直接点 **Publish release**（`release: published`）或通过 `publish-release.yml` 公开附带 `GravityBox-<ver>-win-x64.zip.sha256` 的正式版（因 `GITHUB_TOKEN` 发布事件不触发下游，由 `publish-release.yml` 经 `workflow_call` 衔接）时，均会自动触发 **Sync Scoop Bucket**（缺 Secret 告警跳过），校验摘要并更新 `bucket/gravitybox.json`；补跑可从 `main` 手动触发 `workflow_dispatch` 传入标签。

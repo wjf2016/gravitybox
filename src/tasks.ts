@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, open, stat } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { atomicJson, atomicText, sanitizeError } from './files.js';
 import { bt } from './i18n.js';
-export type Task = { id: string; kind: string; state: 'running' | 'succeeded' | 'partial' | 'failed' | 'cancelled' | 'interrupted'; title: string; createdAt: string; updatedAt: string; done?: number; total?: number; message?: string; cancellable?: boolean; result?: any; preset?: string };
+import { isOwnedByCurrentUser } from './platform/index.js';
+export type Task = { id: string; kind: string; state: 'running' | 'succeeded' | 'partial' | 'failed' | 'cancelled' | 'interrupted'; title: string; createdAt: string; updatedAt: string; done?: number; total?: number; message?: string; cancellable?: boolean; result?: unknown; preset?: string };
 export class Tasks {
   private rows: Task[] = [];
   revision=0;
@@ -29,21 +31,39 @@ export class Tasks {
           if(this.retired.length) {
             const rows=this.retired.slice();
             const historyPath=join(this.stateDir,'activity-history.jsonl');
-            const archive=await open(historyPath,'a',0o600);
-            try{await archive.writeFile(rows.map(row=>JSON.stringify({archivedAt:new Date().toISOString(),task:row})).join('\n')+'\n');await archive.sync();}finally{await archive.close();}
-            this.retired.splice(0,rows.length);
-            const info=await stat(historyPath).catch(()=>null);
-            if(info&&info.size>2*1024*1024){
-              const raw=await readFile(historyPath,'utf8').catch(()=>'');
-              const lines=raw.trim().split('\n');
-              await atomicText(historyPath,lines.slice(-Math.max(200,Math.floor(lines.length/2))).join('\n')+'\n').catch(()=>{});
+            let safeToAppend=true;
+            try {
+              const st=await lstat(historyPath);
+              if(st.isSymbolicLink()||!st.isFile()||!isOwnedByCurrentUser(st)) safeToAppend=false;
+            } catch (err) {
+              if((err as NodeJS.ErrnoException)?.code!=='ENOENT') safeToAppend=false;
             }
+            if(safeToAppend) {
+              const flags = process.platform === 'win32'
+                ? 'a'
+                : (fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0));
+              const archive=await open(historyPath,flags,0o600);
+              try{
+                const fst=await archive.stat();
+                if(fst.isFile()&&isOwnedByCurrentUser(fst)) {
+                  await archive.writeFile(rows.map(row=>JSON.stringify({archivedAt:new Date().toISOString(),task:row})).join('\n')+'\n');
+                  await archive.sync();
+                }
+              }finally{await archive.close();}
+              const info=await stat(historyPath).catch(()=>null);
+              if(info&&info.size>2*1024*1024){
+                const raw=await readFile(historyPath,'utf8').catch(()=>'');
+                const lines=raw.trim().split('\n');
+                await atomicText(historyPath,lines.slice(-Math.max(200,Math.floor(lines.length/2))).join('\n')+'\n').catch(()=>{});
+              }
+            }
+            this.retired.splice(0,rows.length);
           }
           await atomicJson(join(this.stateDir,'activity.json'),snapshot); } } finally {this.writing=false;} }).catch(()=>{});
     }
     this.changed();
   }
-  begin(kind: string, title: string, operation: (signal: AbortSignal, progress: (done: number, total: number) => void, commit: () => void) => Promise<any>, meta?: { preset?: string }): string {
+  begin(kind: string, title: string, operation: (signal: AbortSignal, progress: (done: number, total: number) => void, commit: () => void) => Promise<unknown>, meta?: { preset?: string }): string {
     if (this.current) throw new Error(bt('tasks.busy'));
     const task: Task = { id: randomUUID(), kind, state: 'running', title, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), preset: meta?.preset };
     this.rows.unshift(task);
@@ -57,12 +77,13 @@ export class Tasks {
         const result = await operation(current.abort.signal, (done, total) => { task.done = done; task.total = total; task.updatedAt = new Date().toISOString(); this.notify(); }, () => { current.abort.signal.throwIfAborted(); task.cancellable = false; task.message = bt('tasks.saving'); this.notify(); });
         current.abort.signal.throwIfAborted();
         task.result = result;
-        task.state = result?.ok === false ? (result?.partial || result?.acceptedCount > 0 ? 'partial' : 'failed') : 'succeeded';
-        task.message = result?.message ?? bt('tasks.completed');
+        const resObj = result && typeof result === 'object' ? (result as { ok?: unknown; partial?: unknown; acceptedCount?: unknown; message?: unknown }) : null;
+        task.state = resObj?.ok === false ? (resObj.partial || (typeof resObj.acceptedCount === 'number' && resObj.acceptedCount > 0) ? 'partial' : 'failed') : 'succeeded';
+        task.message = typeof resObj?.message === 'string' ? resObj.message : bt('tasks.completed');
       } catch (error) {
-        const cancelled=current.abort.signal.aborted||(kind==='deep-scan'&&(error as Error).name==='UserIntervention');
+        const cancelled = current.abort.signal.aborted;
         task.state = cancelled ? 'cancelled' : 'failed';
-        task.message = cancelled ? (kind==='deep-scan'?bt('tasks.cancelled_deep_scan'):bt('tasks.cancelled')) : sanitizeError((error as Error)?.message || bt('common.action_incomplete')).slice(0, 240);
+        task.message = cancelled ? bt('tasks.cancelled') : sanitizeError((error as Error)?.message || bt('common.action_incomplete')).slice(0, 240);
       } finally { task.updatedAt = new Date().toISOString(); this.current = undefined; this.notify(); }
     })();
     return task.id;

@@ -5,36 +5,6 @@ on:
     branches: [main, 'release/**']
   pull_request:
     branches: [main, 'release/**']
-    paths-ignore:
-      - 'README.md'
-      - 'README_ZH.md'
-      - 'README.zh-CN.md'
-      - 'README_EN.md'
-      - 'CHANGELOG.md'
-      - 'CODE_OF_CONDUCT.md'
-      - 'CONTRIBUTING.md'
-      - 'PROJECT.md'
-      - 'SECURITY.md'
-      - 'AGENTS.md'
-      - 'docs/**'
-      - 'assets/screenshots/**'
-      - 'assets/model-icons/sources.json'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'native/**'
-      - 'tools/package-mac.mjs'
-      - 'tools/native-build.mjs'
-      - 'tools/generate-screenshots.swift'
-      - 'tools/smoke-test-mac-package.mjs'
-      - 'tools/homebrew/**'
-      - 'tools/update-homebrew-cask.mjs'
-      - 'test/native-*.test.mjs'
-      - 'test/native-ui.*'
-      - '.github/workflows/release.yml'
-      - '.github/workflows/publish-release.yml'
-      - '.github/workflows/sync-homebrew-tap.yml'
-      - '.github/workflows/dictionary-cdn-purge.yml'
-      - '.github/workflows/pricing-watch.yml'
   workflow_dispatch:
 
 concurrency:
@@ -51,19 +21,43 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Build, Privacy, Rust & Unit Tests (Windows x64)
+  changes:
+    name: Detect Windows Scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      windows: ${{ steps.filter.outputs.windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify Changed Files (Shared Single Source of Truth)
+        id: filter
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: node tools/gate/scope.mjs --ci
+
+  tauri-and-ui:
+    name: Build & Tauri Checks (Windows x64)
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     defaults:
       run:
         shell: pwsh
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # zizmor: ignore[cache-poisoning] (v7.2.0) read-only CI (contents: read), publishes no release artifacts
         with:
           node-version: '22'
           cache: 'npm'
@@ -71,23 +65,91 @@ jobs:
             package-lock.json
             windows/app/package-lock.json
 
-      - name: Cache Cargo registry & build outputs
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Cache Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # zizmor: ignore[cache-poisoning] (v6.1.0) read-only CI (contents: read), publishes no release artifacts
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            windows/win-helper/target
-            windows/app/src-tauri/target
-          key: cargo-win-${{ hashFiles('windows/win-helper/Cargo.lock', 'windows/app/src-tauri/Cargo.lock') }}
+          key: cargo-win-reg-${{ hashFiles('windows/win-helper/Cargo.lock', 'windows/app/src-tauri/Cargo.lock') }}
           restore-keys: |
-            cargo-win-
+            cargo-win-reg-
+
+      - name: Cache Tauri build target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # zizmor: ignore[cache-poisoning] (v6.1.0) read-only CI (contents: read), publishes no release artifacts
+        with:
+          path: windows/app/src-tauri/target
+          key: cargo-win-tauri-${{ hashFiles('windows/app/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-win-tauri-
 
       - name: Install Node dependencies
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm --prefix windows/app ci --ignore-scripts --no-audit --no-fund
+
+      - name: Build Windows desktop frontend
+        run: npm --prefix windows/app run build
+
+      - name: Run Windows desktop unit regression tests
+        run: npm --prefix windows/app test
+
+      - name: Run Windows desktop UI smoke test
+        run: npm --prefix windows/app run smoke:ui
+
+      - name: Run Windows desktop Tauri Rust format & lint checks
+        working-directory: windows/app/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Run Windows desktop Tauri Rust tests
+        working-directory: windows/app/src-tauri
+        run: cargo test
+
+  helper-and-unit:
+    name: Win-Helper & Unit Tests (Windows x64)
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # zizmor: ignore[cache-poisoning] (v7.2.0) read-only CI (contents: read), publishes no release artifacts
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Cache Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # zizmor: ignore[cache-poisoning] (v6.1.0) read-only CI (contents: read), publishes no release artifacts
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-win-reg-${{ hashFiles('windows/win-helper/Cargo.lock', 'windows/app/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-win-reg-
+
+      - name: Cache win-helper build target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # zizmor: ignore[cache-poisoning] (v6.1.0) read-only CI (contents: read), publishes no release artifacts
+        with:
+          path: windows/win-helper/target
+          key: cargo-win-helper-${{ hashFiles('windows/win-helper/Cargo.lock') }}
+          restore-keys: |
+            cargo-win-helper-
+
+      - name: Install root Node dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Build TypeScript backend
         run: npm run build
@@ -96,7 +158,16 @@ jobs:
         run: node tools/sync-pricing-feed.mjs
 
       - name: Run privacy gate
-        run: npm run check:privacy
+        run: node tools/check-privacy.mjs
+
+      - name: Run architecture gate
+        run: node tools/check-arch.mjs
+
+      - name: Run Win32 helper Rust format & lint (clippy)
+        working-directory: windows/win-helper
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
 
       - name: Run Win32 helper Rust tests
         working-directory: windows/win-helper
@@ -106,16 +177,6 @@ jobs:
         working-directory: windows/win-helper
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Build Windows desktop frontend
-        run: npm --prefix windows/app run build
-
-      - name: Run Windows desktop UI smoke test
-        run: npm --prefix windows/app run smoke:ui
-
-      - name: Run Windows desktop Tauri Rust tests
-        working-directory: windows/app/src-tauri
-        run: cargo test
-
       - name: Run unit & integration tests
         env:
           GRAVITYBOX_SKIP_REPO_PRIVACY_TEST: '1'
@@ -123,9 +184,9 @@ jobs:
 
       - name: Upload Windows CI logs on failure
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-ci-logs
-          path: 质检报告/
+          path: .cache/gate/reports/
           retention-days: 7
           if-no-files-found: ignore

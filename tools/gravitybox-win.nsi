@@ -86,8 +86,8 @@ LangString SEC_StartMenuTitle ${LANG_ENGLISH} "Start Menu Shortcuts"
 LangString SEC_StartMenuTitle ${LANG_SIMPCHINESE} "开始菜单快捷方式"
 LangString SEC_DesktopTitle ${LANG_ENGLISH} "Desktop Shortcut"
 LangString SEC_DesktopTitle ${LANG_SIMPCHINESE} "桌面快捷方式"
-LangString DESC_SecCore ${LANG_ENGLISH} "GravityBox desktop app, bundled Node 22 runtime, backend engine, dictionaries, and Win32 helper (required)."
-LangString DESC_SecCore ${LANG_SIMPCHINESE} "GravityBox 主程序、内置 Node 22 运行时、核心后端、词典资产与 Win32 原生助手（必选）。"
+LangString DESC_SecCore ${LANG_ENGLISH} "GravityBox desktop app, bundled Node 22 runtime, backend engine, and Win32 helper (required)."
+LangString DESC_SecCore ${LANG_SIMPCHINESE} "GravityBox 主程序、内置 Node 22 运行时、核心后端与 Win32 原生助手（必选）。"
 LangString DESC_SecStartMenu ${LANG_ENGLISH} "Create Start Menu shortcuts for GravityBox and its uninstaller."
 LangString DESC_SecStartMenu ${LANG_SIMPCHINESE} "在开始菜单创建 GravityBox 与卸载程序快捷方式。"
 LangString DESC_SecDesktop ${LANG_ENGLISH} "Create a Desktop shortcut for GravityBox."
@@ -139,8 +139,9 @@ Function IsSafeGravityBoxInstallDir
     Goto done_check
   ${EndIf}
 
-  ; 1) Inspect target attributes via Win32 GetFileAttributesW and atomically capture GetLastError (?e)
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i .r0 ?e'
+  ; 1) Inspect target attributes via Win32 GetFileAttributesW using register passing (safe for quotes)
+  StrCpy $0 "$INSTDIR"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r0 ?e'
   Pop $1
   ${If} $0 == -1
     ; Only ERROR_FILE_NOT_FOUND (2) or ERROR_PATH_NOT_FOUND (3) proves directory does not exist
@@ -159,6 +160,24 @@ Function IsSafeGravityBoxInstallDir
   IntOp $1 $0 & 0x10
   ${If} $1 == 0
     Goto done_check
+  ${EndIf}
+
+  ; Reject reparse points on known managed subdirectories before Rename/RMDir
+  StrCpy $0 "$INSTDIR\resources"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r0'
+  ${If} $0 != -1
+    IntOp $1 $0 & 0x400
+    ${If} $1 != 0
+      Goto done_check
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 "$INSTDIR\.gb-upgrade-backup"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r0'
+  ${If} $0 != -1
+    IntOp $1 $0 & 0x400
+    ${If} $1 != 0
+      Goto done_check
+    ${EndIf}
   ${EndIf}
 
   ; 2) Existing authentic GravityBox install or interrupted-upgrade payload backup -> safe
@@ -241,8 +260,8 @@ FunctionEnd
 Function ${UN}BuildNormalizedInstDir
   Exch $0
   Push $1
-  ; Canonicalize Windows path and strip any trailing backslash
-  System::Call 'kernel32::GetFullPathNameW(w "$0", i 1024, t .r0, p 0)'
+  ; Canonicalize Windows path and strip any trailing backslash (register-passed to avoid FFI quote injection)
+  System::Call 'kernel32::GetFullPathNameW(w r0, i 1024, t .r0, p 0)'
   ${Do}
     StrLen $1 "$0"
     ${If} $1 <= 3
@@ -312,7 +331,7 @@ Function ${UN}AcquireInstallDirLock
   Push "$INSTDIR"
   Call ${UN}BuildDirMutexName
   Pop $2
-  System::Call 'kernel32::CreateMutexW(p 0, i 1, w "$2") p .r0 ?e'
+  System::Call 'kernel32::CreateMutexW(p 0, i 1, w r2) p .r0 ?e'
   Pop $1
   ${If} $0 == 0
     StrCpy $GB_MUTEX_HANDLE "0"
@@ -673,10 +692,18 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "MIT License"
 Section "$(SEC_CoreTitle)" SecCore
   SectionIn RO
 
+  ; P0-01: Pre-check target directory safety BEFORE acquiring directory mutex lock
+  Call IsSafeGravityBoxInstallDir
+  Pop $0
+  ${If} $0 != "1"
+    MessageBox MB_OK|MB_ICONSTOP "$(ERR_InvalidInstallDir)" /SD IDOK
+    Abort
+  ${EndIf}
+
   ; B05-05: Serialize concurrent installers/uninstallers targeting the same normalized install directory
   Call AcquireInstallDirLock
 
-  ; P0-01: Refuse non-empty non-GravityBox target directories (also guards silent /S /D=... installs)
+  ; Re-verify target directory safety under mutex lock against TOCTOU
   Call IsSafeGravityBoxInstallDir
   Pop $0
   ${If} $0 != "1"
@@ -706,6 +733,8 @@ Section "$(SEC_CoreTitle)" SecCore
   SetOutPath "$INSTDIR"
   ${If} ${Errors}
     RMDir /r "$GB_STAGE_DIR"
+    !insertmacro WriteSilentUpdateResult "rolled_back"
+    !insertmacro RelaunchAppIfAutoLaunch
     Call ReleaseInstallDirLock
     Abort
   ${EndIf}
@@ -715,6 +744,8 @@ Section "$(SEC_CoreTitle)" SecCore
   ${OrIfNot} ${FileExists} "$GB_STAGE_DIR\resources\runtime\node.exe"
   ${OrIfNot} ${FileExists} "$GB_STAGE_DIR\resources\gravitybox-win-helper.exe"
     RMDir /r "$GB_STAGE_DIR"
+    !insertmacro WriteSilentUpdateResult "rolled_back"
+    !insertmacro RelaunchAppIfAutoLaunch
     Call ReleaseInstallDirLock
     Abort
   ${EndIf}
@@ -732,6 +763,8 @@ Section "$(SEC_CoreTitle)" SecCore
       RMDir /r "$INSTDIR\.gb-upgrade-backup"
       ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\*.*"
         RMDir /r "$GB_STAGE_DIR"
+        !insertmacro WriteSilentUpdateResult "locked"
+        !insertmacro RelaunchAppIfAutoLaunch
         Call ReleaseInstallDirLock
         MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
         Abort
@@ -744,6 +777,8 @@ Section "$(SEC_CoreTitle)" SecCore
     ${If} ${Errors}
       RMDir /r "$GB_STAGE_DIR"
       RMDir /r "$INSTDIR\.gb-upgrade-backup"
+      !insertmacro WriteSilentUpdateResult "locked"
+      !insertmacro RelaunchAppIfAutoLaunch
       Call ReleaseInstallDirLock
       MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
       Abort
@@ -1166,8 +1201,9 @@ Function un.VerifyUninstallTarget
     Goto invalid_uninstall
   ${EndIf}
 
-  ; 1) Must be an existing non-reparse directory
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i .r0 ?e'
+  ; 1) Must be an existing non-reparse directory (register passing safe for quotes)
+  StrCpy $0 "$INSTDIR"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r0 ?e'
   Pop $1
   ${If} $0 == -1
     Goto invalid_uninstall
@@ -1179,6 +1215,24 @@ Function un.VerifyUninstallTarget
   IntOp $1 $0 & 0x10
   ${If} $1 == 0
     Goto invalid_uninstall
+  ${EndIf}
+
+  ; Reject reparse points on known managed subdirectories before RMDir /r
+  StrCpy $0 "$INSTDIR\resources"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r0'
+  ${If} $0 != -1
+    IntOp $1 $0 & 0x400
+    ${If} $1 != 0
+      Goto invalid_uninstall
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 "$INSTDIR\.gb-upgrade-backup"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r0'
+  ${If} $0 != -1
+    IntOp $1 $0 & 0x400
+    ${If} $1 != 0
+      Goto invalid_uninstall
+    ${EndIf}
   ${EndIf}
 
   ; 2) Must hold authentic GravityBox payload sentinels

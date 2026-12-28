@@ -45,12 +45,15 @@ extension MenuPanelController {
                 usageFooterLabel.stringValue = L10n.t("menu_panel.usage.retry_footer", fallback: "无法读取统计 · 点击右上角「刷新」重试")
                 usageFooterLabel.textColor = accessibleWarningColor()
             } else if !app.reachable {
+                let isConnecting = app.bridge.isOwnedProcessRunning
                 usageScopeLabel.stringValue = L10n.t("menu_panel.usage.waiting_service", fallback: "正在等待本机服务…")
                 usageScopeLabel.textColor = Design.secondary
                 usageScopeLabel.isHidden = false
                 for tile in [tokensTile, requestsTile, costTile, cacheTile] { tile.setValueText("—") }
-                usageFooterLabel.stringValue = L10n.t("menu_panel.usage.service_offline", fallback: "本机服务离线")
-                usageFooterLabel.textColor = accessibleWarningColor()
+                usageFooterLabel.stringValue = isConnecting
+                    ? L10n.t("menu_panel.usage.waiting_service", fallback: "正在等待本机服务…")
+                    : L10n.t("menu_panel.usage.service_offline", fallback: "本机服务离线")
+                usageFooterLabel.textColor = isConnecting ? Design.secondary : accessibleWarningColor()
             } else {
                 for tile in [tokensTile, requestsTile, costTile, cacheTile] { tile.setValueText("—") }
                 usageScopeLabel.stringValue = L10n.t("menu_panel.usage.loading", fallback: "正在读取统计…")
@@ -345,7 +348,7 @@ extension MenuPanelController {
         keyedItems.reserveCapacity(models.count)
         for (idx, item) in models.enumerated() {
             let rawId = (item["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let displayName = InterfaceText.localizedModelLabel(item["model"] as? String)
+            let displayName = InterfaceText.modelDisplayLabel(item)
             let baseKey = rawId.isEmpty ? "model_idx_\(idx)" : rawId
             let uniqueKey = seenKeys.insert(baseKey).inserted ? baseKey : "\(baseKey)#\(idx)"
             keyedItems.append((key: uniqueKey, rawId: rawId, displayName: displayName, item: item))

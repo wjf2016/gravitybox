@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { sampleAntigravityProcesses, type DetachedDaemonKind } from '../../antigravity-processes.js';
-import { accountErrorCode, type Account } from '../../accounts.js';
+import { accountErrorCode, cleanAndLocalizeRefreshError, type Account } from '../../accounts.js';
 import { bt } from '../../i18n.js';
 import { registerObservedModelsFromSource } from '../../pricing-catalog-runtime.js';
 import { fuseAccountQuotaAcrossEnvironments, normalizeSubscriptionTier } from '../../ipc-projections.js';
@@ -14,10 +14,11 @@ import { refreshStandbyAccountViaRemoteSsh } from '../dashboard-aggregate.js';
 import { detectActivePbConversationWrite } from '../pb-activity.js';
 import { formatResetTime, sanitizeErrorMessage } from '../utils.js';
 import type { IpcHandlerContext, IpcReplyFn } from '../context.js';
+import { optString, optTrimmedString, type IpcCommandPayload } from '../protocol.js';
 
 export async function handleAccountsReadCommand(
   command: string,
-  parsed: any,
+  parsed: IpcCommandPayload,
   reply: IpcReplyFn,
   ctx: IpcHandlerContext
 ): Promise<boolean> {
@@ -92,7 +93,10 @@ export async function handleAccountsReadCommand(
       const bActive = b.id === effectiveActiveId ? 1 : 0;
       return bActive - aActive;
     });
-    const recovery = await ctx.switchService.recoveryInfo().catch(() => ({ available: true, pending: true, status: 'unreadable' }));
+    const recovery = await ctx
+      .getSwitchService()
+      .then(svc => svc.recoveryInfo())
+      .catch(() => ({ available: true, pending: true, status: 'unreadable' }));
     const pendingSwitch = 'pending' in recovery && recovery.pending === true;
     reply({
       ok: true,
@@ -109,7 +113,7 @@ export async function handleAccountsReadCommand(
 
   if (command === 'account_get') {
     const getNowMs = Date.now();
-    const acc = await ctx.accountsManager.getAccount(parsed.id);
+    const acc = await ctx.accountsManager.getAccount(optString(parsed.id) ?? '');
     const identity = await ctx.resolveActiveIdentityForIpc();
     const remoteCandidates = ctx.toRemoteQuotaCandidates(ctx.controller.getRemoteSessionsSnapshot(getNowMs));
     const isActive = ctx.isIdentityActiveAccount(identity, acc);
@@ -193,9 +197,12 @@ export async function handleAccountsReadCommand(
         }
       }
       const sshSummary = ctx.controller.getActiveSshWindowsSummary();
-      const targetId = typeof parsed.id === 'string' ? parsed.id.trim() : '';
+      const targetId = optTrimmedString(parsed.id) ?? '';
       const preflightRecord = targetId
-        ? await ctx.switchService.issuePreflightToken(targetId).catch(() => null)
+        ? await ctx
+            .getSwitchService()
+            .then(svc => svc.issuePreflightToken(targetId))
+            .catch(() => null)
         : null;
       reply({
         ok: true,
@@ -221,9 +228,8 @@ export async function handleAccountsReadCommand(
   }
 
   if (command === 'remote_quota_refresh') {
-    const remoteKey = typeof parsed.remoteKey === 'string' && parsed.remoteKey.trim() ? parsed.remoteKey.trim() : undefined;
-    const environmentId =
-      typeof parsed.environmentId === 'string' && parsed.environmentId.trim() ? parsed.environmentId.trim() : undefined;
+    const remoteKey = optTrimmedString(parsed.remoteKey);
+    const environmentId = optTrimmedString(parsed.environmentId);
     await ctx.buildRemoteSessionsPayload({ force: true, remoteKey, environmentId });
     if (!ctx.fixture && ctx.controller.getConnectedRemoteRpcTargets().length > 0) {
       ctx.remoteSyncCoordinator.triggerSync();
@@ -255,7 +261,8 @@ export async function handleAccountsReadCommand(
     const hasLocalOAuthClient = ctx.hasLocalOAuthClientConfigured();
     const identity = await ctx.resolveActiveIdentityForIpc();
     const index = await ctx.accountsManager.loadIndex().catch(() => null);
-    const targetId = typeof parsed.id === 'string' && parsed.id ? parsed.id : (index?.current_account_id ?? null);
+    const requestedId = optString(parsed.id);
+    const targetId = requestedId ? requestedId : (index?.current_account_id ?? null);
     const targetAcc = targetId ? await ctx.accountsManager.getAccount(targetId).catch(() => null) : null;
     const targetIsLocalActive = ctx.isIdentityActiveAccount(identity, targetAcc);
     const remoteRefreshReply = await refreshStandbyAccountViaRemoteSsh({
@@ -279,15 +286,29 @@ export async function handleAccountsReadCommand(
       return true;
     }
     try {
-      const acc = await ctx.accountsManager.refreshQuota(parsed.id);
+      const acc = await ctx.accountsManager.refreshQuota(requestedId);
       if (acc.quota?.models?.length) {
-        registerObservedModelsFromSource(acc.quota.models);
+        registerObservedModelsFromSource(acc.quota.models, {
+          sourceKind: acc.quota.source === 'live' ? 'account_live' : 'account_cloud',
+          observedAt: acc.quota.last_updated ?? null,
+        });
       }
       const overview = ctx.accountsManager.getAccountQuotaOverview(acc, { nowMs: refreshNowMs });
+      const isActiveRefreshed = ctx.isIdentityActiveAccount(identity, acc);
+      if (isActiveRefreshed) {
+        ctx.setCachedLocalAccountSnapshot?.({
+          email: acc.email,
+          name: acc.name ?? '',
+          tier: normalizeSubscriptionTier(overview.subscriptionTier),
+          quota: acc.quota ?? null,
+          observedAtSec: acc.quota?.last_updated ?? null,
+          lastError: cleanAndLocalizeRefreshError(acc.quota_refresh_error) ?? '',
+        });
+      }
       const projected = ctx.projectAccountForIpcNormalized(acc, {
         overview,
         nowMs: refreshNowMs,
-        isActive: ctx.isIdentityActiveAccount(identity, acc),
+        isActive: isActiveRefreshed,
         hasLocalOAuthClient,
         includeOverviewFields: true,
         formatResetTime,
@@ -339,7 +360,8 @@ export async function handleAccountsReadCommand(
   }
 
   if (command === 'account_recovery_info') {
-    reply({ ok: true, ...(await ctx.switchService.recoveryInfo()) });
+    const switchService = await ctx.getSwitchService();
+    reply({ ok: true, ...(await switchService.recoveryInfo()) });
     return true;
   }
 

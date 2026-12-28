@@ -55,9 +55,17 @@ final class KeychainProxyCredentialStore: ProxyCredentialStoring {
             if addStatus == errSecSuccess {
                 return
             }
-            throw BackendFailure(message: "Unable to save proxy credentials to Keychain (OSStatus \(addStatus))")
+            throw BackendFailure(message: L10n.t(
+                "settings.proxy.keychain_save_failed",
+                ["status": "\(addStatus)"],
+                fallback: "无法将代理凭据保存至钥匙串（OSStatus \(addStatus)）"
+            ))
         }
-        throw BackendFailure(message: "Unable to update proxy credentials in Keychain (OSStatus \(updateStatus))")
+        throw BackendFailure(message: L10n.t(
+            "settings.proxy.keychain_update_failed",
+            ["status": "\(updateStatus)"],
+            fallback: "无法更新钥匙串中的代理凭据（OSStatus \(updateStatus)）"
+        ))
     }
 
     func delete(account: String) {
@@ -73,7 +81,7 @@ final class KeychainProxyCredentialStore: ProxyCredentialStoring {
 }
 
 final class InMemoryProxyCredentialStore: ProxyCredentialStoring {
-    private var entries: [String: String] = [:]
+    var entries: [String: String] = [:]
     var failNextWriteError: Error?
 
     func read(account: String) -> String? {
@@ -151,7 +159,7 @@ enum SystemProxyResolver {
     static var testSystemProxySettingsOverride: [String: Any]? = nil
     static var testRunningProxyStateOverride: RunningAntigravityProxyState? = nil
 
-    private static let mandatoryNoProxyEntries = ["127.0.0.1", "localhost", "::1"]
+    static let mandatoryNoProxyEntries = ["127.0.0.1", "localhost", "::1"]
 
     static func readSystemProxySnapshot(rawSettings: [String: Any]? = nil) -> SystemProxySnapshot {
         let settings: [String: Any]
@@ -224,7 +232,9 @@ enum SystemProxyResolver {
                 message: L10n.t("proxy.error.empty_url", fallback: "请输入代理地址，例如 http://127.0.0.1:7890")
             ))
         }
-        guard trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+        let hasInvalidControlOrSpace = trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+            || trimmed.unicodeScalars.contains { $0.value <= 0x1F || $0.value == 0x7F }
+        guard !hasInvalidControlOrSpace else {
             return .failure(BackendFailure(
                 message: L10n.t("proxy.error.invalid_url", fallback: "代理地址格式无效，请使用 http://host:port 格式")
             ))
@@ -243,6 +253,17 @@ enum SystemProxyResolver {
             }
             remainder = String(trimmed[schemeRange.upperBound...])
         } else {
+            let disallowedBareSchemes = [
+                "javascript:", "vbscript:", "data:", "file:", "ftp:", "mailto:",
+                "socks:", "socks4:", "socks4a:", "socks5:", "socks5h:",
+                "ws:", "wss:", "about:", "blob:", "http:", "https:",
+            ]
+            let lowerTrimmed = trimmed.lowercased()
+            if disallowedBareSchemes.contains(where: { lowerTrimmed.hasPrefix($0) }) {
+                return .failure(BackendFailure(
+                    message: L10n.t("proxy.error.unsupported_scheme", fallback: "仅支持 http:// 或 https:// 代理地址")
+                ))
+            }
             hadScheme = false
             scheme = "http"
             remainder = trimmed
@@ -345,23 +366,120 @@ enum SystemProxyResolver {
         return .success("\(scheme)://\(userInfoPrefix)\(host.lowercased()):\(port)")
     }
 
+    private static func splitProxyScheme(_ trimmed: String, lowercaseScheme: Bool = false) -> (schemePrefix: String, rest: Substring) {
+        if let schemeRange = trimmed.range(of: "://") {
+            let rawScheme = trimmed[..<schemeRange.lowerBound]
+            if let first = rawScheme.unicodeScalars.first,
+               (first.value >= 65 && first.value <= 90) || (first.value >= 97 && first.value <= 122),
+               rawScheme.unicodeScalars.allSatisfy({
+                   ($0.value >= 65 && $0.value <= 90)
+                       || ($0.value >= 97 && $0.value <= 122)
+                       || ($0.value >= 48 && $0.value <= 57)
+                       || $0 == "+" || $0 == "-" || $0 == "."
+               }) {
+                let prefix = String(trimmed[..<schemeRange.upperBound])
+                return (lowercaseScheme ? prefix.lowercased() : prefix, trimmed[schemeRange.upperBound...])
+            }
+        }
+        return ("", trimmed[...])
+    }
+
+    private static func isProxyHostPort(_ candidate: Substring) -> Bool {
+        guard !candidate.isEmpty else { return false }
+        let hostPart: Substring
+        let portPart: Substring
+        if candidate.hasPrefix("[") {
+            guard let closeBracket = candidate.firstIndex(of: "]") else { return false }
+            let afterBracket = candidate[candidate.index(after: closeBracket)...]
+            guard afterBracket.hasPrefix(":") else { return false }
+            hostPart = candidate[candidate.index(after: candidate.startIndex)..<closeBracket]
+            portPart = afterBracket.dropFirst()
+        } else {
+            guard let colonIdx = candidate.firstIndex(of: ":") else { return false }
+            hostPart = candidate[..<colonIdx]
+            portPart = candidate[candidate.index(after: colonIdx)...]
+            if hostPart.contains(":") || hostPart.contains("@") { return false }
+        }
+        guard !hostPart.isEmpty,
+              !portPart.isEmpty,
+              portPart.count <= 5,
+              portPart.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) else {
+            return false
+        }
+        return !hostPart.contains(where: { $0 == "/" || $0 == "?" || $0 == "#" || $0 == "@" })
+    }
+
+    private static func isLikelyProxyHost(_ host: Substring) -> Bool {
+        if host.isEmpty { return false }
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 3 {
+            return !host.dropFirst().dropLast().contains("]")
+        }
+        if host.lowercased() == "localhost" { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4, parts.allSatisfy({ !$0.isEmpty && $0.count <= 3 && $0.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) }) {
+            return true
+        }
+        if parts.count >= 2 {
+            return parts.allSatisfy { label in
+                guard !label.isEmpty,
+                      let first = label.unicodeScalars.first,
+                      let last = label.unicodeScalars.last else { return false }
+                let isAlnum: (UnicodeScalar) -> Bool = { s in
+                    (s.value >= 48 && s.value <= 57) || (s.value >= 65 && s.value <= 90) || (s.value >= 97 && s.value <= 122)
+                }
+                guard isAlnum(first) && isAlnum(last) else { return false }
+                return label.unicodeScalars.allSatisfy { isAlnum($0) || $0.value == 45 }
+            }
+        }
+        return false
+    }
+
+    private static func isLikelyProxyHostPort(_ candidate: Substring) -> Bool {
+        guard isProxyHostPort(candidate), let colonIdx = candidate.lastIndex(of: ":") else {
+            return false
+        }
+        let hostPart = candidate[..<colonIdx]
+        let portPart = candidate[candidate.index(after: colonIdx)...]
+        guard let port = Int(portPart), port >= 1 && port <= 65535 else { return false }
+        return isLikelyProxyHost(hostPart)
+    }
+
+    private static func splitProxyAuthority(_ rest: Substring) -> (authority: Substring, authorityEnd: Substring.Index, atIndex: Substring.Index?) {
+        let delimIdx = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+        let beforeDelim = rest[..<delimIdx]
+        let atInBefore = beforeDelim.lastIndex(of: "@")
+        if let atInBefore {
+            let candidateHost = beforeDelim[beforeDelim.index(after: atInBefore)...]
+            if isProxyHostPort(candidateHost) {
+                return (beforeDelim, delimIdx, atInBefore)
+            }
+        }
+        if delimIdx < rest.endIndex, let lastAt = rest.lastIndex(of: "@"), lastAt > delimIdx {
+            let afterAt = rest[rest.index(after: lastAt)...]
+            let afterDelim = afterAt.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterAt.endIndex
+            let candidateHostPort = afterAt[..<afterDelim]
+            let beforeIsRealEndpoint =
+                isLikelyProxyHostPort(beforeDelim)
+                || (beforeDelim.hasPrefix("[") && beforeDelim.hasSuffix("]") && beforeDelim.count >= 3)
+            let between = rest[delimIdx..<lastAt]
+            let beforeIsPortlessPathHost =
+                !beforeDelim.contains(":")
+                && isLikelyProxyHost(beforeDelim)
+                && (between.contains("=") || (between.hasPrefix("/") && between.dropFirst().contains(where: { $0 == "/" || $0 == "?" || $0 == "#" })))
+            if isProxyHostPort(candidateHostPort) || (!candidateHostPort.isEmpty && !beforeIsRealEndpoint && !beforeIsPortlessPathHost) {
+                return (rest[..<afterDelim], afterDelim, lastAt)
+            }
+        }
+        return (beforeDelim, delimIdx, atInBefore)
+    }
+
     /// 脱敏代理 URL 中的认证凭据与敏感查询/片段，仅供 UI 副标题与日志展示。
     static func redactProxyUrl(_ raw: String, preservePath: Bool = false) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
 
-        let schemePrefix: String
-        let rest: Substring
-        if let schemeRange = trimmed.range(of: "://") {
-            schemePrefix = String(trimmed[..<schemeRange.upperBound])
-            rest = trimmed[schemeRange.upperBound...]
-        } else {
-            schemePrefix = ""
-            rest = trimmed[...]
-        }
-
-        let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
-        let authority = rest[..<authorityEnd]
+        let (schemePrefix, rest) = splitProxyScheme(trimmed)
+        let (authority, authorityEnd, atIndex) = splitProxyAuthority(rest)
         let pathOnly: Substring
         if preservePath && authorityEnd < rest.endIndex && rest[authorityEnd] == "/" {
             let suffix = rest[authorityEnd...]
@@ -371,7 +489,14 @@ enum SystemProxyResolver {
             pathOnly = ""
         }
 
-        guard let atIndex = authority.lastIndex(of: "@") else {
+        guard let atIndex else {
+            if authorityEnd < rest.endIndex,
+               rest[authorityEnd...].contains("@"),
+               !isLikelyProxyHostPort(authority),
+               !(authority.hasPrefix("[") && authority.hasSuffix("]") && authority.count >= 3),
+               !isLikelyProxyHost(authority) {
+                return "\(schemePrefix)[REDACTED]"
+            }
             return "\(schemePrefix)\(authority)\(pathOnly)"
         }
         let userInfo = authority[..<atIndex]
@@ -387,15 +512,9 @@ enum SystemProxyResolver {
     static func hasEmbeddedCredentials(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let rest: Substring
-        if let schemeRange = trimmed.range(of: "://") {
-            rest = trimmed[schemeRange.upperBound...]
-        } else {
-            rest = trimmed[...]
-        }
-        let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
-        let authority = rest[..<authorityEnd]
-        guard let atIndex = authority.lastIndex(of: "@") else { return false }
+        let (_, rest) = splitProxyScheme(trimmed)
+        let (authority, _, atIndex) = splitProxyAuthority(rest)
+        guard let atIndex else { return false }
         return atIndex > authority.startIndex
     }
 
@@ -408,18 +527,9 @@ enum SystemProxyResolver {
     static func splitManualProxyCredentials(_ raw: String) -> (endpoint: String, userInfo: String?) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ("", nil) }
-        let schemePrefix: String
-        let rest: Substring
-        if let schemeRange = trimmed.range(of: "://") {
-            schemePrefix = String(trimmed[..<schemeRange.upperBound]).lowercased()
-            rest = trimmed[schemeRange.upperBound...]
-        } else {
-            schemePrefix = ""
-            rest = trimmed[...]
-        }
-        let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
-        let authority = rest[..<authorityEnd]
-        guard let atIndex = authority.lastIndex(of: "@") else {
+        let (schemePrefix, rest) = splitProxyScheme(trimmed, lowercaseScheme: true)
+        let (authority, _, atIndex) = splitProxyAuthority(rest)
+        guard let atIndex else {
             return ("\(schemePrefix)\(authority)", nil)
         }
         let userInfo = String(authority[..<atIndex])
@@ -467,9 +577,9 @@ enum SystemProxyResolver {
             }
         case .system:
             let snap = snapshot ?? readSystemProxySnapshot()
-            if snap.httpUrl != nil || snap.httpsUrl != nil {
-                let httpUrl = snap.httpUrl ?? snap.httpsUrl!
-                let httpsUrl = snap.httpsUrl ?? snap.httpUrl!
+            if let fallbackUrl = snap.httpUrl ?? snap.httpsUrl {
+                let httpUrl = snap.httpUrl ?? fallbackUrl
+                let httpsUrl = snap.httpsUrl ?? fallbackUrl
                 let noProxy = buildNoProxy(exceptions: snap.exceptions)
                 return .active(
                     httpUrl: httpUrl,
@@ -501,428 +611,5 @@ enum SystemProxyResolver {
             "no_proxy": noProxy,
             "NODE_USE_ENV_PROXY": "1"
         ]
-    }
-
-    static func processEnvironment(for pid: pid_t) -> [String: String]? {
-        guard pid > 0 else { return nil }
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size: Int = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return nil
-        }
-        guard size <= 4 * 1024 * 1024 else { return nil }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return nil
-        }
-        return parseProcArgs2Environment(buffer, length: size)
-    }
-
-    static func parseProcArgs2Environment(_ buffer: [UInt8], length: Int? = nil) -> [String: String]? {
-        let size = min(length ?? buffer.count, buffer.count)
-        guard size > MemoryLayout<Int32>.size else { return nil }
-        let argc: Int32 = buffer.withUnsafeBytes { raw in
-            guard raw.count >= MemoryLayout<Int32>.size else { return -1 }
-            return raw.loadUnaligned(as: Int32.self)
-        }
-        guard argc >= 0, argc < 65_536 else { return nil }
-
-        var index = MemoryLayout<Int32>.size
-        while index < size && buffer[index] != 0 { index += 1 }
-        while index < size && buffer[index] == 0 { index += 1 }
-
-        for _ in 0..<Int(argc) {
-            guard index < size else { return nil }
-            while index < size && buffer[index] != 0 { index += 1 }
-            index += 1
-        }
-
-        while index < size && buffer[index] == 0 { index += 1 }
-
-        var env: [String: String] = [:]
-        while index < size {
-            if buffer[index] == 0 { break }
-            let start = index
-            while index < size && buffer[index] != 0 { index += 1 }
-            if index > start,
-               let entry = String(bytes: buffer[start..<index], encoding: .utf8),
-               let eqIndex = entry.firstIndex(of: "=") {
-                let key = String(entry[..<eqIndex])
-                if !key.isEmpty {
-                    let value = String(entry[entry.index(after: eqIndex)...])
-                    env[key] = value
-                }
-            }
-            index += 1
-        }
-        return env
-    }
-
-    static func inspectRunningAntigravity(
-        expected: ProxyResolution,
-        appPath: String = DesktopApplicationTarget().path
-    ) -> RunningAntigravityProxyState {
-        if let override = testRunningProxyStateOverride {
-            return override
-        }
-        guard case let .active(expectedHttp, expectedHttps, _, _) = expected else {
-            return .notRunning
-        }
-
-        guard let psOutput = readPsPidAndArgs() else {
-            return .unknown
-        }
-        let pids = findAntigravityPids(inPsOutput: psOutput, appPath: appPath)
-        guard pids.mainPid != nil || !pids.languageServerPids.isEmpty else {
-            return .notRunning
-        }
-
-        let appEnv = pids.mainPid.flatMap { processEnvironment(for: $0) }
-        let lsEnvs = pids.languageServerPids.map { processEnvironment(for: $0) }
-        return classifyRunningProxyState(
-            expectedHttp: expectedHttp,
-            expectedHttps: expectedHttps,
-            appEnv: appEnv,
-            languageServerEnvs: lsEnvs,
-            hasMainProcess: pids.mainPid != nil
-        )
-    }
-
-    // MARK: - Internal Helpers
-
-    static func buildNoProxy(exceptions: [String]) -> String {
-        var result: [String] = []
-        var seen = Set<String>()
-        for entry in mandatoryNoProxyEntries + exceptions {
-            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let lowered = trimmed.lowercased()
-            if seen.insert(lowered).inserted {
-                result.append(trimmed)
-            }
-        }
-        return result.joined(separator: ",")
-    }
-
-    private enum EnvProxyEvaluation {
-        case matched(observedUrl: String)
-        case mismatch(actualUrl: String)
-        case missing
-        case unreadable
-    }
-
-    private static func evaluateEnvProxy(
-        _ env: [String: String]?,
-        expectedHttp: String,
-        expectedHttps: String
-    ) -> EnvProxyEvaluation {
-        guard let env else {
-            return .unreadable
-        }
-        let actualHttps = firstNonEmpty(env, keys: ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
-        let actualHttp = firstNonEmpty(env, keys: ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
-        let normExpHttps = normalizeForComparison(expectedHttps)
-        let normExpHttp = normalizeForComparison(expectedHttp)
-        let splitProtocols = !normExpHttp.isEmpty && !normExpHttps.isEmpty && normExpHttp != normExpHttps
-
-        if actualHttps == nil && actualHttp == nil {
-            return .missing
-        }
-
-        if splitProtocols {
-            guard let httpsVal = actualHttps, let httpVal = actualHttp else {
-                if let httpsVal = actualHttps, normalizeForComparison(httpsVal) != normExpHttps {
-                    return .mismatch(actualUrl: httpsVal)
-                }
-                if let httpVal = actualHttp, normalizeForComparison(httpVal) != normExpHttp {
-                    return .mismatch(actualUrl: httpVal)
-                }
-                return .missing
-            }
-            if normalizeForComparison(httpsVal) != normExpHttps {
-                return .mismatch(actualUrl: httpsVal)
-            }
-            if normalizeForComparison(httpVal) != normExpHttp {
-                return .mismatch(actualUrl: httpVal)
-            }
-            return .matched(observedUrl: httpsVal)
-        }
-
-        let targetNorm = !normExpHttps.isEmpty ? normExpHttps : normExpHttp
-        if let httpsVal = actualHttps, normalizeForComparison(httpsVal) != targetNorm {
-            return .mismatch(actualUrl: httpsVal)
-        }
-        if let httpVal = actualHttp, normalizeForComparison(httpVal) != targetNorm {
-            return .mismatch(actualUrl: httpVal)
-        }
-        if let observed = actualHttps ?? actualHttp {
-            return .matched(observedUrl: observed)
-        }
-        return .missing
-    }
-
-    private static func firstNonEmpty(_ env: [String: String], keys: [String]) -> String? {
-        for key in keys {
-            if let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                return raw
-            }
-        }
-        return nil
-    }
-
-    static func classifyRunningProxyState(
-        expectedHttp: String,
-        expectedHttps: String,
-        appEnv: [String: String]?,
-        languageServerEnvs: [[String: String]?],
-        hasMainProcess: Bool = true
-    ) -> RunningAntigravityProxyState {
-        guard hasMainProcess || !languageServerEnvs.isEmpty else {
-            return .notRunning
-        }
-
-        let appEval: EnvProxyEvaluation? = hasMainProcess
-            ? evaluateEnvProxy(appEnv, expectedHttp: expectedHttp, expectedHttps: expectedHttps)
-            : nil
-        var appObservedMatch: String?
-        var appMismatch: String?
-        var appMissing = false
-        var appUnreadable = false
-        if let appEval {
-            switch appEval {
-            case .matched(let url):
-                appObservedMatch = url
-            case .mismatch(let actualUrl):
-                appMismatch = actualUrl
-            case .missing:
-                appMissing = true
-            case .unreadable:
-                appUnreadable = true
-            }
-        }
-
-        if !languageServerEnvs.isEmpty {
-            var firstMismatch: String?
-            var firstMatched: String?
-            var hasMissing = false
-            var hasUnreadable = false
-            for lsEnv in languageServerEnvs {
-                switch evaluateEnvProxy(lsEnv, expectedHttp: expectedHttp, expectedHttps: expectedHttps) {
-                case .matched(let url):
-                    if firstMatched == nil { firstMatched = url }
-                case .mismatch(let actualUrl):
-                    if firstMismatch == nil { firstMismatch = actualUrl }
-                case .missing:
-                    hasMissing = true
-                case .unreadable:
-                    hasUnreadable = true
-                }
-            }
-            if let lsMismatch = firstMismatch {
-                if let appInjected = appObservedMatch {
-                    return .overriddenByShell(
-                        lsActualUrl: redactProxyUrl(lsMismatch),
-                        appInjectedUrl: redactProxyUrl(appInjected),
-                        expectedUrl: redactProxyUrl(expectedHttps)
-                    )
-                }
-                return .mismatch(actualUrl: redactProxyUrl(lsMismatch), expectedUrl: redactProxyUrl(expectedHttps))
-            }
-            if let appMismatch {
-                return .mismatch(actualUrl: redactProxyUrl(appMismatch), expectedUrl: redactProxyUrl(expectedHttps))
-            }
-            if hasMissing || appMissing {
-                return .missing
-            }
-            if hasUnreadable || appUnreadable {
-                return .unknown
-            }
-            if let observed = firstMatched ?? appObservedMatch {
-                return .matched(activeUrl: redactProxyUrl(observed))
-            }
-            return .unknown
-        }
-
-        guard let appEval else {
-            return .unknown
-        }
-        switch appEval {
-        case .matched(let observedUrl):
-            return .matched(activeUrl: redactProxyUrl(observedUrl))
-        case .mismatch(let actualUrl):
-            return .mismatch(actualUrl: redactProxyUrl(actualUrl), expectedUrl: redactProxyUrl(expectedHttps))
-        case .missing:
-            return .missing
-        case .unreadable:
-            return .unknown
-        }
-    }
-
-    private static func findAntigravityPids(
-        inPsOutput psOutput: String,
-        appPath: String
-    ) -> (mainPid: pid_t?, languageServerPids: [pid_t]) {
-        let standardizedAppPath = URL(fileURLWithPath: appPath).standardizedFileURL.path
-        let macOSPrefix = standardizedAppPath + "/Contents/MacOS/"
-        let contentsPrefix = standardizedAppPath + "/Contents/"
-
-        var preferredMainPid: pid_t?
-        var fallbackMainPid: pid_t?
-        var languageServerPids: [pid_t] = []
-
-        for rawLine in psOutput.split(separator: "\n") {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            guard let firstSpace = trimmed.firstIndex(where: { $0 == " " || $0 == "\t" }) else { continue }
-            let pidPart = String(trimmed[..<firstSpace])
-            guard let pid = pid_t(pidPart), pid > 0 else { continue }
-            let args = trimmed[firstSpace...].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !args.isEmpty else { continue }
-
-            if args.hasPrefix(macOSPrefix) {
-                if !args.contains("--type=") {
-                    if preferredMainPid == nil { preferredMainPid = pid }
-                } else if fallbackMainPid == nil {
-                    fallbackMainPid = pid
-                }
-            } else if args.contains(contentsPrefix) && args.contains("language_server") {
-                languageServerPids.append(pid)
-            }
-        }
-
-        return (preferredMainPid ?? fallbackMainPid, languageServerPids)
-    }
-
-    private static func readPsPidAndArgs() -> String? {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/ps")
-        task.arguments = ["-ax", "-ww", "-o", "pid=,args="]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
-        do {
-            defer { try? pipe.fileHandleForReading.close() }
-            try task.run()
-            let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
-            task.waitUntilExit()
-            guard task.terminationStatus == 0 else {
-                return nil
-            }
-            return String(data: data, encoding: .utf8)
-        } catch {
-            return nil
-        }
-    }
-
-    private static func effectiveProxyValue(from env: [String: String]) -> String? {
-        for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-            if let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                return raw
-            }
-        }
-        return nil
-    }
-
-    private static func normalizeForComparison(_ url: String) -> String {
-        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if case .success(let normalized) = normalizeManualProxyUrl(trimmed) {
-            return normalized
-        }
-        var lowered = trimmed.lowercased()
-        while lowered.hasSuffix("/") { lowered.removeLast() }
-        return lowered
-    }
-
-    private static func matchesExpected(_ actual: String, expectedHttp: String, expectedHttps: String) -> Bool {
-        let normalizedActual = normalizeForComparison(actual)
-        return normalizedActual == normalizeForComparison(expectedHttps)
-            || normalizedActual == normalizeForComparison(expectedHttp)
-    }
-
-    private static func isEnabled(_ value: Any?) -> Bool {
-        if let boolVal = value as? Bool { return boolVal }
-        if let intVal = value as? Int { return intVal != 0 }
-        if let numVal = value as? NSNumber { return numVal.intValue != 0 }
-        if let strVal = value as? String {
-            return ["1", "true", "yes"].contains(strVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-        }
-        return false
-    }
-
-    private static func parsePort(_ value: Any?) -> Int? {
-        let port: Int?
-        if let intVal = value as? Int {
-            port = intVal
-        } else if let numVal = value as? NSNumber {
-            port = numVal.intValue
-        } else if let strVal = value as? String {
-            port = Int(strVal.trimmingCharacters(in: .whitespacesAndNewlines))
-        } else {
-            port = nil
-        }
-        guard let port, (1...65535).contains(port) else { return nil }
-        return port
-    }
-
-    private static func formatProxyEndpoint(
-        rawHost: String?,
-        rawPort: Any?,
-        defaultScheme: String,
-        requirePort: Bool
-    ) -> String? {
-        guard let hostTrimmed = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !hostTrimmed.isEmpty else {
-            return nil
-        }
-        if hostTrimmed.contains("://") {
-            var cleaned = hostTrimmed
-            while cleaned.hasSuffix("/") { cleaned.removeLast() }
-            if var comps = URLComponents(string: cleaned), comps.host?.isEmpty == false {
-                if comps.port == nil, let port = parsePort(rawPort) {
-                    comps.port = port
-                }
-                return comps.string ?? cleaned
-            }
-            return cleaned
-        }
-        let formattedHost: String
-        if hostTrimmed.contains(":") && !hostTrimmed.hasPrefix("[") {
-            formattedHost = "[\(hostTrimmed)]"
-        } else {
-            formattedHost = hostTrimmed
-        }
-        if let port = parsePort(rawPort) {
-            return "\(defaultScheme)://\(formattedHost):\(port)"
-        }
-        return requirePort ? nil : "\(defaultScheme)://\(formattedHost)"
-    }
-
-    private static func isValidProxyHost(_ host: String) -> Bool {
-        guard !host.isEmpty else { return false }
-        if host.hasPrefix("[") && host.hasSuffix("]") {
-            let inner = String(host.dropFirst().dropLast())
-            guard !inner.isEmpty else { return false }
-            return inner.unicodeScalars.allSatisfy { scalar in
-                let v = scalar.value
-                return (v >= 48 && v <= 57) // 0-9
-                    || (v >= 65 && v <= 70) // A-F
-                    || (v >= 97 && v <= 102) // a-f
-                    || v == 58 // :
-                    || v == 46 // .
-            }
-        }
-        guard !host.hasPrefix("."), !host.hasSuffix("."),
-              !host.hasPrefix("-"), !host.hasSuffix("-"),
-              !host.contains("..") else {
-            return false
-        }
-        return host.unicodeScalars.allSatisfy { scalar in
-            let v = scalar.value
-            return (v >= 48 && v <= 57) // 0-9
-                || (v >= 65 && v <= 90) // A-Z
-                || (v >= 97 && v <= 122) // a-z
-                || v == 46 // .
-                || v == 45 // -
-        }
     }
 }

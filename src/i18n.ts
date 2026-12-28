@@ -7,7 +7,6 @@ export type LocaleMeta = {
   code: string;
   nativeName: string;
   fallback: string;
-  hasTargetDictionary: boolean;
 };
 
 export type LocalePack = {
@@ -58,7 +57,6 @@ export function loadLocalePacks(directory = resolveI18nDirectory()): Map<string,
           code,
           nativeName: typeof parsed.meta?.nativeName === 'string' && parsed.meta.nativeName ? parsed.meta.nativeName : code,
           fallback: typeof parsed.meta?.fallback === 'string' && parsed.meta.fallback ? parsed.meta.fallback : DEFAULT_FALLBACK_LOCALE,
-          hasTargetDictionary: parsed.meta?.hasTargetDictionary === true,
         },
         app: parsed.app && typeof parsed.app === 'object' ? { ...parsed.app } : {},
         backend: parsed.backend && typeof parsed.backend === 'object' ? { ...parsed.backend } : {},
@@ -73,10 +71,6 @@ export function loadLocalePacks(directory = resolveI18nDirectory()): Map<string,
 
 const builtinPacks = loadLocalePacks();
 let activeLocale = DEFAULT_LEGACY_LOCALE;
-
-export function listSupportedLocales(packs: Map<string, LocalePack> = builtinPacks): LocaleMeta[] {
-  return [...packs.values()].map((pack) => pack.meta);
-}
 
 /**
  * 将任意系统/用户输入语言标签规范化为已注册的语言 code。

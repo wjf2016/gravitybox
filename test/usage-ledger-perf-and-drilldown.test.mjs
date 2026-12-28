@@ -1,0 +1,1588 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import {
+  closeSqliteReadPool,
+  getIdleSqliteWorkerCountForTest,
+  getSqliteScanPoolStatsForTest,
+  MAX_ACTIVE_SCAN_WORKERS,
+  resetSqliteScanPoolTestCounters,
+  runUsageDbScanInWorker,
+  setIdleWorkerTtlForTest,
+} from '../dist/sqlite-read.js';
+import {
+  clearLedgerConversationsCacheForTests,
+  getLedgerConversationsCacheKeysForTests,
+} from '../dist/usage/aggregate-conversations-page.js';
+import {
+  clearDistinctModelEffortCacheForTests,
+  getDistinctModelEffortCacheKeysForTests,
+} from '../dist/usage/aggregate-events-helpers.js';
+import {
+  getLedgerUserVersion,
+  LEDGER_SCHEMA_VERSION_V3,
+  V3_EVENTS_TABLE_SQL,
+  V3_INDEXES_AND_TRIGGERS_SQL,
+  V3_SECONDARY_TABLES_SQL,
+} from '../dist/usage/ledger-schema-v3.js';
+import { preloadAnnualMetaFromIndex, preloadInsightsMetaFromIndex } from '../dist/usage/worker-insights-preload.js';
+import { handleSaveOp } from '../dist/usage/worker-ops-save.js';
+import { ensureLedgerSchemaInitialized, getDbIdentity } from '../dist/usage/worker-validation.js';
+import { UsageStatsManager } from '../dist/usage.js';
+import {
+  aggregateLedger,
+  buildInsightEventIndexSelectQuery,
+  getAggregateIndexCacheStats,
+  invalidateAggregateIndexCache,
+  ledgerConversationsPage,
+  ledgerEventPage,
+  resolveCanonicalScopedSessionKey,
+} from '../dist/usage-aggregate.js';
+import { UsageLedger } from '../dist/usage-ledger.js';
+import { runLedgerWorkerRequestForTest } from '../dist/usage-ledger-worker.js';
+
+const TEST_PRICES = {
+  'gemini-3-flash': { model: 'gemini-3-flash', input: 1, output: 2, cached: 0.1, cacheWrite: 0.25 },
+  'claude-sonnet-4': { model: 'claude-sonnet-4', input: 3, output: 15, cached: 0.3, cacheWrite: 3.75 },
+};
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate, timeoutMs = 3000, stepMs = 20) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await sleep(stepMs);
+  }
+  return predicate();
+}
+
+function createV3Db(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  ensureLedgerSchemaInitialized(db, dbPath, 0);
+  return db;
+}
+
+test('C3: 非 UUID db_file 与纯空白 source_id/trajectory_id 匿名行下钻绝不返回 0 条且保持单调一致', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-v146-c3-'));
+  const dbPath = join(dir, 'ledger.sqlite');
+  const db = createV3Db(dbPath);
+  t.after(async () => {
+    clearLedgerConversationsCacheForTests();
+    clearDistinctModelEffortCacheForTests();
+    db.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const events = [
+    {
+      event_key: 'c3-uuid-1',
+      timestamp_seconds: nowSec - 300,
+      model: 'gemini-3-flash',
+      input_tokens: 100,
+      output_tokens: 50,
+      cached_tokens: 0,
+      total_tokens: 150,
+      db_file: '11111111-1111-1111-1111-111111111111.db',
+    },
+    {
+      event_key: 'c3-anon-nonuuid-db',
+      timestamp_seconds: nowSec - 200,
+      model: 'gemini-3-flash',
+      input_tokens: 200,
+      output_tokens: 80,
+      cached_tokens: 0,
+      total_tokens: 280,
+      db_file: 'legacy_custom_session.db',
+      source_id: '',
+      trajectory_id: '',
+    },
+    {
+      event_key: 'c3-anon-whitespace',
+      timestamp_seconds: nowSec - 100,
+      model: 'claude-sonnet-4',
+      input_tokens: 300,
+      output_tokens: 90,
+      cached_tokens: 10,
+      total_tokens: 400,
+      db_file: 'notes_archive.db',
+      source_id: '   ',
+      trajectory_id: '   ',
+    },
+  ];
+
+  handleSaveOp(db, dbPath, events, { billingPrices: TEST_PRICES }, () => []);
+  const agg = aggregateLedger(db, {
+    prices: TEST_PRICES,
+    accountId: 'all',
+    environmentId: 'all',
+    accounts: [],
+    now: nowSec,
+  });
+  const snapshot = agg.ledger_snapshot;
+
+  clearLedgerConversationsCacheForTests();
+  const convs = ledgerConversationsPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 50,
+  });
+  assert.equal(convs.total, 3, '应聚合出 1 个 UUID 会话与 2 个独立匿名事件会话');
+
+  // 1. 在会话作用域缓存已预热的情况下逐个下钻（缓存须识别 hasAnonymousRows 并安全回退 gb_conv_id）
+  for (const row of convs.rows) {
+    const page = ledgerEventPage(db, {
+      snapshot,
+      period: 'all',
+      query: '',
+      offset: 0,
+      limit: 50,
+      conversationId: row.conversation_id,
+    });
+    assert.equal(page.total, 1, `缓存预热下会话 ${row.conversation_id} 下钻必须精确返回 1 条`);
+    assert.equal(page.rows[0]?.total_tokens, row.total_tokens);
+  }
+
+  // 2. 清空会话缓存后直接下钻（走 SELECT DISTINCT 真源判定，命中匿名行立即中止 pushdown 回退 gb_conv_id）
+  clearLedgerConversationsCacheForTests();
+  for (const row of convs.rows) {
+    const page = ledgerEventPage(db, {
+      snapshot,
+      period: 'all',
+      query: '',
+      offset: 0,
+      limit: 50,
+      conversationId: row.conversation_id,
+    });
+    assert.equal(page.total, 1, `无缓存下会话 ${row.conversation_id} 下钻必须精确返回 1 条`);
+    assert.equal(page.rows[0]?.total_tokens, row.total_tokens);
+  }
+
+  // 3. 单调性校验：缩小 query 范围后结果数只能 <= 原全量下钻，绝不可从 0 突变回 1
+  const anonWhitespaceConv = convs.rows.find((r) => r.total_tokens === 400);
+  assert.ok(anonWhitespaceConv);
+  clearLedgerConversationsCacheForTests();
+  const fullDrill = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 50,
+    conversationId: anonWhitespaceConv.conversation_id,
+  });
+  const narrowedMatch = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: 'claude-sonnet-4',
+    offset: 0,
+    limit: 50,
+    conversationId: anonWhitespaceConv.conversation_id,
+  });
+  const narrowedMiss = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: 'gemini-3-flash',
+    offset: 0,
+    limit: 50,
+    conversationId: anonWhitespaceConv.conversation_id,
+  });
+  assert.equal(fullDrill.total, 1);
+  assert.equal(narrowedMatch.total, 1);
+  assert.equal(narrowedMiss.total, 0);
+});
+
+test('P6 + P3 + P1: events_active_db_file 索引无破坏补建、同快照元组缓存复用、模型去重缓存与精简列会话聚合等价', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-v146-p136-'));
+  const dbPath = join(dir, 'ledger.sqlite');
+  const db = createV3Db(dbPath);
+  t.after(async () => {
+    clearLedgerConversationsCacheForTests();
+    clearDistinctModelEffortCacheForTests();
+    db.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  // 确认新建 v3 库存在 events_active_db_file 索引且 user_version = 3
+  assert.equal(getLedgerUserVersion(db), LEDGER_SCHEMA_VERSION_V3);
+  const idxBefore = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='events_active_db_file'")
+    .get();
+  assert.equal(idxBefore?.name, 'events_active_db_file');
+
+  // 模拟已有 v3 老库缺少该二级索引，经 ensureLedgerSchemaInitialized 安全补建且不修改 user_version
+  db.exec('DROP INDEX events_active_db_file;');
+  assert.equal(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='events_active_db_file'").get(),
+    undefined,
+  );
+  // 模拟新进程重新打开已有 v3 库（换一个 dbPath 标识绕过进程内 initializedDbIdentities 缓存）
+  ensureLedgerSchemaInitialized(db, `${dbPath}#reopen`, LEDGER_SCHEMA_VERSION_V3);
+  assert.equal(getLedgerUserVersion(db), LEDGER_SCHEMA_VERSION_V3);
+  assert.equal(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='events_active_db_file'").get()?.name,
+    'events_active_db_file',
+  );
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  handleSaveOp(
+    db,
+    dbPath,
+    [
+      {
+        event_key: 'p1-ev-1',
+        timestamp_seconds: nowSec - 120,
+        model: 'claude-sonnet-4',
+        thinking_effort: 'high',
+        input_tokens: 500,
+        output_tokens: 200,
+        cached_tokens: 100,
+        cache_write_tokens: 50,
+        total_tokens: 850,
+        streaming_duration_seconds: 4,
+        turn_index: 1,
+        db_file: '22222222-2222-2222-2222-222222222222.db',
+      },
+      {
+        event_key: 'p1-ev-2',
+        timestamp_seconds: nowSec - 60,
+        model: 'gemini-3-flash',
+        thinking_effort: 'low',
+        input_tokens: 300,
+        output_tokens: 100,
+        cached_tokens: 50,
+        total_tokens: 450,
+        streaming_duration_seconds: 2,
+        turn_index: 2,
+        db_file: '22222222-2222-2222-2222-222222222222.db',
+      },
+      {
+        event_key: 'p1-ev-3',
+        timestamp_seconds: nowSec - 30,
+        model: 'gemini-3-flash',
+        input_tokens: 400,
+        output_tokens: 100,
+        cached_tokens: 0,
+        total_tokens: 500,
+        environment_kind: 'ssh',
+        environment_id: 'ssh:gpu-box',
+        environment_label: 'gpu-box',
+        source_id: 'ssh-src-1',
+      },
+    ],
+    { billingPrices: TEST_PRICES },
+    () => [],
+  );
+
+  const agg = aggregateLedger(db, {
+    prices: TEST_PRICES,
+    accountId: 'all',
+    environmentId: 'all',
+    accounts: [],
+    now: nowSec,
+  });
+  const snapshot = agg.ledger_snapshot;
+
+  clearLedgerConversationsCacheForTests();
+  const convPage = ledgerConversationsPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+    dbCacheKey: dbPath,
+  });
+  assert.equal(convPage.total, 2);
+  const localConv = convPage.rows.find((r) => r.environment_kind === 'local');
+  assert.ok(localConv);
+  assert.equal(localConv.request_count, 2);
+  assert.equal(localConv.turn_count, 2);
+  assert.equal(localConv.total_tokens, 1300);
+  assert.equal(localConv.output_tps, 50); // (200+100)/(4+2) = 50
+
+  // 同快照带 query + conversationId 下钻（复用会话作用域缓存元组 + 命中 distinctModelEffort 缓存）
+  const drillCachedAll = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+    conversationId: localConv.conversation_id,
+    dbCacheKey: dbPath,
+  });
+  const drillCachedEffort = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: 'high',
+    offset: 0,
+    limit: 20,
+    conversationId: localConv.conversation_id,
+    dbCacheKey: dbPath,
+  });
+  assert.equal(drillCachedAll.total, 2);
+  assert.equal(drillCachedEffort.total, 1);
+  assert.equal(drillCachedEffort.rows[0]?.thinking_effort, 'high');
+
+  // 清空全部缓存后结果完全一致
+  clearLedgerConversationsCacheForTests();
+  clearDistinctModelEffortCacheForTests();
+  const drillUncachedAll = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+    conversationId: localConv.conversation_id,
+    dbCacheKey: dbPath,
+  });
+  const drillUncachedEffort = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: 'high',
+    offset: 0,
+    limit: 20,
+    conversationId: localConv.conversation_id,
+    dbCacheKey: dbPath,
+  });
+  assert.deepEqual(drillCachedAll.rows, drillUncachedAll.rows);
+  assert.deepEqual(drillCachedEffort.rows, drillUncachedEffort.rows);
+});
+
+test('P9 + P5: 事务内 aliasMap 正确去重且干净写入推进 rates_reconciled_rev/rates_clean_rev 并命中 SQL pushdown', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-v146-p59-'));
+  const dbPath = join(dir, 'ledger.sqlite');
+  const db = createV3Db(dbPath);
+  t.after(async () => {
+    db.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  // 1. 先写入一条旧键事件，再写入带 legacy_event_key 的新规范键事件，触发 event_aliases 写入
+  handleSaveOp(
+    db,
+    dbPath,
+    [
+      {
+        event_key: 'legacy-key-1',
+        timestamp_seconds: nowSec - 500,
+        model: 'gemini-3-flash',
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        total_tokens: 150,
+        db_file: '33333333-3333-3333-3333-333333333333.db',
+      },
+    ],
+    { billingPrices: TEST_PRICES },
+    () => [],
+  );
+  handleSaveOp(
+    db,
+    dbPath,
+    [
+      {
+        event_key: 'canon-key-1',
+        legacy_event_key: 'legacy-key-1',
+        timestamp_seconds: nowSec - 500,
+        model: 'gemini-3-flash',
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        total_tokens: 150,
+        source_id: 'src-canon',
+        generation_index: 0,
+        db_file: '33333333-3333-3333-3333-333333333333.db',
+      },
+    ],
+    { billingPrices: TEST_PRICES },
+    () => [],
+  );
+  const aliasRow = db.prepare("SELECT event_key FROM event_aliases WHERE legacy_key='legacy-key-1'").get();
+  assert.equal(aliasRow?.event_key, 'canon-key-1');
+
+  // 2. 执行两次 aggregate：第一次写 rates_reconciled_rev，第二次命中 pushdown 并证明整库干净写入 rates_clean_rev
+  aggregateLedger(db, { prices: TEST_PRICES, accountId: 'all', environmentId: 'all', accounts: [], now: nowSec });
+  aggregateLedger(db, { prices: TEST_PRICES, accountId: 'all', environmentId: 'all', accounts: [], now: nowSec });
+
+  const metaBefore = Object.fromEntries(
+    db
+      .prepare("SELECT key, value FROM ledger_meta WHERE key IN ('rates_reconciled_rev','rates_clean_rev')")
+      .all()
+      .map((r) => [r.key, r.value]),
+  );
+  const revBefore = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get().n);
+  const rateRevBefore = Number(db.prepare('SELECT COALESCE(MAX(version),0) AS n FROM rate_changes').get().n);
+  assert.equal(metaBefore.rates_reconciled_rev, `${revBefore}:${rateRevBefore}`);
+  assert.equal(metaBefore.rates_clean_rev, `${revBefore}:${rateRevBefore}`);
+
+  // 3. 在存在 alias 的情况下再写入一批新事件（含命中旧 alias 的重复上报 + 新独立事件），验证 P9 去重与 P5 自动推进
+  handleSaveOp(
+    db,
+    dbPath,
+    [
+      {
+        event_key: 'legacy-key-1',
+        timestamp_seconds: nowSec - 500,
+        model: 'gemini-3-flash',
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        total_tokens: 150,
+        db_file: '33333333-3333-3333-3333-333333333333.db',
+      },
+      {
+        event_key: 'fresh-clean-1',
+        timestamp_seconds: nowSec - 50,
+        model: 'claude-sonnet-4',
+        input_tokens: 1000,
+        output_tokens: 500,
+        cached_tokens: 200,
+        cache_write_tokens: 100,
+        total_tokens: 1800,
+        source_id: 'src-fresh',
+        generation_index: 1,
+      },
+    ],
+    { billingPrices: TEST_PRICES },
+    () => [],
+  );
+
+  const revAfter = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get().n);
+  const rateRevAfter = Number(db.prepare('SELECT COALESCE(MAX(version),0) AS n FROM rate_changes').get().n);
+  assert.ok(revAfter > revBefore);
+  const metaAfter = Object.fromEntries(
+    db
+      .prepare("SELECT key, value FROM ledger_meta WHERE key IN ('rates_reconciled_rev','rates_clean_rev')")
+      .all()
+      .map((r) => [r.key, r.value]),
+  );
+  assert.equal(
+    metaAfter.rates_reconciled_rev,
+    `${revAfter}:${rateRevAfter}`,
+    '干净写入应同步推进 rates_reconciled_rev',
+  );
+  assert.equal(metaAfter.rates_clean_rev, `${revAfter}:${rateRevAfter}`, '干净写入应同步推进 rates_clean_rev');
+
+  // 4. SQL pushdown 结果与强制流式基准必须 100% 一致
+  const pushdownSummary = aggregateLedger(db, {
+    prices: TEST_PRICES,
+    accountId: 'all',
+    environmentId: 'all',
+    accounts: [],
+    now: nowSec,
+  });
+  db.prepare("DELETE FROM ledger_meta WHERE key IN ('rates_reconciled_rev','rates_clean_rev')").run();
+  const streamSummary = aggregateLedger(db, {
+    prices: TEST_PRICES,
+    accountId: 'all',
+    environmentId: 'all',
+    accounts: [],
+    now: nowSec,
+  });
+  assert.equal(pushdownSummary.all_time.totals.request_count, 2, '旧 alias 重复上报不得双计');
+  assert.deepEqual(pushdownSummary.all_time.totals, streamSummary.all_time.totals);
+  assert.equal(pushdownSummary.all_time.estimated_usd, streamSummary.all_time.estimated_usd);
+  assert.deepEqual(pushdownSummary.today.totals, streamSummary.today.totals);
+
+  // 5. 写入一条未定价模型事件后，不得错误推进 rates_reconciled_rev，且必须清除 rates_clean_rev
+  aggregateLedger(db, { prices: TEST_PRICES, accountId: 'all', environmentId: 'all', accounts: [], now: nowSec });
+  handleSaveOp(
+    db,
+    dbPath,
+    [
+      {
+        event_key: 'unpriced-model-ev',
+        timestamp_seconds: nowSec - 10,
+        model: 'mystery-unpriced-model-xyz',
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        total_tokens: 150,
+      },
+    ],
+    { billingPrices: TEST_PRICES },
+    () => [],
+  );
+  const revUnpriced = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get().n);
+  const rateRevUnpriced = Number(db.prepare('SELECT COALESCE(MAX(version),0) AS n FROM rate_changes').get().n);
+  const metaUnpriced = Object.fromEntries(
+    db
+      .prepare("SELECT key, value FROM ledger_meta WHERE key IN ('rates_reconciled_rev','rates_clean_rev')")
+      .all()
+      .map((r) => [r.key, r.value]),
+  );
+  assert.notEqual(metaUnpriced.rates_reconciled_rev, `${revUnpriced}:${rateRevUnpriced}`);
+  assert.equal(metaUnpriced.rates_clean_rev, undefined);
+});
+
+test('P4: preWindowPromptSessionKeys 窗口反查与全历史 SELECT DISTINCT 交集 100% 集合等价', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-v146-p4-'));
+  const dbPath = join(dir, 'ledger.sqlite');
+  const db = createV3Db(dbPath);
+  t.after(async () => {
+    db.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const cutoff = 1_750_000_000;
+  const asOf = cutoff + 86_400;
+  const uuidHit = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const uuidCrossExt = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  const uuidNoPrePrompt = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+  const uuidOnlyOld = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+
+  handleSaveOp(
+    db,
+    dbPath,
+    [
+      // 1. UUID .db 跨窗口命中
+      {
+        event_key: 'p4-1a',
+        timestamp_seconds: cutoff - 100,
+        model: 'gemini-3-flash',
+        input_tokens: 10,
+        output_tokens: 5,
+        cached_tokens: 0,
+        total_tokens: 15,
+        db_file: `${uuidHit}.db`,
+        account_id: 'acc-1',
+      },
+      {
+        event_key: 'p4-1b',
+        timestamp_seconds: cutoff + 100,
+        model: 'gemini-3-flash',
+        input_tokens: 20,
+        output_tokens: 5,
+        cached_tokens: 0,
+        total_tokens: 25,
+        db_file: `${uuidHit}.db`,
+        account_id: 'acc-1',
+      },
+      // 2. UUID 窗口前 .pb、窗口内 .db 跨扩展名命中
+      {
+        event_key: 'p4-2a',
+        timestamp_seconds: cutoff - 200,
+        model: 'gemini-3-flash',
+        input_tokens: 0,
+        output_tokens: 5,
+        cached_tokens: 30,
+        total_tokens: 35,
+        db_file: `${uuidCrossExt}.pb`,
+        account_id: 'acc-1',
+      },
+      {
+        event_key: 'p4-2b',
+        timestamp_seconds: cutoff + 200,
+        model: 'gemini-3-flash',
+        input_tokens: 10,
+        output_tokens: 5,
+        cached_tokens: 0,
+        total_tokens: 15,
+        db_file: `${uuidCrossExt}.db`,
+        account_id: 'acc-1',
+      },
+      // 3. 窗口前 0 prompt tokens（不应命中）
+      {
+        event_key: 'p4-3a',
+        timestamp_seconds: cutoff - 50,
+        model: 'gemini-3-flash',
+        input_tokens: 0,
+        output_tokens: 20,
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 20,
+        db_file: `${uuidNoPrePrompt}.db`,
+        account_id: 'acc-1',
+      },
+      {
+        event_key: 'p4-3b',
+        timestamp_seconds: cutoff + 50,
+        model: 'gemini-3-flash',
+        input_tokens: 10,
+        output_tokens: 5,
+        cached_tokens: 0,
+        total_tokens: 15,
+        db_file: `${uuidNoPrePrompt}.db`,
+        account_id: 'acc-1',
+      },
+      // 4. 仅在窗口前的老会话（不应命中）
+      {
+        event_key: 'p4-4a',
+        timestamp_seconds: cutoff - 300,
+        model: 'gemini-3-flash',
+        input_tokens: 50,
+        output_tokens: 10,
+        cached_tokens: 0,
+        total_tokens: 60,
+        db_file: `${uuidOnlyOld}.db`,
+        account_id: 'acc-1',
+      },
+      // 5. source_id 作用域（CLI）跨窗口命中
+      {
+        event_key: 'p4-5a',
+        timestamp_seconds: cutoff - 80,
+        model: 'gemini-3-flash',
+        input_tokens: 15,
+        output_tokens: 5,
+        cached_tokens: 0,
+        total_tokens: 20,
+        source_id: 'antigravity-cli:session-1',
+        account_id: 'acc-1',
+      },
+      {
+        event_key: 'p4-5b',
+        timestamp_seconds: cutoff + 80,
+        model: 'gemini-3-flash',
+        input_tokens: 15,
+        output_tokens: 5,
+        cached_tokens: 0,
+        total_tokens: 20,
+        source_id: 'antigravity-cli:session-1',
+        account_id: 'acc-1',
+      },
+      // 6. trajectory_id 跨不同 db_file 命中 + 仅窗口内新 trajectory
+      {
+        event_key: 'p4-6a',
+        timestamp_seconds: cutoff - 90,
+        model: 'gemini-3-flash',
+        input_tokens: 12,
+        output_tokens: 4,
+        cached_tokens: 0,
+        total_tokens: 16,
+        trajectory_id: 'traj-cross-db',
+        db_file: 'old-host.db',
+        account_id: 'acc-1',
+      },
+      {
+        event_key: 'p4-6b',
+        timestamp_seconds: cutoff + 90,
+        model: 'gemini-3-flash',
+        input_tokens: 12,
+        output_tokens: 4,
+        cached_tokens: 0,
+        total_tokens: 16,
+        trajectory_id: 'traj-cross-db',
+        db_file: 'new-host.db',
+        account_id: 'acc-1',
+      },
+      {
+        event_key: 'p4-6c',
+        timestamp_seconds: cutoff + 95,
+        model: 'gemini-3-flash',
+        input_tokens: 12,
+        output_tokens: 4,
+        cached_tokens: 0,
+        total_tokens: 16,
+        trajectory_id: 'traj-only-in-win',
+        db_file: 'fresh-host.db',
+        account_id: 'acc-1',
+      },
+      // 7. 匿名行（不进集合）
+      {
+        event_key: 'p4-7a',
+        timestamp_seconds: cutoff - 10,
+        model: 'gemini-3-flash',
+        input_tokens: 5,
+        output_tokens: 5,
+        cached_tokens: 0,
+        total_tokens: 10,
+        db_file: 'non_uuid.db',
+      },
+      {
+        event_key: 'p4-7b',
+        timestamp_seconds: cutoff + 10,
+        model: 'gemini-3-flash',
+        input_tokens: 5,
+        output_tokens: 5,
+        cached_tokens: 0,
+        total_tokens: 10,
+        db_file: 'non_uuid.db',
+      },
+    ],
+    { billingPrices: TEST_PRICES },
+    () => [],
+  );
+
+  // 参考基准：原全历史 8 列 SELECT DISTINCT 交集
+  const refInWin = new Set();
+  for (const row of db
+    .prepare(
+      'SELECT DISTINCT account_id, account_email_lower, env_kind, env_id, env_label, trajectory_id, source_id, db_file FROM events WHERE is_superseded=0 AND is_synthetic=0 AND timestamp >= ? AND timestamp < ?',
+    )
+    .all(cutoff, asOf)) {
+    const k = resolveCanonicalScopedSessionKey(row);
+    if (k) refInWin.add(k);
+  }
+  const refPreWindow = new Set();
+  for (const row of db
+    .prepare(
+      'SELECT DISTINCT account_id, account_email_lower, env_kind, env_id, env_label, trajectory_id, source_id, db_file FROM events WHERE is_superseded=0 AND is_synthetic=0 AND timestamp > 0 AND timestamp < ? AND (input_tokens + cached_tokens + cache_write_tokens) > 0',
+    )
+    .all(cutoff)) {
+    const k = resolveCanonicalScopedSessionKey(row);
+    if (k && refInWin.has(k)) refPreWindow.add(k);
+  }
+
+  const preloaded = preloadInsightsMetaFromIndex(db, {}, cutoff, asOf);
+  assert.deepEqual(
+    [...preloaded.meta.preWindowPromptSessionKeys].sort(),
+    [...refPreWindow].sort(),
+    '窗口反查结果必须与全历史 SELECT DISTINCT 交集 100% 集合等价',
+  );
+  assert.equal(preloaded.meta.preWindowPromptSessionKeys.size, 4);
+});
+
+test('P2: 多 DB 并发扫盘受限于 MAX_ACTIVE_SCAN_WORKERS=3 复用活跃 Worker，完成后仅保留 <=1 空闲 Worker 并按 TTL 回收归零', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-v146-p2-'));
+  const dbPaths = [];
+  for (let i = 0; i < 10; i++) {
+    const p = join(dir, `session-${i}.db`);
+    const db = new DatabaseSync(p);
+    db.exec(
+      'CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);',
+    );
+    db.close();
+    dbPaths.push(p);
+  }
+
+  await closeSqliteReadPool();
+  setIdleWorkerTtlForTest(120);
+  resetSqliteScanPoolTestCounters();
+  t.after(async () => {
+    setIdleWorkerTtlForTest();
+    await closeSqliteReadPool();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const results = await Promise.all(
+    dbPaths.map((dbPath) =>
+      runUsageDbScanInWorker({
+        dbPath,
+        inlineBlobLimitBytes: 262_144,
+      }),
+    ),
+  );
+  assert.equal(results.length, 10);
+  for (const res of results) {
+    assert.equal(res.ok, true);
+  }
+
+  const stats = getSqliteScanPoolStatsForTest();
+  assert.ok(
+    stats.totalWorkersCreated <= MAX_ACTIVE_SCAN_WORKERS,
+    `并发扫 10 个 DB 创建的 Worker 线程数 (${stats.totalWorkersCreated}) 不得超过上限 ${MAX_ACTIVE_SCAN_WORKERS}`,
+  );
+  assert.equal(stats.activeScanWorkers, 0);
+  assert.equal(stats.queuedScanTasks, 0);
+  assert.ok(getIdleSqliteWorkerCountForTest() <= 1, '整批结束后空闲池上限必须保持 <= 1');
+
+  const drained = await waitFor(() => getIdleSqliteWorkerCountForTest() === 0, 3000);
+  assert.equal(drained, true, '超过 idle TTL 后空闲 Worker 必须彻底回收至 0');
+
+  // 顺带验证 UsageLedger 端到端写入 + 下钻无回归
+  const ledger = new UsageLedger(dir);
+  t.after(async () => {
+    await ledger.close();
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  await ledger.save(
+    [
+      {
+        event_key: 'e2e-nonuuid-1',
+        timestamp_seconds: nowSec,
+        model: 'gemini-3-flash',
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_tokens: 0,
+        total_tokens: 120,
+        db_file: 'custom_non_uuid.db',
+      },
+    ],
+    { billingPrices: TEST_PRICES },
+  );
+  const summary = await ledger.aggregate({
+    prices: TEST_PRICES,
+    accountId: 'all',
+    environmentId: 'all',
+    accounts: [],
+    now: nowSec,
+  });
+  const convs = await ledger.conversations({
+    snapshot: summary.ledger_snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+  });
+  assert.equal(convs.total, 1);
+  const evs = await ledger.events({
+    snapshot: summary.ledger_snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+    conversationId: convs.rows[0].conversation_id,
+  });
+  assert.equal(evs.total, 1);
+});
+
+function createMinimalV2Db(dbPath, nowSec) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE events(event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL, observed_at REAL NOT NULL DEFAULT 0, created_seq INTEGER NOT NULL DEFAULT 0, updated_seq INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE event_index(
+        event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
+        account_id TEXT NOT NULL DEFAULT '', account_email TEXT NOT NULL DEFAULT '', account_email_lower TEXT NOT NULL DEFAULT '',
+        account_confidence TEXT NOT NULL DEFAULT 'unknown', env_kind TEXT NOT NULL DEFAULT 'local', env_id TEXT NOT NULL DEFAULT 'local',
+        env_label TEXT NOT NULL DEFAULT '', model TEXT NOT NULL, thinking_effort TEXT NOT NULL DEFAULT '',
+        input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+        streaming_duration_seconds REAL, ttft_seconds REAL, source_id TEXT NOT NULL DEFAULT '', db_file TEXT NOT NULL DEFAULT '',
+        legacy_event_key TEXT NOT NULL DEFAULT '', is_synthetic INTEGER NOT NULL DEFAULT 0,
+        trajectory_id TEXT NOT NULL DEFAULT '', generation_index INTEGER, execution TEXT NOT NULL DEFAULT '',
+        account_type TEXT NOT NULL DEFAULT 'unknown', timestamp_kind TEXT NOT NULL DEFAULT '',
+        turn_index INTEGER, turn_active_seconds REAL, turn_tool_calls INTEGER
+      );
+      CREATE TABLE event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL, timestamp INTEGER NOT NULL, payload TEXT NOT NULL);
+      CREATE TABLE rate_profiles(ref TEXT PRIMARY KEY, unit_price TEXT NOT NULL UNIQUE) WITHOUT ROWID;
+      CREATE TABLE rate_locks(event_key TEXT PRIMARY KEY, unit_price TEXT NOT NULL, usd REAL NOT NULL) WITHOUT ROWID;
+      CREATE TABLE event_aliases(legacy_key TEXT PRIMARY KEY, event_key TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE event_alias_sequences(legacy_key TEXT PRIMARY KEY, created_seq INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+      CREATE TABLE rate_changes(version INTEGER PRIMARY KEY, min_event_seq INTEGER NOT NULL);
+      CREATE TABLE snapshot_pins(snapshot_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE ledger_maintenance(key TEXT PRIMARY KEY, last_run INTEGER NOT NULL);
+      CREATE TABLE ledger_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE sync_receipts(source_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL DEFAULT 'local', cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0, unresolved_ts_offset INTEGER NOT NULL DEFAULT -1);
+      CREATE TABLE sync_receipts_by_env(environment_id TEXT NOT NULL, source_id TEXT NOT NULL, cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0, unresolved_ts_offset INTEGER NOT NULL DEFAULT -1, PRIMARY KEY(environment_id, source_id));
+      CREATE TABLE local_source_receipts(source_id TEXT PRIMARY KEY, mtime_ms REAL NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, wal_mtime_ms REAL NOT NULL DEFAULT 0, wal_size INTEGER NOT NULL DEFAULT 0, projection_version INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE quota_cycle_snapshots(snapshot_key TEXT PRIMARY KEY, account_id TEXT NOT NULL DEFAULT '', account_email TEXT NOT NULL DEFAULT '', account_email_lower TEXT NOT NULL DEFAULT '', subscription_tier TEXT NOT NULL DEFAULT '', environment_kind TEXT NOT NULL DEFAULT 'local', environment_id TEXT NOT NULL DEFAULT 'local', pool_key TEXT NOT NULL, pool_display_name TEXT NOT NULL DEFAULT '', is_standalone INTEGER NOT NULL DEFAULT 0, included_subfamilies TEXT NOT NULL DEFAULT '[]', excluded_subfamilies TEXT NOT NULL DEFAULT '[]', window_kind TEXT NOT NULL, cycle_start_sec INTEGER NOT NULL, cycle_reset_sec INTEGER NOT NULL, cycle_bucket_sec INTEGER NOT NULL, min_remaining_pct REAL NOT NULL, latest_remaining_pct REAL NOT NULL, max_used_pct REAL NOT NULL, first_observed_at INTEGER NOT NULL, last_observed_at INTEGER NOT NULL, peak_observed_at INTEGER NOT NULL, observation_count INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL DEFAULT 'live');
+      CREATE TABLE quota_cycle_snapshot_observations(snapshot_key TEXT NOT NULL, observed_at INTEGER NOT NULL, remaining_pct REAL NOT NULL, subscription_tier TEXT, environment_kind TEXT, environment_id TEXT, pool_display_name TEXT, is_standalone INTEGER, included_subfamilies TEXT, excluded_subfamilies TEXT, cycle_start_sec INTEGER, cycle_reset_sec INTEGER, has_meta INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(snapshot_key, observed_at));
+      CREATE TABLE quota_cycle_snapshot_legacy_bounds(snapshot_key TEXT PRIMARY KEY, legacy_first_observed_at INTEGER NOT NULL, legacy_last_observed_at INTEGER NOT NULL);
+    `);
+    const ev = {
+      event_key: 'v2-cache-ev-1',
+      source_id: 'src-v2-1',
+      generation_index: 0,
+      db_file: '44444444-4444-4444-8444-444444444444.db',
+      model: 'gemini-3-flash',
+      input_tokens: 500,
+      output_tokens: 100,
+      cached_tokens: 0,
+      total_tokens: 600,
+      timestamp_seconds: nowSec - 120,
+      account_id: 'acc-1',
+      account_email: 'alice@example.invalid',
+      account_confidence: 'observed',
+      environment_kind: 'local',
+      environment_id: 'local',
+    };
+    const payload = JSON.stringify(ev);
+    db.prepare(
+      'INSERT INTO events(event_key, timestamp, account_id, model, payload, observed_at, created_seq, updated_seq) VALUES(?,?,?,?,?,?,1,1)',
+    ).run(ev.event_key, ev.timestamp_seconds, ev.account_id, ev.model, payload, nowSec);
+    db.prepare('INSERT INTO event_revisions(seq, event_key, timestamp, payload) VALUES(1,?,?,?)').run(
+      ev.event_key,
+      ev.timestamp_seconds,
+      payload,
+    );
+    db.prepare("INSERT INTO ledger_meta(key, value) VALUES('ledger_instance_id', 'inst-v2-cache-test')").run();
+    db.prepare("INSERT INTO ledger_meta(key, value) VALUES('imported_legacy_stamp', 'done')").run();
+    db.exec('PRAGMA user_version = 2;');
+  } finally {
+    db.close();
+  }
+}
+
+test('C-New1: 迁移、手动压缩与自动一次性压缩变更 inode 后彻底清理旧 inode 三大缓存且无死 UDF 导出', async (t) => {
+  const aggMod = await import('../dist/usage-aggregate.js');
+  const idMod = await import('../dist/usage/aggregate-identity.js');
+  assert.equal('registerScopedSessionKeyFunction' in aggMod, false, '死导出 registerScopedSessionKeyFunction 应已移除');
+  assert.equal('registerScopedSessionKeyFunction' in idMod, false, 'aggregate-identity 不得残留死导出');
+
+  const dir = await mkdtemp(join(tmpdir(), 'gb-v146-cnew1-'));
+  const dbPath = join(dir, 'usage-ledger-v2.sqlite');
+  const legacyPath = join(dir, 'usage-ledger.json');
+  t.after(async () => {
+    invalidateAggregateIndexCache();
+    clearLedgerConversationsCacheForTests();
+    clearDistinctModelEffortCacheForTests();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  createMinimalV2Db(dbPath, nowSec);
+
+  const warmAllThreeCaches = () => {
+    const agg = runLedgerWorkerRequestForTest({
+      path: dbPath,
+      legacyPath,
+      operation: 'aggregate',
+      options: {
+        prices: TEST_PRICES,
+        accountId: 'all',
+        environmentId: 'all',
+        accounts: [{ id: 'acc-1', email: 'alice@example.invalid' }],
+        now: nowSec,
+      },
+    });
+    runLedgerWorkerRequestForTest({
+      path: dbPath,
+      legacyPath,
+      operation: 'conversations',
+      options: {
+        snapshot: agg.ledger_snapshot,
+        period: 'all',
+        query: '',
+        offset: 0,
+        limit: 20,
+      },
+    });
+    runLedgerWorkerRequestForTest({
+      path: dbPath,
+      legacyPath,
+      operation: 'events',
+      options: {
+        snapshot: agg.ledger_snapshot,
+        period: 'all',
+        query: 'gemini',
+        offset: 0,
+        limit: 20,
+      },
+    });
+  };
+
+  const hasIdInAllCaches = (dbId) => ({
+    agg: getAggregateIndexCacheStats().keys.some((k) => k.startsWith(`${dbId}|`)),
+    conv: getLedgerConversationsCacheKeysForTests().some((k) => k.startsWith(`${dbId}\0`)),
+    model: getDistinctModelEffortCacheKeysForTests().some((k) => k.startsWith(`${dbId}\0`)),
+  });
+
+  // 1. v2 -> v3 原子迁移后清理旧 inode 缓存
+  invalidateAggregateIndexCache();
+  clearLedgerConversationsCacheForTests();
+  clearDistinctModelEffortCacheForTests();
+  const v2DbId = getDbIdentity(dbPath);
+  warmAllThreeCaches();
+  assert.deepEqual(hasIdInAllCaches(v2DbId), { agg: true, conv: true, model: true });
+
+  runLedgerWorkerRequestForTest({
+    path: dbPath,
+    legacyPath,
+    operation: 'save',
+    hasProcessLease: true,
+    events: [
+      {
+        event_key: 'v3-migrated-ev-2',
+        source_id: 'src-v3-2',
+        generation_index: 0,
+        db_file: '44444444-4444-4444-8444-444444444444.db',
+        model: 'claude-sonnet-4',
+        input_tokens: 200,
+        output_tokens: 100,
+        cached_tokens: 0,
+        total_tokens: 300,
+        timestamp_seconds: nowSec - 60,
+      },
+    ],
+    options: { billingPrices: TEST_PRICES },
+  });
+  const afterMigrateDbId = getDbIdentity(dbPath);
+  assert.notEqual(afterMigrateDbId, v2DbId, 'v2->v3 原子替换应产生新 inode');
+  assert.deepEqual(
+    hasIdInAllCaches(v2DbId),
+    { agg: false, conv: false, model: false },
+    'v2->v3 迁移后旧 inode 在三大缓存中的条目必须全部清空',
+  );
+
+  // 2. 手动 compact 后清理三大缓存（无论是否发生回滚换 inode，新旧 dbId 均须清空）
+  warmAllThreeCaches();
+  assert.deepEqual(hasIdInAllCaches(afterMigrateDbId), { agg: true, conv: true, model: true });
+  const manualRes = runLedgerWorkerRequestForTest({
+    path: dbPath,
+    legacyPath,
+    operation: 'compact',
+    options: { force: true },
+  });
+  assert.equal(manualRes.compacted, true);
+  const afterManualCompactDbId = getDbIdentity(dbPath);
+  assert.deepEqual(
+    hasIdInAllCaches(afterMigrateDbId),
+    { agg: false, conv: false, model: false },
+    '手动 compact 后旧 dbId 在三大缓存中的条目必须全部清空',
+  );
+  assert.deepEqual(
+    hasIdInAllCaches(afterManualCompactDbId),
+    { agg: false, conv: false, model: false },
+    '手动 compact 后新 dbId 在三大缓存中的条目必须全部清空',
+  );
+
+  // 3. 自动 one-time compact（经 prune 触发）后必须同步清理包括 distinct model 在内的三大缓存
+  warmAllThreeCaches();
+  assert.deepEqual(hasIdInAllCaches(afterManualCompactDbId), { agg: true, conv: true, model: true });
+  const rawDb = new DatabaseSync(dbPath);
+  rawDb.prepare("DELETE FROM ledger_meta WHERE key='storage_compaction_v'").run();
+  rawDb.close();
+
+  const pruneRes = runLedgerWorkerRequestForTest({
+    path: dbPath,
+    legacyPath,
+    operation: 'prune',
+  });
+  assert.equal(pruneRes.pruned, true);
+  const afterAutoCompactDbId = getDbIdentity(dbPath);
+  assert.deepEqual(
+    hasIdInAllCaches(afterManualCompactDbId),
+    { agg: false, conv: false, model: false },
+    '自动 one-time compact 后旧 dbId 在三大缓存（含 distinct model 缓存）中的条目必须全部清空',
+  );
+  assert.deepEqual(
+    hasIdInAllCaches(afterAutoCompactDbId),
+    { agg: false, conv: false, model: false },
+    '自动 one-time compact 后新 dbId 在三大缓存（含 distinct model 缓存）中的条目必须全部清空',
+  );
+});
+
+function createMinimalSessionDb(dbPath, nowSec, inputTokens, outputTokens) {
+  const encodeVarint = (n) => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n));
+      v >>= 7n;
+    }
+    out.push(Number(v));
+    return Buffer.from(out);
+  };
+  const encodeLD = (fieldNum, buf) => Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(buf.length), buf]);
+  const encodeVF = (fieldNum, val) => Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(val)]);
+  const usageBuf = Buffer.concat([encodeVF(2, inputTokens), encodeVF(3, outputTokens), encodeVF(5, 0)]);
+  const timingBuf = encodeLD(4, encodeVF(1, nowSec));
+  const wrapped = Buffer.concat([
+    encodeLD(19, Buffer.from('gemini-3-flash')),
+    encodeLD(4, usageBuf),
+    encodeLD(9, timingBuf),
+  ]);
+  const genBlob = encodeLD(1, wrapped);
+  const sdb = new DatabaseSync(dbPath);
+  try {
+    sdb.exec(
+      'CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);',
+    );
+    sdb.prepare('INSERT INTO gen_metadata VALUES(0, ?)').run(genBlob);
+  } finally {
+    sdb.close();
+  }
+}
+
+test('P-ScanWorker: 多库冷扫通过 manager-collect 复用活跃 Worker（零反复销毁重建），结束后保持 idle<=1 且 TTL 归零', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'gb-v146-scan-reuse-'));
+  const stateDir = join(root, 'state');
+  const geminiDir = join(root, 'gemini');
+  const convDir = join(geminiDir, 'antigravity', 'conversations');
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(convDir, { recursive: true });
+
+  const nowSec = Math.floor(Date.now() / 1000) - 60;
+  for (let i = 0; i < 18; i++) {
+    createMinimalSessionDb(
+      join(convDir, `10000000-0000-4000-8000-${String(i).padStart(12, '0')}.db`),
+      nowSec - i,
+      100 + i,
+      50,
+    );
+  }
+
+  await closeSqliteReadPool();
+  setIdleWorkerTtlForTest(120);
+  resetSqliteScanPoolTestCounters();
+  const manager = new UsageStatsManager({ stateDir, geminiDir });
+  manager.autoRemotePricingSync = false;
+  t.after(async () => {
+    setIdleWorkerTtlForTest();
+    await manager.shutdown();
+    await closeSqliteReadPool();
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const summary = await manager.getUsageSummary(true);
+  assert.equal(summary.databases_scanned, 18);
+  assert.equal(summary.all_time.totals.request_count, 18);
+
+  const stats = getSqliteScanPoolStatsForTest();
+  assert.ok(
+    stats.totalWorkersCreated <= MAX_ACTIVE_SCAN_WORKERS,
+    `冷扫 18 个 DB 创建的 Worker 数 (${stats.totalWorkersCreated}) 必须 <= ${MAX_ACTIVE_SCAN_WORKERS}`,
+  );
+  assert.equal(stats.activeScanWorkers, 0);
+  assert.equal(stats.queuedScanTasks, 0);
+  assert.ok(getIdleSqliteWorkerCountForTest() <= 1, '扫盘结束后空闲池必须保持 <= 1');
+
+  const drained = await waitFor(() => getIdleSqliteWorkerCountForTest() === 0, 3000);
+  assert.equal(drained, true, '空闲超过 TTL 后 SQLite Worker 池必须彻底归零');
+});
+
+test('P-Drilldown & P-EventsSearch: 匿名行不误伤非匿名会话 SQL 下推、匿名下钻仍精确回退且空搜索免双扫', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-v146-drilldown-opt-'));
+  const dbPath = join(dir, 'ledger.sqlite');
+  const db = createV3Db(dbPath);
+  t.after(async () => {
+    clearLedgerConversationsCacheForTests();
+    clearDistinctModelEffortCacheForTests();
+    db.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const events = [
+    {
+      event_key: 'opt-local-1',
+      timestamp_seconds: nowSec - 500,
+      model: 'gemini-3-flash',
+      input_tokens: 100,
+      output_tokens: 50,
+      cached_tokens: 0,
+      total_tokens: 150,
+      db_file: 'aaaaaaaa-1111-4111-8111-111111111111.db',
+    },
+    {
+      event_key: 'opt-local-2',
+      timestamp_seconds: nowSec - 400,
+      model: 'claude-sonnet-4',
+      input_tokens: 200,
+      output_tokens: 50,
+      cached_tokens: 0,
+      total_tokens: 250,
+      db_file: 'aaaaaaaa-1111-4111-8111-111111111111.db',
+    },
+    {
+      event_key: 'opt-ssh-1',
+      timestamp_seconds: nowSec - 300,
+      model: 'gemini-3-flash',
+      input_tokens: 300,
+      output_tokens: 60,
+      cached_tokens: 0,
+      total_tokens: 360,
+      environment_kind: 'ssh',
+      environment_id: 'ssh:dev-host',
+      environment_label: 'dev-host',
+      source_id: 'ssh-src-opt-1',
+    },
+    {
+      event_key: 'opt-anon-archive',
+      timestamp_seconds: nowSec - 200,
+      model: 'gemini-3-flash',
+      input_tokens: 400,
+      output_tokens: 70,
+      cached_tokens: 0,
+      total_tokens: 470,
+      db_file: 'token_usage_archive.db',
+    },
+    {
+      event_key: 'opt-anon-nonuuid',
+      timestamp_seconds: nowSec - 150,
+      model: 'gemini-3-flash',
+      input_tokens: 500,
+      output_tokens: 80,
+      cached_tokens: 0,
+      total_tokens: 580,
+      db_file: 'custom_non_uuid_notes.db',
+      source_id: '',
+      trajectory_id: '',
+    },
+    {
+      event_key: 'opt-anon-blank',
+      timestamp_seconds: nowSec - 100,
+      model: 'claude-sonnet-4',
+      input_tokens: 600,
+      output_tokens: 90,
+      cached_tokens: 0,
+      total_tokens: 690,
+      db_file: '',
+      source_id: '   ',
+      trajectory_id: '   ',
+    },
+  ];
+  handleSaveOp(db, dbPath, events, { billingPrices: TEST_PRICES }, () => []);
+  const agg = aggregateLedger(db, {
+    prices: TEST_PRICES,
+    accountId: 'all',
+    environmentId: 'all',
+    accounts: [],
+    now: nowSec,
+  });
+  const snapshot = agg.ledger_snapshot;
+
+  clearLedgerConversationsCacheForTests();
+  const convs = ledgerConversationsPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 50,
+    dbCacheKey: dbPath,
+  });
+  assert.equal(convs.total, 5, '应聚合出 2 个非匿名会话 + 3 个匿名单行会话');
+  const localConv = convs.rows.find((r) => r.total_tokens === 400);
+  const sshConv = convs.rows.find((r) => r.total_tokens === 360);
+  const anonConvs = convs.rows.filter(
+    (r) => r.total_tokens === 470 || r.total_tokens === 580 || r.total_tokens === 690,
+  );
+  assert.ok(localConv && sshConv && anonConvs.length === 3);
+
+  const executedSqls = [];
+  const origPrepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    executedSqls.push(String(sql));
+    return origPrepare(sql);
+  };
+
+  // 1. 缓存命中路径：尽管存在匿名行，钻取非匿名本地/SSH 会话仍走 SQL tuple pushdown（不退化 gb_conv_id）
+  executedSqls.length = 0;
+  const cachedLocalDrill = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+    conversationId: localConv.conversation_id,
+    dbCacheKey: dbPath,
+  });
+  assert.equal(cachedLocalDrill.total, 2);
+  assert.equal(cachedLocalDrill.rows.length, 2);
+  assert.equal(
+    executedSqls.some((s) => s.includes('gb_conv_id(')),
+    false,
+    '缓存命中下钻取非匿名会话不得退化为全表 gb_conv_id()',
+  );
+
+  executedSqls.length = 0;
+  const cachedSshDrill = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+    conversationId: sshConv.conversation_id,
+    dbCacheKey: dbPath,
+  });
+  assert.equal(cachedSshDrill.total, 1);
+  assert.equal(cachedSshDrill.rows[0]?.total_tokens, 360);
+  assert.equal(
+    executedSqls.some((s) => s.includes('gb_conv_id(')),
+    false,
+  );
+
+  // 缓存命中下钻取各匿名会话：仍安全回退 gb_conv_id 并精确返回 1 条
+  for (const anonConv of anonConvs) {
+    executedSqls.length = 0;
+    const drill = ledgerEventPage(db, {
+      snapshot,
+      period: 'all',
+      query: '',
+      offset: 0,
+      limit: 20,
+      conversationId: anonConv.conversation_id,
+      dbCacheKey: dbPath,
+    });
+    assert.equal(drill.total, 1);
+    assert.equal(drill.rows[0]?.total_tokens, anonConv.total_tokens);
+    assert.equal(
+      executedSqls.some((s) => s.includes('gb_conv_id(')),
+      true,
+    );
+  }
+
+  // 缓存命中下钻取不存在会话 ID（含匿名行场景）返回 0 条
+  const missingWithAnon = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+    conversationId: '000000000000',
+    dbCacheKey: dbPath,
+  });
+  assert.equal(missingWithAnon.total, 0);
+  assert.equal(missingWithAnon.rows.length, 0);
+  assert.equal(missingWithAnon.has_more, false);
+
+  // 2. 无缓存路径（SELECT DISTINCT）：存在匿名行时，非匿名会话仍走 SQL tuple pushdown，匿名会话仍回退 gb_conv_id
+  clearLedgerConversationsCacheForTests();
+  executedSqls.length = 0;
+  const uncachedLocalDrill = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 20,
+    conversationId: localConv.conversation_id,
+    dbCacheKey: dbPath,
+  });
+  assert.equal(uncachedLocalDrill.total, 2);
+  assert.equal(
+    executedSqls.some((s) => s.includes('gb_conv_id(')),
+    false,
+    '无缓存下钻取非匿名会话遇到匿名行应跳过而非中断 pushdown',
+  );
+
+  for (const anonConv of anonConvs) {
+    executedSqls.length = 0;
+    const drill = ledgerEventPage(db, {
+      snapshot,
+      period: 'all',
+      query: '',
+      offset: 0,
+      limit: 20,
+      conversationId: anonConv.conversation_id,
+      dbCacheKey: dbPath,
+    });
+    assert.equal(drill.total, 1);
+    assert.equal(drill.rows[0]?.total_tokens, anonConv.total_tokens);
+    assert.equal(
+      executedSqls.some((s) => s.includes('gb_conv_id(')),
+      true,
+    );
+  }
+
+  // 3. 空搜索早退免双扫（columnar 路径与 pinned CTE 路径均跳过第二趟 SELECT）
+  executedSqls.length = 0;
+  const emptySearchCol = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: 'nonexistent-model-xyz-404',
+    offset: 0,
+    limit: 20,
+    dbCacheKey: dbPath,
+  });
+  assert.equal(emptySearchCol.total, 0);
+  assert.deepEqual(emptySearchCol.rows, []);
+  assert.equal(emptySearchCol.has_more, false);
+  assert.equal(emptySearchCol.next_cursor, null);
+  assert.equal(
+    executedSqls.some((s) => s.includes('ORDER BY ei.timestamp DESC')),
+    false,
+    'columnar 路径 total === 0 时必须跳过第二趟分页 SELECT 扫描',
+  );
+
+  // 触发非 columnar pinned CTE 路径（覆写既有事件使 snapshot.revision 落后于覆写修订）
+  db.prepare = origPrepare;
+  handleSaveOp(
+    db,
+    dbPath,
+    [{ ...events[0], output_tokens: 55, total_tokens: 155, source_observed_at: Date.now() }],
+    { billingPrices: TEST_PRICES },
+    () => [],
+  );
+  db.prepare = (sql) => {
+    executedSqls.push(String(sql));
+    return origPrepare(sql);
+  };
+  executedSqls.length = 0;
+  const emptySearchRev = ledgerEventPage(db, {
+    snapshot,
+    period: 'all',
+    query: 'nonexistent-model-xyz-404',
+    offset: 0,
+    limit: 20,
+    dbCacheKey: dbPath,
+  });
+  assert.equal(emptySearchRev.total, 0);
+  assert.deepEqual(emptySearchRev.rows, []);
+  assert.equal(emptySearchRev.has_more, false);
+  assert.equal(emptySearchRev.next_cursor, null);
+  assert.equal(
+    executedSqls.some((s) => s.includes('ORDER BY r.timestamp DESC')),
+    false,
+    'pinned CTE 路径 total === 0 时同样必须跳过第二趟分页 SELECT 扫描',
+  );
+});
+
+function createV3SeqPerfDb() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(V3_EVENTS_TABLE_SQL);
+  for (const sql of V3_SECONDARY_TABLES_SQL) db.exec(sql);
+  for (const sql of V3_INDEXES_AND_TRIGGERS_SQL) db.exec(sql);
+  db.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION_V3};`);
+  return db;
+}
+
+function seedV3SeqPerfEvent(
+  db,
+  { eventKey, timestamp, seq, model = 'gemini-3-flash', accountId = 'acc-1', envId = 'local' },
+) {
+  db.prepare(
+    `INSERT INTO events(
+      event_key, timestamp, account_id, account_email, account_email_lower, account_confidence,
+      env_kind, env_id, env_label, model, input_tokens, output_tokens, cached_tokens, cache_write_tokens, total_tokens,
+      created_seq, updated_seq, is_synthetic, is_superseded
+    ) VALUES (?, ?, ?, ?, ?, 'observed', ?, ?, '', ?, 1000, 500, 0, 0, 1500, ?, ?, 0, 0)`,
+  ).run(
+    eventKey,
+    timestamp,
+    accountId,
+    `${accountId}@example.invalid`,
+    `${accountId}@example.invalid`,
+    envId === 'local' ? 'local' : 'ssh',
+    envId,
+    model,
+    seq,
+    seq,
+  );
+  const revSeq = seq > 0 ? seq : 10;
+  db.prepare('INSERT INTO event_revisions(seq, event_key, timestamp, payload) VALUES (?, ?, ?, ?)').run(
+    revSeq,
+    eventKey,
+    timestamp,
+    JSON.stringify({ event_key: eventKey, timestamp_seconds: timestamp, model, total_tokens: 1500 }),
+  );
+}
+
+test('Perf-1: v3 无过滤全历史查询使用顺序表扫描，带选择性过滤查询保留索引计划', () => {
+  const db = createV3SeqPerfDb();
+  try {
+    const middaySec = Math.floor(new Date(2026, 5, 15, 12, 0, 0, 0).getTime() / 1000);
+    seedV3SeqPerfEvent(db, { eventKey: 'e-1', timestamp: middaySec - 3600, seq: 1 });
+    seedV3SeqPerfEvent(db, { eventKey: 'e-2', timestamp: middaySec - 60, seq: 2, accountId: 'acc-2', envId: 'ssh:box' });
+
+    const unfiltered = buildInsightEventIndexSelectQuery({
+      hasRateLocks: true,
+      endExclusiveSec: middaySec + 1,
+      conn: db,
+    });
+    assert.match(unfiltered.sql, /FROM events ei NOT INDEXED/);
+    const unfilteredPlan = db
+      .prepare(`EXPLAIN QUERY PLAN ${unfiltered.sql}`)
+      .all(...unfiltered.params)
+      .map((r) => String(r.detail ?? ''))
+      .join(' | ');
+    assert.match(unfilteredPlan, /SCAN ei\b/);
+    assert.doesNotMatch(unfilteredPlan, /USING INDEX events_active_/);
+
+    const timeFiltered = buildInsightEventIndexSelectQuery({
+      hasRateLocks: true,
+      startSec: middaySec - 7200,
+      endExclusiveSec: middaySec + 1,
+      conn: db,
+    });
+    assert.doesNotMatch(timeFiltered.sql, /NOT INDEXED/);
+    const timePlan = db
+      .prepare(`EXPLAIN QUERY PLAN ${timeFiltered.sql}`)
+      .all(...timeFiltered.params)
+      .map((r) => String(r.detail ?? ''))
+      .join(' | ');
+    assert.match(timePlan, /USING INDEX events_active_order/);
+
+    const accountFiltered = buildInsightEventIndexSelectQuery({
+      hasRateLocks: false,
+      endExclusiveSec: middaySec + 1,
+      filter: { accountId: 'acc-1' },
+      conn: db,
+    });
+    assert.doesNotMatch(accountFiltered.sql, /NOT INDEXED/);
+
+    const insightsMeta = preloadInsightsMetaFromIndex(
+      db,
+      { range: 'all', includeScopeRollup: true },
+      null,
+      middaySec + 1,
+    );
+    assert.equal(insightsMeta.windowRowCount, 2);
+    assert.equal(insightsMeta.meta.hasAnySshData, true);
+
+    const annualMeta = preloadAnnualMetaFromIndex(
+      db,
+      { year: 2026, includeScopeRollup: true },
+      {
+        year: 2026,
+        startSec: Math.floor(new Date(2026, 0, 1).getTime() / 1000),
+        endExclusiveSec: Math.floor(new Date(2027, 0, 1).getTime() / 1000),
+      },
+      middaySec * 1000,
+    );
+    assert.equal(annualMeta.windowRowCount, 2);
+  } finally {
+    db.close();
+  }
+});
+
+test('Perf-2: v3 aggregateLedger 写锁直接复用流式 created_seq 避免逐行回查，且 created_seq=0 正确回退 event_revisions', () => {
+  const db = createV3SeqPerfDb();
+  try {
+    const middaySec = Math.floor(new Date(2026, 5, 15, 12, 0, 0, 0).getTime() / 1000);
+    seedV3SeqPerfEvent(db, { eventKey: 'seq-5', timestamp: middaySec - 120, seq: 5 });
+    seedV3SeqPerfEvent(db, { eventKey: 'seq-3', timestamp: middaySec - 60, seq: 3 });
+
+    // Wrap prepare() to count per-row created_seq / event_revisions sequence lookups during lock writes.
+    let seqLookupCount = 0;
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = (sql) => {
+      const stmt = origPrepare(sql);
+      if (
+        typeof sql === 'string' &&
+        (sql.includes('SELECT created_seq AS seq FROM events WHERE event_key=?') ||
+          sql.includes('SELECT MIN(seq) AS seq FROM event_revisions WHERE event_key=?'))
+      ) {
+        const origGet = stmt.get.bind(stmt);
+        stmt.get = (...args) => {
+          seqLookupCount += 1;
+          return origGet(...args);
+        };
+      }
+      return stmt;
+    };
+
+    const prices = { 'gemini-3-flash': { model: 'gemini-3-flash', input: 1, output: 2, cached: 0.1 } };
+    const summary = aggregateLedger(db, {
+      prices,
+      accountId: 'all',
+      accounts: [],
+      now: middaySec,
+    });
+    assert.equal(summary.all_time.totals.request_count, 2);
+    assert.equal(seqLookupCount, 0, 'v3 流式投影 created_seq > 0 时不得回查 events/event_revisions');
+
+    const rateChange = origPrepare('SELECT min_event_seq FROM rate_changes ORDER BY version DESC LIMIT 1').get();
+    assert.equal(Number(rateChange?.min_event_seq), 3, 'rate_changes.min_event_seq 必须记录最小 created_seq');
+
+    // 再插入一条 created_seq=0（旧迁移缺列场景）事件，验证回退到 event_revisions(seq=2)
+    db.prepare(
+      `INSERT INTO events(
+        event_key, timestamp, account_id, account_email, account_email_lower, account_confidence,
+        env_kind, env_id, env_label, model, input_tokens, output_tokens, cached_tokens, cache_write_tokens, total_tokens,
+        created_seq, updated_seq, is_synthetic, is_superseded
+      ) VALUES ('seq-zero', ?, 'acc-1', 'acc-1@example.invalid', 'acc-1@example.invalid', 'observed', 'local', 'local', '', 'gemini-3-flash', 1000, 500, 0, 0, 1500, 0, 0, 0, 0)`,
+    ).run(middaySec - 30);
+    db.prepare('INSERT INTO event_revisions(seq, event_key, timestamp, payload) VALUES (2, ?, ?, ?)').run(
+      'seq-zero',
+      middaySec - 30,
+      JSON.stringify({
+        event_key: 'seq-zero',
+        timestamp_seconds: middaySec - 30,
+        model: 'gemini-3-flash',
+        total_tokens: 1500,
+      }),
+    );
+
+    aggregateLedger(db, {
+      prices,
+      accountId: 'all',
+      accounts: [],
+      now: middaySec,
+    });
+    assert.ok(seqLookupCount >= 1, 'created_seq = 0 时必须安全回退查询 event_revisions');
+    const rateChange2 = origPrepare('SELECT min_event_seq FROM rate_changes ORDER BY version DESC LIMIT 1').get();
+    assert.equal(Number(rateChange2?.min_event_seq), 2, '回退路径必须精确捕获 event_revisions 中的 MIN(seq)');
+  } finally {
+    db.close();
+  }
+});

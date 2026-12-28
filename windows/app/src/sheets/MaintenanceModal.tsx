@@ -1,26 +1,29 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { MaintenanceScopeAndFooter } from './maintenance/MaintenanceScopeAndFooter';
 import {
-  Clock,
-  FolderOpen,
+  applyManualRuntimeCacheToggle,
+  reconcileRuntimeCacheToggle,
+  resetRuntimeCacheToggle,
+} from './maintenance/runtime-toggle';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
   Info,
-  RotateCcw,
   RotateCw,
-  ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 import { Modal } from '../components/Modal';
-import { ToggleSwitch } from '../components/ToggleSwitch';
 import { useApp } from '../context/AppContext';
-import { formatBytes, formatDetachedDaemonKinds, formatInteger, formatShortDateTime } from '../lib/format';
+import { formatBytes, formatDetachedDaemonKinds, formatInteger, } from '../lib/format';
+import {
+  classifyCloseAntigravityFailure,
+  inspectAntigravityProcessState,
+} from '../lib/process-preflight';
 import {
   backendRequest,
-  getAntigravityRunning,
   launchAntigravity,
   openFolder,
   openRecycleBin,
   revealInExplorer,
 } from '../lib/tauri';
-import type { MaintenanceEntry, MaintenanceScanReply, SwitchPreflightReply } from '../lib/types';
+import type { MaintenanceEntry, MaintenanceScanReply } from '../lib/types';
 
 type DetailTab = 'runtime' | 'history' | 'protected' | 'snapshot' | null;
 
@@ -64,6 +67,44 @@ export function MaintenanceModal({
   const [busy, setBusy] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean } | null>(null);
   const [detailTab, setDetailTab] = useState<DetailTab>(null);
+  const runtimeAutoDisabledRef = useRef<boolean>(false);
+  const runtimeEnabledRef = useRef<boolean>(runtimeEnabled);
+  runtimeEnabledRef.current = runtimeEnabled;
+  const mountedRef = useRef<boolean>(true);
+  const relaunchTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (relaunchTimerRef.current !== null) {
+        window.clearTimeout(relaunchTimerRef.current);
+        relaunchTimerRef.current = null;
+        void launchAntigravity().catch(() => {});
+      }
+    };
+  }, []);
+
+  const scheduleAntigravityRelaunch = useCallback(() => {
+    if (!mountedRef.current) {
+      void launchAntigravity().catch(() => {});
+      return;
+    }
+    if (relaunchTimerRef.current !== null) {
+      window.clearTimeout(relaunchTimerRef.current);
+    }
+    relaunchTimerRef.current = window.setTimeout(() => {
+      relaunchTimerRef.current = null;
+      void launchAntigravity().catch(() => {});
+    }, 500);
+  }, []);
+
+  const handleToggleRuntimeEnabled = useCallback((next: boolean) => {
+    const resolved = applyManualRuntimeCacheToggle(next);
+    runtimeAutoDisabledRef.current = resolved.autoDisabled;
+    runtimeEnabledRef.current = resolved.enabled;
+    setRuntimeEnabled(resolved.enabled);
+  }, []);
 
   const runScan = useCallback(
     async (days: number, preserveFeedback = false) => {
@@ -76,7 +117,18 @@ export function MaintenanceModal({
           setScan(res);
           const rtBytes = res.buckets?.runtimeCache?.clearableBytes ?? res.safeBytes ?? 0;
           const hiBytes = res.buckets?.historyLogs?.clearableBytes ?? res.statefulBytes ?? 0;
-          if (rtBytes <= 0) setRuntimeEnabled(false);
+          const nextRuntime = reconcileRuntimeCacheToggle(
+            {
+              enabled: runtimeEnabledRef.current,
+              autoDisabled: runtimeAutoDisabledRef.current,
+            },
+            rtBytes,
+          );
+          runtimeAutoDisabledRef.current = nextRuntime.autoDisabled;
+          if (nextRuntime.enabled !== runtimeEnabledRef.current) {
+            runtimeEnabledRef.current = nextRuntime.enabled;
+            setRuntimeEnabled(nextRuntime.enabled);
+          }
           if (hiBytes <= 0) setHistoryEnabled(false);
         }
       } catch (err) {
@@ -95,6 +147,11 @@ export function MaintenanceModal({
     } else {
       setDetailTab(null);
       setFeedback(null);
+      const reset = resetRuntimeCacheToggle();
+      runtimeAutoDisabledRef.current = reset.autoDisabled;
+      runtimeEnabledRef.current = reset.enabled;
+      setRuntimeEnabled(reset.enabled);
+      setHistoryEnabled(false);
     }
   }, [open, retentionDays, runScan]);
 
@@ -147,39 +204,11 @@ export function MaintenanceModal({
     snapshots.find((s) => s.restorable === true && s.id) ??
     null;
 
-  const inspectProcessState = async (): Promise<{
-    uiRunning: boolean;
-    detachedCount: number;
-    detachedKinds: string[];
-    detachedPids: number[];
-  }> => {
-    try {
-      const preflight = await backendRequest<SwitchPreflightReply>({
-        command: 'account_switch_preflight',
-      });
-      let uiRunning = Boolean(
-        preflight?.uiRunning ?? preflight?.stableRunning ?? preflight?.appRunning,
-      );
-      const detachedCount = Number(preflight?.detachedDaemonCount ?? 0);
-      if (!uiRunning && detachedCount === 0 && (await getAntigravityRunning())) {
-        uiRunning = true;
-      }
-      return {
-        uiRunning,
-        detachedCount,
-        detachedKinds: preflight?.detachedDaemonKinds ?? [],
-        detachedPids: preflight?.detachedDaemonPids ?? [],
-      };
-    } catch {
-      const fallbackRunning = (await getAntigravityRunning()) || scan?.running === true;
-      return {
-        uiRunning: fallbackRunning,
-        detachedCount: 0,
-        detachedKinds: [],
-        detachedPids: [],
-      };
-    }
-  };
+  const inspectProcessState = () =>
+    inspectAntigravityProcessState({
+      allowPreflightFailure: true,
+      fallbackRunning: scan?.running === true,
+    });
 
   const executeClean = async (scopes: string[], restartAfter: boolean) => {
     setBusy(true);
@@ -199,32 +228,38 @@ export function MaintenanceModal({
         (cleared > 0
           ? t('maintenance.simple.success_cleaned', { size: formatBytes(cleared) })
           : t('maintenance.simple.success_nothing'));
-      setFeedback({ text: msg });
+      if (mountedRef.current) setFeedback({ text: msg });
       showToast(msg);
       await runScan(retentionDays, true);
       void fetchDashboard(true);
       void fetchUsage('today', true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setFeedback({ text: msg, error: true });
+      if (mountedRef.current) setFeedback({ text: msg, error: true });
       showToast(msg, true);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
       if (restartAfter) {
-        setTimeout(() => void launchAntigravity().catch(() => {}), 500);
+        scheduleAntigravityRelaunch();
       }
     }
   };
 
   const handleCleanNow = async () => {
     if (busy || selectedScopes.length === 0 || selectedBytes <= 0) return;
-    const procState = await inspectProcessState();
+    setBusy(true);
+    let procState;
+    try {
+      procState = await inspectProcessState();
+    } catch {
+      setBusy(false);
+      return;
+    }
     const { uiRunning, detachedCount, detachedKinds, detachedPids } = procState;
     const detachedOnly = !uiRunning && detachedCount > 0;
     const kindsLabel = formatDetachedDaemonKinds(detachedKinds, t, locale);
 
     if (uiRunning || detachedOnly) {
-      setBusy(true);
       try {
         await backendRequest({ command: 'maintenance_preflight' });
       } catch (err) {
@@ -234,7 +269,6 @@ export function MaintenanceModal({
         showToast(msg, true);
         return;
       }
-      setBusy(false);
 
       const itemCount =
         (runtimeEnabled && runtimeBytes > 0 ? Math.max(1, runtimeEntries.length) : 0) +
@@ -261,11 +295,13 @@ export function MaintenanceModal({
         confirmLabel: detachedOnly
           ? t('maintenance.detached.confirm_action')
           : t('maintenance.simple.confirm_restart_and_clean'),
-        danger: detachedOnly,
+        danger: true,
       });
-      if (!confirmed) return;
+      if (!confirmed) {
+        setBusy(false);
+        return;
+      }
 
-      setBusy(true);
       setFeedback({
         text: detachedOnly ? t('maintenance.simple.status_cleaning') : t('maintenance.simple.status_restarting_clean'),
       });
@@ -275,25 +311,16 @@ export function MaintenanceModal({
       }));
       if (!closeOutcome.closed) {
         setBusy(false);
-        if (closeOutcome.reason === 'user_cancelled') {
-          const cancelMsg = t('assistant.win_close.cancelled_toast');
-          setFeedback({ text: cancelMsg, error: false });
-          showToast(cancelMsg);
-          return;
-        }
-        const msg =
-          closeOutcome.reason === 'visible_window_open'
-            ? t('assistant.win_close.visible_clean')
-            : closeOutcome.reason === 'uipi_access_denied'
-            ? t('assistant.win_close.uipi_clean')
-            : detachedOnly
-            ? t('maintenance.error.detached_daemons_remaining', {
-                kinds: kindsLabel,
-                pids: detachedPids.join(', ') || '-',
-              })
-            : t('maintenance.error.quit_first_clear');
-        setFeedback({ text: msg, error: true });
-        showToast(msg, true);
+        const notice = classifyCloseAntigravityFailure({
+          reason: closeOutcome.reason,
+          context: 'clean',
+          detachedOnly,
+          kindsLabel,
+          detachedPids,
+          t,
+        });
+        setFeedback({ text: notice.message, error: notice.isError });
+        showToast(notice.message, notice.isError);
         return;
       }
       await executeClean(selectedScopes, uiRunning);
@@ -305,14 +332,20 @@ export function MaintenanceModal({
 
   const handleRestoreLatest = async () => {
     if (busy || !latestRestorable?.id) return;
-    const procState = await inspectProcessState();
+    setBusy(true);
+    let procState;
+    try {
+      procState = await inspectProcessState();
+    } catch {
+      setBusy(false);
+      return;
+    }
     const { uiRunning, detachedCount, detachedKinds, detachedPids } = procState;
     const detachedOnly = !uiRunning && detachedCount > 0;
     const kindsLabel = formatDetachedDaemonKinds(detachedKinds, t, locale);
     let restartAfter = false;
 
     if (uiRunning || detachedOnly) {
-      setBusy(true);
       try {
         await backendRequest({ command: 'maintenance_preflight' });
       } catch (err) {
@@ -322,7 +355,6 @@ export function MaintenanceModal({
         showToast(msg, true);
         return;
       }
-      setBusy(false);
 
       const confirmed = await askConfirm({
         title: detachedOnly
@@ -334,11 +366,13 @@ export function MaintenanceModal({
         confirmLabel: detachedOnly
           ? t('maintenance.detached.confirm_action')
           : t('maintenance.simple.confirm_restart_and_undo'),
-        danger: detachedOnly,
+        danger: true,
       });
-      if (!confirmed) return;
+      if (!confirmed) {
+        setBusy(false);
+        return;
+      }
 
-      setBusy(true);
       setFeedback({
         text: detachedOnly ? t('maintenance.simple.status_undoing') : t('maintenance.simple.status_restarting_undo'),
       });
@@ -348,25 +382,16 @@ export function MaintenanceModal({
       }));
       if (!closeOutcome.closed) {
         setBusy(false);
-        if (closeOutcome.reason === 'user_cancelled') {
-          const cancelMsg = t('assistant.win_close.cancelled_toast');
-          setFeedback({ text: cancelMsg, error: false });
-          showToast(cancelMsg);
-          return;
-        }
-        const msg =
-          closeOutcome.reason === 'visible_window_open'
-            ? t('assistant.win_close.visible_restore')
-            : closeOutcome.reason === 'uipi_access_denied'
-            ? t('assistant.win_close.uipi_restore')
-            : detachedOnly
-            ? t('maintenance.error.detached_daemons_remaining', {
-                kinds: kindsLabel,
-                pids: detachedPids.join(', ') || '-',
-              })
-            : t('maintenance.restore.quit_body');
-        setFeedback({ text: msg, error: true });
-        showToast(msg, true);
+        const notice = classifyCloseAntigravityFailure({
+          reason: closeOutcome.reason,
+          context: 'restore',
+          detachedOnly,
+          kindsLabel,
+          detachedPids,
+          t,
+        });
+        setFeedback({ text: notice.message, error: notice.isError });
+        showToast(notice.message, notice.isError);
         return;
       }
       restartAfter = uiRunning;
@@ -380,19 +405,19 @@ export function MaintenanceModal({
         snapshotId: latestRestorable.id,
       });
       const msg = res.message || t('maintenance.simple.success_undone');
-      setFeedback({ text: msg });
+      if (mountedRef.current) setFeedback({ text: msg });
       showToast(msg);
       await runScan(retentionDays, true);
       void fetchDashboard(true);
       void fetchUsage('today', true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setFeedback({ text: msg, error: true });
+      if (mountedRef.current) setFeedback({ text: msg, error: true });
       showToast(msg, true);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
       if (restartAfter) {
-        setTimeout(() => void launchAntigravity().catch(() => {}), 500);
+        scheduleAntigravityRelaunch();
       }
     }
   };
@@ -502,10 +527,10 @@ export function MaintenanceModal({
 
   return (
     <Modal open={open} onClose={() => !busy && onClose()} maxWidth={630} ariaLabelledBy="gb-maintenance-title">
-      <div style={{ padding: '18px 22px 16px', display: 'flex', flexDirection: 'column', gap: 11, overflowY: 'auto' }}>
+      <div style={{ display: 'flex', flexDirection: 'column', maxHeight: 'calc(100vh - 36px)', minHeight: 0 }}>
         {/* Header */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <h3 id="gb-maintenance-title" style={{ margin: 0, fontSize: 20, fontWeight: 700 }}>{t('maintenance.title')}</h3>
+        <div style={{ padding: '18px 22px 10px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
+          <h3 id="gb-maintenance-title" style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>{t('maintenance.title')}</h3>
           <button
             type="button"
             className="gb-btn gb-btn-sm"
@@ -516,6 +541,9 @@ export function MaintenanceModal({
             <span>{t('common.refresh')}</span>
           </button>
         </div>
+
+        {/* Scrollable Content Body */}
+        <div style={{ padding: '2px 22px 12px', display: 'flex', flexDirection: 'column', gap: 11, overflowY: 'auto', flex: 1, minHeight: 0 }}>
 
         {/* SSH Remote active windows safety notice */}
         {sshWindowsCount > 0 && (
@@ -677,278 +705,43 @@ export function MaintenanceModal({
           </div>
         </div>
 
-        {/* Optional expandable detail drawer when clicking legend/info */}
-        {detailTab && (
-          <div className="gb-subcard gb-fade-in" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>
-                {detailTab === 'runtime'
-                  ? t('maintenance.popover.runtime.title')
-                  : detailTab === 'history'
-                  ? t('maintenance.popover.history.title', { window: retentionWindowLabel })
-                  : detailTab === 'protected'
-                  ? t('maintenance.popover.protected.title')
-                  : t('maintenance.popover.snapshot.title')}
-              </span>
-              <button
-                type="button"
-                className="gb-btn gb-btn-ghost gb-btn-sm"
-                onClick={() => setDetailTab(null)}
-              >
-                {t('common.ok')}
-              </button>
-            </div>
-            {detailTab === 'snapshot' && snapshotTarget && (
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                {t('maintenance.popover.snapshot.subtitle', {
-                  time: snapshotTarget.timestamp
-                    ? formatShortDateTime(snapshotTarget.timestamp)
-                    : t('maintenance.recovery.recent'),
-                  files: formatInteger(
-                    snapshotTarget.fileCount ??
-                      snapshotTarget.items?.reduce((s, x) => s + (typeof x === 'string' ? 0 : (x.fileCount ?? 0)), 0) ??
-                      0,
-                    locale,
-                  ),
-                  size: formatBytes(snapshotTarget.totalBytes),
-                })}
-              </div>
-            )}
-            {detailItems.length === 0 ? (
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                {detailTab === 'runtime'
-                  ? t('maintenance.popover.runtime.empty')
-                  : detailTab === 'history'
-                  ? t('maintenance.popover.history.empty', { window: retentionWindowLabel })
-                  : detailTab === 'protected'
-                  ? t('maintenance.popover.protected.footer')
-                  : t('maintenance.popover.snapshot.empty')}
-              </div>
-            ) : (
-              <div style={{ maxHeight: 130, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                {detailItems.slice(0, 12).map((item, idx) => {
-                  const itemLabel = item.title ?? item.name ?? item.id ?? '';
-                  return (
-                    <div
-                      key={item.id ?? item.name ?? idx}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        fontSize: 11.5,
-                        padding: '2px 0',
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {itemLabel}
-                        </div>
-                        {item.subtitle && (
-                          <div style={{ fontSize: 10.5, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {item.subtitle}
-                          </div>
-                        )}
-                      </div>
-                      {item.bytes >= 0 && (
-                        <span className="tabular" style={{ color: 'var(--text-secondary)', flexShrink: 0 }}>
-                          {formatBytes(item.bytes)}
-                        </span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Card 2: Two Scope Toggles */}
-        <div className="gb-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {/* Runtime Cache Row */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-            <div
-              className="gb-icon-badge"
-              style={{ background: 'var(--blue-soft)', border: '0.5px solid var(--blue-border)', color: 'var(--blue)' }}
-            >
-              <Sparkles size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ fontSize: 13, fontWeight: 600 }}>{t('maintenance.simple.scope_runtime_title')}</span>
-                <button
-                  type="button"
-                  className="gb-btn-ghost"
-                  style={{ border: 'none', padding: 2, cursor: 'pointer', display: 'inline-flex', color: 'var(--text-secondary)' }}
-                  aria-label={t('maintenance.popover.runtime_a11y')}
-                  onClick={() => setDetailTab((c) => (c === 'runtime' ? null : 'runtime'))}
-                >
-                  <Info size={12} />
-                </button>
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {t('maintenance.simple.scope_runtime_sub')}
-              </div>
-            </div>
-            <span
-              className="tabular"
-              style={{
-                fontSize: 13,
-                fontWeight: 600,
-                color: runtimeEnabled && runtimeBytes > 0 ? 'var(--text)' : 'var(--text-secondary)',
-              }}
-            >
-              {formatBytes(runtimeBytes)}
-            </span>
-            <ToggleSwitch
-              checked={runtimeEnabled && runtimeBytes > 0}
-              disabled={busy || runtimeBytes <= 0}
-              onChange={setRuntimeEnabled}
-              ariaLabel={t('maintenance.simple.scope_runtime_a11y')}
-            />
-          </div>
-
-          <div className="gb-divider" />
-
-          {/* Background Task Logs Row */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-            <div
-              className="gb-icon-badge"
-              style={{ background: 'var(--warning-soft)', border: '0.5px solid var(--warning-border)', color: 'var(--warning)' }}
-            >
-              <Clock size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 13, fontWeight: 600 }}>{t('maintenance.simple.scope_history_title')}</span>
-                <select
-                  className="gb-select"
-                  style={{ height: 24, fontSize: 11, padding: '0 8px' }}
-                  aria-label={t('maintenance.retention_a11y')}
-                  disabled={busy}
-                  value={retentionDays}
-                  onChange={(e) => {
-                    const days = Number(e.target.value);
-                    setRetentionDays(days);
-                  }}
-                >
-                  <option value={7}>{t('maintenance.simple.retention_7d')}</option>
-                  <option value={30}>{t('maintenance.simple.retention_30d')}</option>
-                  <option value={0}>{t('maintenance.simple.retention_0d')}</option>
-                </select>
-                <button
-                  type="button"
-                  className="gb-btn-ghost"
-                  style={{ border: 'none', padding: 2, cursor: 'pointer', display: 'inline-flex', color: 'var(--text-secondary)' }}
-                  aria-label={t('maintenance.popover.history_a11y')}
-                  onClick={() => setDetailTab((c) => (c === 'history' ? null : 'history'))}
-                >
-                  <Info size={12} />
-                </button>
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {historySubtitle}
-              </div>
-            </div>
-            <span
-              className="tabular"
-              style={{
-                fontSize: 13,
-                fontWeight: 600,
-                color: historyEnabled && historyBytes > 0 ? 'var(--text)' : 'var(--text-secondary)',
-              }}
-            >
-              {formatBytes(historyBytes)}
-            </span>
-            <ToggleSwitch
-              checked={historyEnabled && historyBytes > 0}
-              disabled={busy || historyBytes <= 0}
-              onChange={setHistoryEnabled}
-              ariaLabel={t('maintenance.simple.scope_history_a11y')}
-            />
-          </div>
+        <MaintenanceScopeAndFooter
+          locale={locale}
+          t={t}
+          maskText={maskText}
+          busy={busy}
+          detailTab={detailTab}
+          setDetailTab={setDetailTab}
+          detailItems={detailItems}
+          retentionWindowLabel={retentionWindowLabel}
+          retentionDays={retentionDays}
+          setRetentionDays={setRetentionDays}
+          runtimeEnabled={runtimeEnabled}
+          setRuntimeEnabled={handleToggleRuntimeEnabled}
+          runtimeBytes={runtimeBytes}
+          historyEnabled={historyEnabled}
+          setHistoryEnabled={setHistoryEnabled}
+          historyBytes={historyBytes}
+          historySubtitle={historySubtitle}
+          snapshotTarget={snapshotTarget}
+          latestRestorable={latestRestorable}
+          scan={scan}
+          feedback={feedback}
+          handleRestoreLatest={handleRestoreLatest}
+          handleShowInExplorer={handleShowInExplorer}
+        />
         </div>
 
-        {/* Card 3: Safety & One-Click Undo Footer Card */}
-        <div className="gb-card" style={{ padding: 13, display: 'flex', alignItems: 'center', gap: 11 }}>
-          <div
-            className="gb-icon-badge"
-            style={
-              latestRestorable
-                ? { background: 'var(--blue-soft)', border: '0.5px solid var(--blue-border)', color: 'var(--blue)' }
-                : { background: 'var(--success-soft)', border: '0.5px solid var(--success-border)', color: 'var(--success)' }
-            }
-          >
-            {latestRestorable ? <RotateCcw size={14} /> : <ShieldCheck size={14} />}
-          </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>
-                {latestRestorable
-                  ? t('maintenance.simple.undo_ready_title', {
-                      size: formatBytes(latestRestorable.totalBytes),
-                      time: latestRestorable.timestamp
-                        ? formatShortDateTime(latestRestorable.timestamp)
-                        : t('maintenance.recovery.recent'),
-                    })
-                  : t('maintenance.simple.safety_idle_title')}
-              </span>
-              {snapshotTarget && (
-                <button
-                  type="button"
-                  className="gb-btn-ghost"
-                  style={{
-                    border: 'none',
-                    padding: 2,
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    color: detailTab === 'snapshot' ? 'var(--blue)' : 'var(--text-secondary)',
-                  }}
-                  aria-label={t('maintenance.popover.snapshot_a11y')}
-                  onClick={() => setDetailTab((c) => (c === 'snapshot' ? null : 'snapshot'))}
-                >
-                  <Info size={12} />
-                </button>
-              )}
-            </div>
-            <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-              {latestRestorable
-                ? t('maintenance.simple.undo_ready_sub')
-                : t('maintenance.simple.safety_idle_sub')}
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: 7, flexShrink: 0 }}>
-            {latestRestorable && (
-              <button
-                type="button"
-                className="gb-btn gb-btn-sm"
-                disabled={busy}
-                onClick={handleRestoreLatest}
-              >
-                {t('maintenance.simple.btn_undo')}
-              </button>
-            )}
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={!latestRestorable?.snapshotPath && !scan?.trashDir}
-              onClick={handleShowInExplorer}
-            >
-              <FolderOpen size={12} />
-              <span>{t('maintenance.simple.btn_show_finder.win')}</span>
-            </button>
-          </div>
-        </div>
-
-        {feedback && (
-          <div style={{ fontSize: 11.5, color: feedback.error ? 'var(--warning)' : 'var(--text-secondary)' }}>
-            {maskText(feedback.text)}
-          </div>
-        )}
-
-        <div className="gb-divider" />
-
-        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+        {/* Sticky Footer */}
+        <div
+          style={{
+            padding: '10px 22px 14px',
+            borderTop: '1px solid var(--divider)',
+            display: 'flex',
+            justifyContent: 'flex-end',
+            flexShrink: 0,
+          }}
+        >
           <button type="button" className="gb-btn" disabled={busy} onClick={onClose}>
             {t('maintenance.btn.done')}
           </button>

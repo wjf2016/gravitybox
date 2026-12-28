@@ -1,18 +1,12 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script, runInNewContext } from 'node:vm';
+import { isDirectEntry } from './lib/common.mjs';
 
 /**
  * 由 runtime/ 合并生成到 dist/ 的产物（无 src/*.ts 对应）。
  * tools/clean-dist.mjs 必须保留这些文件，不能当作孤儿删除。
  */
-export const GENERATED_DIST_FILES = ['engine.js', 'hud-runtime.js', 'workspace-runtime.js'];
-
-const ENGINE_MODULE_FILES = [
-  'engine-protection-rules.js',
-  'engine-template-rules.js',
-];
+export const GENERATED_DIST_FILES = ['hud-runtime.js', 'workspace-runtime.js'];
 
 const HUD_RUNTIME_FILES = [
   'hud-i18n.js',
@@ -22,10 +16,17 @@ const HUD_RUNTIME_FILES = [
   'hud-clock.js',
   'hud-templates.js',
   'hud-bootstrap.js',
+  'hud-styles-bar.js',
+  'hud-styles-popover.js',
   'hud-styles.js',
   'hud-popover.js',
+  'hud-instance-state.js',
+  'hud-instance-render.js',
+  'hud-instance-events.js',
   'hud-instance.js',
   'hud-dom-probe.js',
+  'hud-dom-activity-probe.js',
+  'hud-manager-observers.js',
   'hud-manager.js',
 ];
 
@@ -41,7 +42,7 @@ function stripEsmForClassicRuntime(code) {
   return code
     .replace(/^\s*import\s+[^;]*?from\s+['"][^'"]+['"];?\s*$/gm, '')
     .replace(/^\s*export\s+(?=(?:async\s+function|const|let|var|function|class)\s+)/gm, '')
-    .replace(/^\s*export\s*\{[^}]*\};?\s*$/gm, '');
+    .replace(/^\s*export\s*\{[^}]*\}(?:\s*from\s*['"][^'"]+['"])?;?\s*$/gm, '');
 }
 
 async function loadAndSyncHudI18n(rawHudI18nSource) {
@@ -88,15 +89,6 @@ async function loadAndSyncHudI18n(rawHudI18nSource) {
 }
 
 export async function copyRuntime(distUrl = new URL('../dist/', import.meta.url)) {
-  const [engineModuleSources, engineMainSource, deepScanSource] = await Promise.all([
-    Promise.all(
-      ENGINE_MODULE_FILES.map(async (name) =>
-        stripEsmForClassicRuntime(await readFile(new URL('../runtime/' + name, import.meta.url), 'utf8'))
-      )
-    ),
-    readFile(new URL('../runtime/engine.js', import.meta.url), 'utf8'),
-    readFile(new URL('../runtime/deep-scan.js', import.meta.url), 'utf8'),
-  ]);
   const hudSources = await Promise.all(
     HUD_RUNTIME_FILES.map(async (name) => {
       const raw = await readFile(new URL('../runtime/' + name, import.meta.url), 'utf8');
@@ -104,31 +96,20 @@ export async function copyRuntime(distUrl = new URL('../dist/', import.meta.url)
       return stripEsmForClassicRuntime(synced);
     })
   );
-  const formatSource = stripEsmForClassicRuntime(await readFile(new URL('metric-format.js', distUrl), 'utf8'));
+  const formatSource = await readFile(new URL('metric-format.js', distUrl), 'utf8').then(stripEsmForClassicRuntime);
   const workspaceSources = await Promise.all(
     WORKSPACE_RUNTIME_FILES.map(async (name) =>
-      stripEsmForClassicRuntime(await readFile(new URL('../runtime/' + name, import.meta.url), 'utf8'))
-    )
+      stripEsmForClassicRuntime(await readFile(new URL('../runtime/' + name, import.meta.url), 'utf8')),
+    ),
   );
-  const engineBundle = `(function bootstrapGravityBoxEngineBundle() {\n'use strict';\n${engineModuleSources.join('\n')}\n${engineMainSource}\n})();\n${deepScanSource}`;
   const hudBundle = `(function bootstrapGravityBoxHud() {\n'use strict';\n${formatSource}\n${hudSources.join('\n')}\n})();`;
   const workspaceBundle = `(function bootstrapGravityBoxWorkspace() {\n'use strict';\n${workspaceSources.join('\n')}\n})();`;
-  new Script(engineBundle, { filename: 'GravityBox-engine.js' });
   new Script(hudBundle, { filename: 'GravityBox-hud-runtime.js' });
   new Script(workspaceBundle, { filename: 'GravityBox-workspace-runtime.js' });
   await Promise.all([
-    writeFile(new URL('engine.js', distUrl), engineBundle),
     writeFile(new URL('hud-runtime.js', distUrl), hudBundle),
     writeFile(new URL('workspace-runtime.js', distUrl), workspaceBundle),
   ]);
 }
 
-function isDirectEntry() {
-  if (!process.argv[1]) return false;
-  if (process.platform === 'win32') {
-    return resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase();
-  }
-  return import.meta.url === pathToFileURL(process.argv[1]).href;
-}
-
-if (isDirectEntry()) await copyRuntime();
+if (isDirectEntry(import.meta.url)) await copyRuntime();

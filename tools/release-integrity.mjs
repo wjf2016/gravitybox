@@ -3,13 +3,11 @@ import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { releaseDmgName } from './native-target.mjs';
+import { normalizeRecordedValidationScope } from './release-scope.mjs';
 import { GENERATED_DIST_FILES } from './copy-runtime.mjs';
+import { evaluateManualAcceptanceEvidence } from './lib/manual-acceptance.mjs';
 
-/** Dictionary maintenance files are neither release inputs nor packaged resources. */
-export function includeDictionaryPath(path) {
-  const parts = path.split('/');
-  return parts[0] !== 'dict' || !parts.slice(1).some(part => part.startsWith('.'));
-}
+export { evaluateManualAcceptanceEvidence };
 
 export const WIN_RELEASE_BUILD_META_REL = '.cache/win-release-build.meta.json';
 
@@ -20,10 +18,10 @@ export const WINDOWS_ONLY_PATHS = new Set([
   'tools/build-win.ps1',
   'tools/local-toolchain.mjs',
   'tools/smoke-test-win-package.mjs',
+  'tools/lib/win-smoke-contracts.mjs',
   'tools/install-win.ps1',
   'tools/scoop/gravitybox.json.tmpl',
   'tools/scoop/README.md',
-  'tools/scoop/sync-scoop-bucket.yml.example',
   'tools/update-scoop-manifest.mjs',
   'test/windows-platform.test.mjs',
   '.github/workflows/ci-windows.yml',
@@ -39,7 +37,7 @@ export function includeSourceDigestPath(relativePath) {
   if (parts[0] === 'windows') return false;
   if (parts.includes('.DS_Store') || parts.includes('Thumbs.db')) return false;
   if (normalized === 'assets/screenshots' || normalized.startsWith('assets/screenshots/')) return false;
-  return includeDictionaryPath(normalized);
+  return true;
 }
 
 /** Filters Windows-specific source files for the decoupled Windows release digest, excluding regenerable caches. */
@@ -58,8 +56,8 @@ export function includeWindowsSourceDigestPath(relativePath) {
  * 源码摘要：macOS 与跨平台核心发布门禁的唯一真源（严格排除 `windows/`，与 Windows 发行指纹解耦）。
  * 排除不进入安装包的纯仓库文档（`README*.md`、`CHANGELOG.md`、`PROJECT.md`、`SECURITY.md`），
  * 仅保留实际随包分发的 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
- * 注意：tools/ 与 test/ 也计入，修改发布脚本本身同样会让旧 .cache/verified-release.json 失效，
- * 必须重新执行 `npm run verify` 才能再次打包（失败关闭，而不是静默放行）。
+ * 注意：tools/ 与 test/ 也计入，修改发布脚本本身同样会让旧 .cache/gate/verified-release.json 失效，
+ * 必须重新执行 `npm run gate -- release` 才能再次打包（失败关闭，而不是静默放行）。
  */
 export async function sourceDigest(root) {
   const files = [];
@@ -71,12 +69,15 @@ export async function sourceDigest(root) {
       else if (entry.isFile()) files.push(path);
     }
   }
-  for (const directory of ['src','runtime','native','tools','test','dict','ui-strings','assets','licenses']) await walk(directory);
+  for (const directory of ['src','runtime','native','tools','test','assets','licenses']) await walk(directory);
   files.push('package.json','package-lock.json','tsconfig.json','THIRD_PARTY_NOTICES.md');
+  if (await exists(join(root, 'tsconfig.runtime.json'))) files.push('tsconfig.runtime.json');
+  if (await exists(join(root, 'biome.json'))) files.push('biome.json');
   if (await exists(join(root, 'LICENSE'))) files.push('LICENSE');
   if (await exists(join(root, '.github/workflows'))) {
     await walk('.github/workflows');
   }
+  if (await exists(join(root, '.github/security-allowlist.json'))) files.push('.github/security-allowlist.json');
   const uniqueFiles = [...new Set(files)].sort();
   const hash = createHash('sha256'); for (const file of uniqueFiles) hash.update(file).update('\0').update(await readFile(join(root,file))).update('\0'); return hash.digest('hex');
 }
@@ -116,7 +117,7 @@ export async function windowsSourceDigest(root) {
 
 /**
  * 本地官方包证据指纹（与源码发布摘要 sourceDigest 解耦）：
- * 仅在本地存在 `vendor/` 时汇总其确定性 SHA-256 与分版本文件校验和，记录到 `.cache/verified-release.json`。
+ * 仅在本地存在 `vendor/` 时汇总其确定性 SHA-256 与分版本文件校验和，记录到 `.cache/gate/verified-release.json`。
  */
 export async function vendorEvidence(root) {
   if (!(await exists(join(root, 'vendor')))) {
@@ -209,6 +210,147 @@ export async function verifySha256Sidecar(filePath, { sidecarPath = `${filePath}
   return { ok: true, hash: actual, sidecarPath, text: formatSha256Sidecar(actual, basename(filePath)) };
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function isPlainRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * 强校验验收摘要对象与当前候选的一致性（拒绝非对象、空对象、缺必填字段、类型错误、陈旧/缺失人工证据与范围漂移）。
+ */
+export function validateAcceptanceSummary(summary, { version, currentDigest, dmgHash, verified } = {}) {
+  const warnings = [];
+  const warn = (code, message) => warnings.push({ code, message });
+
+  if (!isPlainRecord(summary)) {
+    warn('SUMMARY_INVALID', '验收摘要必须是有效的 JSON 对象（不得为 null、数组或原始值）');
+    return warnings;
+  }
+  if (Object.keys(summary).length === 0) {
+    warn('SUMMARY_EMPTY', '验收摘要为空对象 {}，缺少版本、源码摘要、安装包哈希与验收证据');
+    return warnings;
+  }
+
+  if (typeof summary.version !== 'string' || !summary.version.trim()) {
+    warn('SUMMARY_VERSION_MISSING', '验收摘要缺少有效的 version 字符串字段');
+  } else if (version && summary.version !== version) {
+    warn('SUMMARY_VERSION_MISMATCH', `验收摘要版本 ${summary.version} 与当前 package.json ${version} 不一致`);
+  }
+
+  if (typeof summary.sourceDigest !== 'string' || !SHA256_HEX_RE.test(summary.sourceDigest)) {
+    warn('SUMMARY_SOURCE_MISSING', '验收摘要缺少有效的 64 位 sourceDigest 字段');
+  } else if (currentDigest && summary.sourceDigest.toLowerCase() !== currentDigest.toLowerCase()) {
+    warn('SUMMARY_SOURCE_STALE', `验收摘要 sourceDigest ${summary.sourceDigest.slice(0, 12)}… 与当前源码 digest ${currentDigest.slice(0, 12)}… 不一致（摘要为历史产物）`);
+  }
+
+  if (typeof summary.revision !== 'string' || !summary.revision.trim()) {
+    warn('SUMMARY_REVISION_MISSING', '验收摘要缺少有效的 revision 字段');
+  } else {
+    if (typeof summary.sourceDigest === 'string' && SHA256_HEX_RE.test(summary.sourceDigest)) {
+      if (summary.revision !== summary.sourceDigest.slice(0, 8)) {
+        warn('SUMMARY_REVISION_MISMATCH', `验收摘要 revision ${summary.revision} 与其 sourceDigest 前缀 ${summary.sourceDigest.slice(0, 8)} 不一致`);
+      }
+    }
+    if (currentDigest && summary.revision !== currentDigest.slice(0, 8)) {
+      warn('SUMMARY_REVISION_STALE', `验收摘要 revision ${summary.revision} 与当前源码 revision ${currentDigest.slice(0, 8)} 不一致（摘要为历史产物）`);
+    }
+  }
+
+  if (typeof summary.dmgSHA256 !== 'string' || !SHA256_HEX_RE.test(summary.dmgSHA256)) {
+    warn('SUMMARY_DMG_MISSING', '验收摘要缺少有效的 64 位 dmgSHA256 字段');
+  } else if (dmgHash && summary.dmgSHA256.toLowerCase() !== dmgHash.toLowerCase()) {
+    warn('SUMMARY_DMG_MISMATCH', `验收摘要 dmgSHA256 ${summary.dmgSHA256.slice(0, 12)}… 与成品 DMG 实际 ${dmgHash.slice(0, 12)}… 不一致（摘要为历史产物，最终发版前需更新）`);
+  }
+
+  if (!isPlainRecord(summary.buildInfo)) {
+    warn('SUMMARY_BUILD_INFO_MISSING', '验收摘要缺少有效的 buildInfo 对象');
+  } else {
+    const entries = [
+      ['installed', summary.buildInfo.installed],
+      ['staging', summary.buildInfo.staging],
+    ].filter(([, v]) => v !== null && v !== undefined);
+    if (entries.length === 0) {
+      warn('SUMMARY_BUILD_INFO_MISSING', '验收摘要 buildInfo 未包含 installed 或 staging 构建信息');
+    } else {
+      for (const [slot, bi] of entries) {
+        if (!isPlainRecord(bi)) {
+          warn('SUMMARY_BUILD_INFO_INVALID', `验收摘要 buildInfo.${slot} 必须为对象`);
+          continue;
+        }
+        if (version && bi.version !== version) {
+          warn('SUMMARY_BUILD_INFO_MISMATCH', `验收摘要 buildInfo.${slot}.version (${bi.version}) 与当前版本 ${version} 不一致`);
+        }
+        if (currentDigest && bi.sourceDigest !== currentDigest) {
+          warn('SUMMARY_BUILD_INFO_MISMATCH', `验收摘要 buildInfo.${slot}.sourceDigest 与当前源码 digest 不一致`);
+        }
+        if (currentDigest && bi.revision !== currentDigest.slice(0, 8)) {
+          warn('SUMMARY_BUILD_INFO_MISMATCH', `验收摘要 buildInfo.${slot}.revision 与当前源码 revision 不一致`);
+        }
+      }
+    }
+  }
+
+  const parsedSummaryScope = normalizeRecordedValidationScope(summary, { allowLegacyOmitted: false });
+  if (!parsedSummaryScope.valid) {
+    warn('SUMMARY_SCOPE_MISSING', `验收摘要缺少有效的 validationScope：${parsedSummaryScope.reason}`);
+  } else if (isPlainRecord(verified)) {
+    const parsedVerifiedScope = normalizeRecordedValidationScope(verified, { allowLegacyOmitted: true });
+    if (!parsedVerifiedScope.valid) {
+      warn('SUMMARY_SCOPE_MISMATCH', `已验证凭证中的 validationScope 无效：${parsedVerifiedScope.reason}`);
+    } else {
+      if (parsedSummaryScope.mode !== parsedVerifiedScope.mode) {
+        warn(
+          'SUMMARY_SCOPE_MISMATCH',
+          `验收摘要验收范围 (${parsedSummaryScope.mode}) 与已验证凭证范围 (${parsedVerifiedScope.mode}) 不一致`,
+        );
+      }
+      if (parsedSummaryScope.mode === 'targeted' || parsedVerifiedScope.mode === 'targeted') {
+        if (
+          JSON.stringify(parsedSummaryScope.targetAppVersions) !==
+          JSON.stringify(parsedVerifiedScope.targetAppVersions)
+        ) {
+          warn(
+            'SUMMARY_SCOPE_MISMATCH',
+            `验收摘要定向目标版本 (${parsedSummaryScope.targetAppVersions.join(',')}) 与已验证凭证 (${parsedVerifiedScope.targetAppVersions.join(',')}) 不一致`,
+          );
+        }
+        if (
+          JSON.stringify(parsedSummaryScope.historicalUnverified) !==
+          JSON.stringify(parsedVerifiedScope.historicalUnverified)
+        ) {
+          warn(
+            'SUMMARY_SCOPE_MISMATCH',
+            `验收摘要未验证历史版本 (${parsedSummaryScope.historicalUnverified.join(',')}) 与已验证凭证 (${parsedVerifiedScope.historicalUnverified.join(',')}) 不一致`,
+          );
+        }
+      }
+    }
+  }
+
+  const manualEvidence = evaluateManualAcceptanceEvidence(summary);
+  const manualStatus = summary.manualAcceptanceStatus;
+  const manualDmg = summary.manualAcceptanceDmgSHA256;
+  if (manualEvidence.failed || manualStatus === 'failed') {
+    warn(
+      'SUMMARY_MANUAL_ACCEPTANCE_FAILED',
+      `验收摘要人工实机验收存在失败项（${manualEvidence.failedReasons.join('；') || 'manualAcceptanceStatus=failed'}），禁止放行`,
+    );
+  } else if (!manualEvidence.hasEvidence) {
+    warn('SUMMARY_MANUAL_ACCEPTANCE_MISSING', '验收摘要缺少有效的人工实机验收证据（liveAcceptance/preservation/rollback 非空且未失败），构建摘要不得替代人工验收');
+  } else if (manualStatus === 'stale') {
+    warn('SUMMARY_MANUAL_ACCEPTANCE_STALE', '验收摘要中人工验收记录已标记为 stale（对应旧安装包），须对当前候选包重新完成人工验收');
+  } else if (typeof manualDmg !== 'string' || !SHA256_HEX_RE.test(manualDmg)) {
+    warn('SUMMARY_MANUAL_ACCEPTANCE_UNBOUND', '验收摘要人工验收记录未绑定有效的 64 位 manualAcceptanceDmgSHA256');
+  } else if (dmgHash && manualDmg.toLowerCase() !== dmgHash.toLowerCase()) {
+    warn('SUMMARY_MANUAL_ACCEPTANCE_STALE', `人工验收记录绑定的安装包哈希 ${manualDmg.slice(0, 12)}… 与当前 DMG ${dmgHash.slice(0, 12)}… 不一致`);
+  } else if (manualStatus !== 'verified') {
+    warn('SUMMARY_MANUAL_ACCEPTANCE_PENDING', `人工验收状态为 ${String(manualStatus ?? 'unset')}，尚未确认 verified`);
+  }
+
+  return warnings;
+}
+
 /**
  * 发布一致性检查（只读）：把“当前源码 / 已验证记录 / 成品 sidecar / 成品实际哈希 / 验收摘要 / 已安装 build-info”
  * 串起来核对。开发阶段默认只警告（避免历史产物阻断日常验证）；调用方传 strict=true（CLI --strict）时任何警告即失败。
@@ -242,32 +384,56 @@ export async function checkReleaseConsistency({
     } else warn('SIDECAR_MISSING', `缺少 ${basename(sidecar)}，用户无法校验发布包（打包时 package-mac 会自动生成）`);
   }
 
-  const verifiedPath = join(root, '.cache/verified-release.json');
+  const verifiedPath = join(root, '.cache/gate/verified-release.json');
   let verified = null;
-  try { verified = JSON.parse(await readFile(verifiedPath, 'utf8')); } catch { warn('VERIFIED_MISSING', '缺少 .cache/verified-release.json：请先执行 npm run verify 再打包'); }
-  if (verified) {
-    if (verified.version !== version) warn('VERIFIED_VERSION_MISMATCH', `已验证记录版本 ${verified.version} 与当前 package.json ${version} 不一致`);
-    if (verified.digest !== currentDigest) warn('VERIFIED_STALE', `已验证记录 digest ${String(verified.digest).slice(0, 12)}… 与当前源码 digest ${currentDigest.slice(0, 12)}… 不一致：源码在验证后发生变化，需重新 npm run verify`);
+  let verifiedParseFailed = false;
+  try {
+    verified = JSON.parse(await readFile(verifiedPath, 'utf8'));
+  } catch {
+    verifiedParseFailed = true;
+    warn('VERIFIED_MISSING', '缺少 .cache/gate/verified-release.json：请先执行 npm run gate -- release 再打包');
+  }
+  if (!verifiedParseFailed) {
+    if (!isPlainRecord(verified)) {
+      warn('VERIFIED_INVALID', '.cache/gate/verified-release.json 必须是有效的 JSON 对象');
+      verified = null;
+    } else {
+      if (typeof verified.version !== 'string' || !verified.version.trim()) {
+        warn('VERIFIED_VERSION_MISSING', '已验证记录缺少有效的 version 字段');
+      } else if (verified.version !== version) {
+        warn('VERIFIED_VERSION_MISMATCH', `已验证记录版本 ${verified.version} 与当前 package.json ${version} 不一致`);
+      }
+      if (typeof verified.digest !== 'string' || !SHA256_HEX_RE.test(verified.digest)) {
+        warn('VERIFIED_DIGEST_MISSING', '已验证记录缺少有效的 64 位 digest 字段');
+      } else if (verified.digest !== currentDigest) {
+        warn('VERIFIED_STALE', `已验证记录 digest ${String(verified.digest).slice(0, 12)}… 与当前源码 digest ${currentDigest.slice(0, 12)}… 不一致：源码在验证后发生变化，需重新 npm run gate -- release`);
+      }
+    }
   }
 
+  let summaryLoaded = false;
   let summary = null;
-  try { summary = JSON.parse(await readFile(summaryPath, 'utf8')); } catch { warn('SUMMARY_MISSING', '未找到 文档/当前版本验收摘要.json，跳过摘要一致性检查'); }
-  if (summary) {
-    if (dmgHash && summary.dmgSHA256 && String(summary.dmgSHA256).toLowerCase() !== dmgHash) warn('SUMMARY_DMG_MISMATCH', `验收摘要 dmgSHA256 ${String(summary.dmgSHA256).slice(0, 12)}… 与成品 DMG 实际 ${dmgHash.slice(0, 12)}… 不一致（摘要为历史产物，最终发版前需更新）`);
-    if (summary.sourceDigest && summary.sourceDigest !== currentDigest) warn('SUMMARY_SOURCE_STALE', `验收摘要 sourceDigest ${String(summary.sourceDigest).slice(0, 12)}… 与当前源码 digest ${currentDigest.slice(0, 12)}… 不一致（摘要为历史产物）`);
-    if (summary.revision && summary.revision !== currentDigest.slice(0, 8)) warn('SUMMARY_REVISION_STALE', `验收摘要 revision ${summary.revision} 与当前源码 revision ${currentDigest.slice(0, 8)} 不一致（摘要为历史产物）`);
-    if (summary.version && summary.version !== version) warn('SUMMARY_VERSION_MISMATCH', `验收摘要版本 ${summary.version} 与当前 package.json ${version} 不一致`);
+  try {
+    summary = JSON.parse(await readFile(summaryPath, 'utf8'));
+    summaryLoaded = true;
+  } catch {
+    warn('SUMMARY_MISSING', '未找到 文档/当前版本验收摘要.json，跳过摘要一致性检查');
+  }
+  if (summaryLoaded) {
+    warnings.push(...validateAcceptanceSummary(summary, { version, currentDigest, dmgHash, verified }));
   }
 
+  const expectedDigest = (verified && typeof verified.digest === 'string' && SHA256_HEX_RE.test(verified.digest)) ? verified.digest : currentDigest;
+  const expectedVersion = (verified && typeof verified.version === 'string' && verified.version.trim()) ? verified.version : version;
   for (const [label, app] of [['已安装应用', installedApp], ['暂存应用', stagingApp]]) {
     const buildInfoPath = join(app, 'Contents/Resources/build-info.json');
     if (!await exists(buildInfoPath)) { warn('BUILD_INFO_MISSING', `未找到${label} build-info.json：${buildInfoPath}；跳过 revision/sourceDigest 比对`); continue; }
     let info = null;
     try { info = JSON.parse(await readFile(buildInfoPath, 'utf8')); } catch (error) { warn('BUILD_INFO_INVALID', `${label} build-info.json 无法解析：${error.message}`); continue; }
-    if (!verified) continue;
-    if (info.sourceDigest !== verified.digest) warn('BUILD_INFO_DIGEST_MISMATCH', `${label} build-info.sourceDigest ${String(info.sourceDigest).slice(0, 12)}… 与 .cache/verified-release.json ${String(verified.digest).slice(0, 12)}… 不一致`);
-    if (info.revision !== String(verified.digest).slice(0, 8)) warn('BUILD_INFO_REVISION_MISMATCH', `${label} build-info.revision ${info.revision} 与已验证记录 revision ${String(verified.digest).slice(0, 8)} 不一致`);
-    if (info.version !== verified.version) warn('BUILD_INFO_VERSION_MISMATCH', `${label} build-info.version ${info.version} 与已验证记录版本 ${verified.version} 不一致`);
+    if (!isPlainRecord(info)) { warn('BUILD_INFO_INVALID', `${label} build-info.json 必须是有效 JSON 对象`); continue; }
+    if (info.sourceDigest !== expectedDigest) warn('BUILD_INFO_DIGEST_MISMATCH', `${label} build-info.sourceDigest ${String(info.sourceDigest).slice(0, 12)}… 与预期 digest ${String(expectedDigest).slice(0, 12)}… 不一致`);
+    if (info.revision !== String(expectedDigest).slice(0, 8)) warn('BUILD_INFO_REVISION_MISMATCH', `${label} build-info.revision ${info.revision} 与预期 revision ${String(expectedDigest).slice(0, 8)} 不一致`);
+    if (info.version !== expectedVersion) warn('BUILD_INFO_VERSION_MISMATCH', `${label} build-info.version ${info.version} 与预期版本 ${expectedVersion} 不一致`);
   }
 
   return { ok: strict ? warnings.length === 0 : true, strict, version, dmg, dmgHash, sidecar, warnings };

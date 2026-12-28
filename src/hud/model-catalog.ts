@@ -1,18 +1,26 @@
 import {
   normalizeModelId,
-  THINKING_EFFORT_DISPLAY_TOKENS,
+  parseOrchestratorWrapper,
+  stripDisplayEffortSuffix,
   THINKING_EFFORT_SUFFIX_TOKENS,
+  type OrchestratorWrapperParseResult,
 } from '../model-identity.js';
 import {
   getEffectiveModelPriceAlias,
+  getModelMappingEpoch,
+  getObservedDisplayMeta,
+  getRemoteFeedUpdatedAtSec,
   getRemoteModelSpec,
+  getRemoteRegistryRevision,
   MODEL_CAPACITIES,
   MODEL_NAMES,
+  OBSERVED_SOURCE_RANK,
+  resolveCatalogModelIdByDisplayName,
   resolveObservedModelByEnum,
   resolveObservedModelByIdOrAlias,
 } from '../model-catalog.js';
 import { resolveDatabaseModelFullName } from '../usage-types.js';
-import { bt } from '../i18n.js';
+import { bt, getActiveLocale } from '../i18n.js';
 /**
  * Antigravity 模型有效上下文窗口阈值映射目录
  * 严格对齐 Antigravity 官方运行时与 assets/model-catalog.json 标准上下文阈值 (<=200K / 256K / 128K)
@@ -66,16 +74,16 @@ const MODEL_CAPACITY_RULES: readonly ModelFamilyRule[] = [
     pattern: /^gemini-4-argon/i,
     capacityTokens: 200_000,
     capacityCompact: '200K',
-    defaultDisplayName: 'Gemini 4 Argon',
+    defaultDisplayName: 'Gemini Argon',
   },
   {
     pattern: /^gemini-4-carbon/i,
     capacityTokens: 200_000,
     capacityCompact: '200K',
-    defaultDisplayName: 'Gemini 4 Carbon',
+    defaultDisplayName: 'Gemini Carbon',
   },
   {
-    pattern: /^gemini-[4-9](?:\.\d+)?-[a-z0-9]+/i,
+    pattern: /^gemini-(?:[4-9](?:\.\d+)?-)?[a-z][a-z0-9]+/i,
     capacityTokens: 200_000,
     capacityCompact: '200K',
     defaultDisplayName: 'Gemini',
@@ -101,8 +109,8 @@ const MODEL_CAPACITY_RULES: readonly ModelFamilyRule[] = [
 ];
 
 const INTERNAL_DISPLAY_NAME_OVERRIDES: Record<string, string> = {
-  'gemini-4-argon-trial': 'Gemini 4 Argon Trial',
-  'gemini-4-carbon-trial': 'Gemini 4 Carbon Trial',
+  'gemini-4-argon-trial': 'Gemini Argon Trial',
+  'gemini-4-carbon-trial': 'Gemini Carbon Trial',
   'gemini-3.8-flash-control': 'Gemini 3.8 Flash',
   'gemini-3.8-flash-n': 'Gemini 3.8 Flash',
   'gemini-3.8-flash-tiered': 'Gemini 3.8 Flash',
@@ -126,14 +134,17 @@ function formatCompactCapacity(tokens: number): string {
 }
 
 function autoFormatDynamicModelName(normalizedId: string): string | null {
-  const geminiMatch = normalizedId.match(/^gemini-([4-9](?:\.\d+)?)-([a-z][a-z0-9]*?)(?:-(trial|preview|exp))?$/i);
+  const geminiMatch = normalizedId.match(/^gemini-(?:([4-9](?:\.\d+)?)-)?([a-z][a-z0-9]*?)(?:-(trial|preview|exp))?$/i);
   if (geminiMatch) {
-    const ver = geminiMatch[1]!;
-    const code = geminiMatch[2]!.charAt(0).toUpperCase() + geminiMatch[2]!.slice(1).toLowerCase();
-    const suffix = geminiMatch[3]
-      ? ` ${geminiMatch[3].charAt(0).toUpperCase() + geminiMatch[3].slice(1).toLowerCase()}`
-      : '';
-    return `Gemini ${ver} ${code}${suffix}`;
+    const rawCode = geminiMatch[2]!.toLowerCase();
+    if (!/^(?:orchestrator|worker|coordinator|default|pro|flash|model|models|placeholder)$/.test(rawCode)) {
+      const ver = geminiMatch[1];
+      const code = rawCode.charAt(0).toUpperCase() + rawCode.slice(1);
+      const suffix = geminiMatch[3]
+        ? ` ${geminiMatch[3].charAt(0).toUpperCase() + geminiMatch[3].slice(1).toLowerCase()}`
+        : '';
+      return ver ? `Gemini ${ver} ${code}${suffix}` : `Gemini ${code}${suffix}`;
+    }
   }
   const claudeMatch = normalizedId.match(
     /^claude-((?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|xlow|extrahigh|extralow|extra|tiered|fast|batch|exp)[a-z]{3,16})-(\d+)-(\d+)$/i
@@ -156,14 +167,6 @@ function autoFormatDynamicModelName(normalizedId: string): string | null {
   return null;
 }
 
-const EFFORT_PAREN_RE = new RegExp(
-  `[（(]\\s*(?:${THINKING_EFFORT_DISPLAY_TOKENS}|高|中|低|思考)\\s*[）)]`,
-  'gi',
-);
-const EFFORT_TRAIL_RE = new RegExp(
-  `\\s+(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\b.*$`,
-  'i',
-);
 const UNKNOWN_MODEL_LABELS = new Set(['未知模型', 'Unknown Model']);
 
 function isUnknownResolvedLabel(value: string | null | undefined): boolean {
@@ -180,47 +183,23 @@ function stripButtonDecorations(raw: string): string {
     .trim();
 }
 
-export function stripOrchestratorWrapper(raw: string): {
-  isOrchestrator: boolean;
-  inner: string;
-  isParenForm: boolean;
-  isTrailingSuffix: boolean;
-} {
+export function stripOrchestratorWrapper(raw: string): OrchestratorWrapperParseResult {
   const cleaned = stripButtonDecorations(raw);
-  if (!cleaned) {
-    return { isOrchestrator: false, inner: '', isParenForm: false, isTrailingSuffix: false };
+  return parseOrchestratorWrapper(cleaned);
+}
+
+const MAX_MODEL_SPEC_CACHE_ENTRIES = 512;
+let modelSpecCacheStamp = '';
+const resolvedCapacityCache = new Map<string, ModelCapacitySpec>();
+const resolvedEnumSpecCache = new Map<number, ModelCapacitySpec | null>();
+
+function ensureModelSpecCacheFresh(): void {
+  const stamp = `${getModelMappingEpoch()}:${getRemoteRegistryRevision()}:${getActiveLocale()}`;
+  if (stamp !== modelSpecCacheStamp) {
+    modelSpecCacheStamp = stamp;
+    resolvedCapacityCache.clear();
+    resolvedEnumSpecCache.clear();
   }
-  const parenMatch = cleaned.match(/^Orchestrator\s*[（(]\s*([^）)]+?)\s*[）)]\s*$/i);
-  if (parenMatch) {
-    return {
-      isOrchestrator: true,
-      inner: parenMatch[1]!.trim(),
-      isParenForm: true,
-      isTrailingSuffix: false,
-    };
-  }
-  const trailingMatch = cleaned.match(/^(.+?)\s*[（(]\s*Orchestrator\s*[）)]\s*$/i);
-  if (trailingMatch) {
-    return {
-      isOrchestrator: true,
-      inner: trailingMatch[1]!.trim(),
-      isParenForm: true,
-      isTrailingSuffix: true,
-    };
-  }
-  const spacePrefixMatch = cleaned.match(/^Orchestrator(?:\s*[:·•/-]\s*|\s+)(.+)$/i);
-  if (spacePrefixMatch) {
-    return {
-      isOrchestrator: true,
-      inner: spacePrefixMatch[1]!.trim(),
-      isParenForm: false,
-      isTrailingSuffix: false,
-    };
-  }
-  if (/^Orchestrator$/i.test(cleaned)) {
-    return { isOrchestrator: true, inner: '', isParenForm: false, isTrailingSuffix: false };
-  }
-  return { isOrchestrator: false, inner: cleaned, isParenForm: false, isTrailingSuffix: false };
 }
 
 /**
@@ -231,6 +210,20 @@ export function resolveObservedModelSpecByEnum(modelEnum?: number | null): Model
   if (typeof modelEnum !== 'number' || !Number.isSafeInteger(modelEnum) || modelEnum <= 0) {
     return null;
   }
+  ensureModelSpecCacheFresh();
+  if (resolvedEnumSpecCache.has(modelEnum)) {
+    const cached = resolvedEnumSpecCache.get(modelEnum) ?? null;
+    return cached ? { ...cached } : null;
+  }
+  const computed = computeObservedModelSpecByEnum(modelEnum);
+  if (resolvedEnumSpecCache.size >= MAX_MODEL_SPEC_CACHE_ENTRIES) {
+    resolvedEnumSpecCache.clear();
+  }
+  resolvedEnumSpecCache.set(modelEnum, computed);
+  return computed ? { ...computed } : null;
+}
+
+function computeObservedModelSpecByEnum(modelEnum: number): ModelCapacitySpec | null {
   const observed = resolveObservedModelByEnum(modelEnum);
   if (observed) {
     const primaryRef = observed.modelId || observed.displayName || observed.modelOrAlias || '';
@@ -280,6 +273,21 @@ export function resolveModelCapacity(rawModelInput?: string | null, depth = 0): 
       isFallback: true,
     };
   }
+  if (depth === 0) {
+    ensureModelSpecCacheFresh();
+    const cached = resolvedCapacityCache.get(raw);
+    if (cached) return { ...cached };
+    const computed = computeModelCapacity(raw, 0);
+    if (resolvedCapacityCache.size >= MAX_MODEL_SPEC_CACHE_ENTRIES) {
+      resolvedCapacityCache.clear();
+    }
+    resolvedCapacityCache.set(raw, computed);
+    return { ...computed };
+  }
+  return computeModelCapacity(raw, depth);
+}
+
+function computeModelCapacity(raw: string, depth: number): ModelCapacitySpec {
 
   // 清理 API 前缀、前端按钮可能附带的加号及下拉箭头（保留括号以便先剥离 Orchestrator 包装）
   const decoratedStripped = stripButtonDecorations(raw);
@@ -340,10 +348,10 @@ export function resolveModelCapacity(rawModelInput?: string | null, depth = 0): 
   }
 
   // 清理思考档位后缀（如 "+ Gemini 3.8 Flash High ^"、"Gemini 4 Neon (High)"）
-  const cleanedRaw = (decoratedStripped || raw)
-    .replace(EFFORT_PAREN_RE, '')
-    .replace(EFFORT_TRAIL_RE, '')
-    .trim();
+  const cleanedRaw = stripDisplayEffortSuffix(decoratedStripped || raw, {
+    includeCjkEffort: true,
+    stripTrailingAfterSpaceEffort: true,
+  });
 
   if (depth < 3) {
     const directDynamicAlias = getEffectiveModelPriceAlias(cleanedRaw);
@@ -361,6 +369,10 @@ export function resolveModelCapacity(rawModelInput?: string | null, depth = 0): 
         return { ...resolved, displayName: observedCleaned.displayName };
       }
       return resolved;
+    }
+    const catalogModelId = resolveCatalogModelIdByDisplayName(cleanedRaw);
+    if (catalogModelId && catalogModelId.toLowerCase() !== cleanedRaw.toLowerCase()) {
+      return resolveModelCapacity(catalogModelId, depth + 1);
     }
     if (/\borchestrator\b|^gemini-flash-worker(?:-agy)?$|^MODEL_PLACEHOLDER_M\d+$/i.test(cleanedRaw)) {
       const resolvedAlias = resolveDatabaseModelFullName(cleanedRaw, cleanedRaw);
@@ -399,8 +411,20 @@ export function resolveModelCapacity(rawModelInput?: string | null, depth = 0): 
   const observedSpec = resolveObservedModelByIdOrAlias(normalizedId) ?? resolveObservedModelByIdOrAlias(cleanedRaw);
   const observedDisplayName =
     observedSpec?.displayName && !/^MODEL_PLACEHOLDER_M\d+$/i.test(observedSpec.displayName)
-      ? observedSpec.displayName.replace(EFFORT_PAREN_RE, '').replace(EFFORT_TRAIL_RE, '').trim() || observedSpec.displayName
+      ? stripDisplayEffortSuffix(observedSpec.displayName, {
+          includeCjkEffort: true,
+          stripTrailingAfterSpaceEffort: true,
+        }) || observedSpec.displayName
       : undefined;
+  const observedMeta = getObservedDisplayMeta(normalizedId) ?? getObservedDisplayMeta(cleanedRaw);
+  const remoteUpdatedAtSec = getRemoteFeedUpdatedAtSec();
+  const preferObservedDisplay = Boolean(
+    observedDisplayName &&
+    observedMeta &&
+    observedMeta.sourceRank >= OBSERVED_SOURCE_RANK.snapshot &&
+    observedMeta.observedAt > 0 &&
+    (remoteUpdatedAtSec === null || observedMeta.observedAt >= remoteUpdatedAtSec)
+  );
   const bundledCapacity =
     Object.hasOwn(MODEL_CAPACITIES, normalizedId) &&
     typeof MODEL_CAPACITIES[normalizedId] === 'number' &&
@@ -408,6 +432,7 @@ export function resolveModelCapacity(rawModelInput?: string | null, depth = 0): 
       ? MODEL_CAPACITIES[normalizedId]!
       : undefined;
   const displayName =
+    (preferObservedDisplay ? observedDisplayName : undefined) ||
     remoteSpec?.displayName ||
     INTERNAL_DISPLAY_NAME_OVERRIDES[normalizedId] ||
     (Object.hasOwn(MODEL_NAMES, normalizedId) ? MODEL_NAMES[normalizedId] : undefined) ||

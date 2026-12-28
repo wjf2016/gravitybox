@@ -51,6 +51,20 @@ export interface ReadLocalSessionCredentialsOptions {
   strictSandboxGuard?: boolean;
 }
 
+export interface RawExtractedOAuthToken {
+  access_token?: unknown;
+  refresh_token?: unknown;
+  expires_in?: unknown;
+  expiry_timestamp?: unknown;
+  expiry?: unknown;
+  token_type?: unknown;
+  email?: unknown;
+  project_id?: unknown;
+  is_gcp_tos?: unknown;
+  id_token?: unknown;
+  unified?: unknown;
+}
+
 export async function isUnifiedSessionFlagPresent(geminiDir: string): Promise<boolean> {
   const candidates = [
     join(geminiDir, ANTIGRAVITY_UNIFIED_SESSION_FLAG_KEYRING),
@@ -68,10 +82,11 @@ export async function isUnifiedSessionFlagPresent(geminiDir: string): Promise<bo
 }
 
 export function buildExtractedOAuthToken(
-  rawToken: any,
+  rawTokenInput: RawExtractedOAuthToken | Record<string, unknown>,
   fallbackEmail: string | null,
   options?: { unified?: boolean },
 ): { token: TokenData; email: string | null } {
+  const rawToken = rawTokenInput as RawExtractedOAuthToken;
   const nowSec = Math.floor(Date.now() / 1000);
   const explicitTs = parseExplicitExpiryTimestamp(rawToken.expiry_timestamp, rawToken.expiry);
   const accessToken = typeof rawToken.access_token === 'string' ? rawToken.access_token : '';
@@ -82,22 +97,23 @@ export function buildExtractedOAuthToken(
     rawToken.expires_in === 0 ||
     !accessToken ||
     accessToken === 'pending_refresh';
-  const expiryTs = explicitTs !== undefined ? explicitTs : (hasZeroExpiry ? 0 : nowSec + (Number(rawToken.expires_in) || 3600));
-  const email = rawToken.email || fallbackEmail || null;
-  const isUnified = Boolean((options && options.unified === true) || rawToken.unified === true);
+  const expiryTs = explicitTs ?? (hasZeroExpiry ? 0 : nowSec + (Number(rawToken.expires_in) || 3600));
+  const email = (typeof rawToken.email === 'string' && rawToken.email) || fallbackEmail || null;
+  const rawExpiresIn = typeof rawToken.expires_in === 'number' && Number.isFinite(rawToken.expires_in)
+    ? rawToken.expires_in
+    : undefined;
+  const isUnified = options?.unified === true || rawToken.unified === true;
   return {
     token: {
       access_token: accessToken,
-      refresh_token: rawToken.refresh_token,
-      expires_in: rawToken.expires_in !== undefined && rawToken.expires_in !== null
-        ? rawToken.expires_in
-        : (expiryTs > nowSec ? expiryTs - nowSec : 0),
+      refresh_token: typeof rawToken.refresh_token === 'string' ? rawToken.refresh_token : '',
+      expires_in: rawExpiresIn ?? (expiryTs > nowSec ? expiryTs - nowSec : 0),
       expiry_timestamp: expiryTs,
-      token_type: rawToken.token_type || 'Bearer',
+      token_type: typeof rawToken.token_type === 'string' && rawToken.token_type ? rawToken.token_type : 'Bearer',
       email,
-      project_id: rawToken.project_id || null,
+      project_id: typeof rawToken.project_id === 'string' && rawToken.project_id ? rawToken.project_id : null,
       is_gcp_tos: Boolean(rawToken.is_gcp_tos),
-      id_token: rawToken.id_token || null,
+      id_token: typeof rawToken.id_token === 'string' && rawToken.id_token ? rawToken.id_token : null,
       ...(isUnified ? { unified: true } : {}),
     },
     email,
@@ -178,7 +194,7 @@ export async function readLocalSessionCredentialsFromHost(
         const raw = (await readSafeLocalFile(p, 2 * 1024 * 1024, undefined, { allowFallbackWhenHelperMissing: true })).toString('utf8');
         const json = JSON.parse(raw);
         const t = json.token || json;
-        if (t && t.refresh_token) {
+        if (t?.refresh_token) {
           const parsed = buildExtractedOAuthToken(t, json.id_token_email || null, {
             unified: slot === 'unified' || json.unified === true,
           });
@@ -195,7 +211,7 @@ export async function readLocalSessionCredentialsFromHost(
 
   const readKeychainSlot = async (slot: 'legacy' | 'unified'): Promise<SlotReadResult | null> => {
     if (!allowHostKeychain) return null;
-    const keychain = (options && options.keychain) ? options.keychain : new SystemKeychainAdapter();
+    const keychain = options?.keychain ?? new SystemKeychainAdapter();
     const accountName = slot === 'unified'
       ? ANTIGRAVITY_KEYCHAIN_ACCOUNT_UNIFIED
       : ANTIGRAVITY_KEYCHAIN_ACCOUNT_LEGACY;
@@ -204,7 +220,7 @@ export async function readLocalSessionCredentialsFromHost(
       const raw = decodeKeychainOauthPayload(pass);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.token && parsed.token.refresh_token) {
+        if (parsed?.token?.refresh_token) {
           const extracted = buildExtractedOAuthToken(parsed.token, parsed.id_token_email || null, {
             unified: slot === 'unified' || parsed.unified === true,
           });

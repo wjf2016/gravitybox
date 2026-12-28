@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { statSync, watch } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { cleanDist } from './clean-dist.mjs';
 import { copyRuntime } from './copy-runtime.mjs';
+import { isDirectEntry } from './lib/common.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const tscBin = join(root, 'node_modules', 'typescript', 'bin', 'tsc');
@@ -22,27 +23,31 @@ function runOnce(args) {
 function watchRuntimeSources() {
   const watchers = [];
   let timer = null;
-  const metricFormatDist = join(root, 'dist', 'metric-format.js');
-  const readMetricSig = () => {
-    try {
-      const st = statSync(metricFormatDist);
-      return `${st.mtimeMs}:${st.size}`;
-    } catch {
-      return null;
-    }
-  };
-  let lastMetricSig = readMetricSig();
+  const sharedRuntimeDistFiles = ['metric-format.js'];
+  const sharedRuntimeSrcFiles = new Set(['metric-format.ts']);
+  const readSharedDistSig = () =>
+    sharedRuntimeDistFiles
+      .map((name) => {
+        try {
+          const st = statSync(join(root, 'dist', name));
+          return `${name}:${st.mtimeMs}:${st.size}`;
+        } catch {
+          return `${name}:missing`;
+        }
+      })
+      .join('|');
+  let lastSharedDistSig = readSharedDistSig();
 
   const trigger = (delayMs = 200) => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(async () => {
       timer = null;
       try {
-        lastMetricSig = readMetricSig();
+        lastSharedDistSig = readSharedDistSig();
         await copyRuntime();
-        process.stdout.write('[dev:backend] runtime/i18n/metric-format 已同步重建 dist/engine.js\n');
+        process.stdout.write('[dev:backend] runtime/i18n/metric-format 已同步重建 dist/hud-runtime.js\n');
       } catch (error) {
-        process.stderr.write(`[dev:backend] 重建 dist/engine.js 失败: ${error?.message ?? error}\n`);
+        process.stderr.write(`[dev:backend] 重建 dist/hud-runtime.js 失败: ${error?.message ?? error}\n`);
       }
     }, delayMs);
   };
@@ -53,31 +58,37 @@ function watchRuntimeSources() {
       // ignore unavailable watcher
     }
   }
-  // 监听 src/metric-format.ts 编译产物 dist/metric-format.js，修改格式化逻辑时同步刷新内联的 dist/engine.js（避免因写入 dist/engine.js 触发死循环）
+  // 监听 src/metric-format.ts 编译产物，修改共享逻辑时同步刷新内联的 dist/hud-runtime.js（避免因写入 dist/hud-runtime.js 触发死循环）
   try {
-    watchers.push(watch(join(root, 'dist'), (_event, filename) => {
-      if (filename && filename !== 'metric-format.js') return;
-      const nextSig = readMetricSig();
-      if (nextSig && nextSig !== lastMetricSig) {
-        lastMetricSig = nextSig;
-        trigger(150);
-      }
-    }));
+    watchers.push(
+      watch(join(root, 'dist'), (_event, filename) => {
+        if (filename && !sharedRuntimeDistFiles.includes(filename)) return;
+        const nextSig = readSharedDistSig();
+        if (!nextSig.includes(':missing') && nextSig !== lastSharedDistSig) {
+          lastSharedDistSig = nextSig;
+          trigger(150);
+        }
+      }),
+    );
   } catch {
     // ignore unavailable watcher
   }
   try {
-    watchers.push(watch(join(root, 'src'), (_event, filename) => {
-      if (filename && filename !== 'metric-format.ts') return;
-      trigger(400);
-    }));
+    watchers.push(
+      watch(join(root, 'src'), (_event, filename) => {
+        if (filename && !sharedRuntimeSrcFiles.has(filename)) return;
+        trigger(400);
+      }),
+    );
   } catch {
     // ignore unavailable watcher
   }
   return () => {
     if (timer) clearTimeout(timer);
     for (const w of watchers) {
-      try { w.close(); } catch {}
+      try {
+        w.close();
+      } catch {}
     }
   };
 }
@@ -103,7 +114,9 @@ async function main() {
     },
   );
 
-  process.stdout.write('[dev:backend] 热重载已启动：修改 src/*.ts 自动编译并重启 dist/main.js；修改 runtime/、assets/i18n/ 或 src/metric-format.ts 自动刷新 dist/engine.js\n');
+  process.stdout.write(
+    '[dev:backend] 热重载已启动：修改 src/*.ts 自动编译并重启 dist/main.js；修改 runtime/、assets/i18n/ 或 src/metric-format.ts 自动刷新 dist/hud-runtime.js\n',
+  );
 
   let shuttingDown = false;
   const shutdown = (exitCode = 0) => {
@@ -111,7 +124,9 @@ async function main() {
     shuttingDown = true;
     stopRuntimeWatch();
     for (const child of [backendWatch, tscWatch]) {
-      try { child.kill('SIGTERM'); } catch {}
+      try {
+        child.kill('SIGTERM');
+      } catch {}
     }
     setTimeout(() => process.exit(exitCode), 150).unref();
   };
@@ -133,15 +148,7 @@ async function main() {
   });
 }
 
-function isDirectEntry() {
-  if (!process.argv[1]) return false;
-  if (process.platform === 'win32') {
-    return resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase();
-  }
-  return import.meta.url === pathToFileURL(process.argv[1]).href;
-}
-
-if (isDirectEntry()) {
+if (isDirectEntry(import.meta.url)) {
   main().catch((error) => {
     process.stderr.write(`[dev:backend] 启动失败: ${error?.message ?? error}\n`);
     process.exitCode = 1;

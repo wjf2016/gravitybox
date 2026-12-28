@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isOwnedByCurrentUser } from './platform/index.js';
 
 export interface IdempotencyStoreOptions {
   resultTtlMs?: number;
@@ -27,9 +28,9 @@ interface IdempotencyEntry {
   at: number;
   fingerprint: string;
   token: symbol;
-  result?: any;
+  result?: unknown;
   persistable?: boolean;
-  waiters: ((result: any) => void)[];
+  waiters: ((result: unknown) => void)[];
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -61,8 +62,22 @@ export class IdempotencyStore {
     }
   }
 
+  private isSafePersistFile(filePath: string): boolean {
+    try {
+      const parentStat = lstatSync(dirname(filePath));
+      if (parentStat.isSymbolicLink() || !parentStat.isDirectory() || !isOwnedByCurrentUser(parentStat)) {
+        return false;
+      }
+      const stat = lstatSync(filePath);
+      return stat.isFile() && !stat.isSymbolicLink() && isOwnedByCurrentUser(stat);
+    } catch {
+      return false;
+    }
+  }
+
   private hydrateFromDisk(): void {
     if (!this.persistPath || !existsSync(this.persistPath)) return;
+    if (!this.isSafePersistFile(this.persistPath)) return;
     let shouldRewrite = false;
     try {
       const parsed = JSON.parse(readFileSync(this.persistPath, 'utf8')) as {
@@ -70,7 +85,9 @@ export class IdempotencyStore {
         entries?: Array<{ key?: unknown; at?: unknown; fingerprint?: unknown; result?: unknown }>;
       };
       if (parsed?.version !== 1 || !Array.isArray(parsed.entries)) {
-        try { unlinkSync(this.persistPath); } catch {}
+        if (this.isSafePersistFile(this.persistPath)) {
+          try { unlinkSync(this.persistPath); } catch {}
+        }
         return;
       }
       const now = Date.now();
@@ -106,7 +123,9 @@ export class IdempotencyStore {
       }
     } catch {
       // Corrupt or unreadable cache never blocks startup; remove stale unreadable bytes best-effort.
-      try { unlinkSync(this.persistPath); } catch {}
+      if (this.isSafePersistFile(this.persistPath)) {
+        try { unlinkSync(this.persistPath); } catch {}
+      }
     }
   }
 
@@ -125,9 +144,9 @@ export class IdempotencyStore {
       }
     }
     if (candidates.length === 0) {
-      try {
-        if (existsSync(this.persistPath)) unlinkSync(this.persistPath);
-      } catch {}
+      if (this.isSafePersistFile(this.persistPath)) {
+        try { unlinkSync(this.persistPath); } catch {}
+      }
       return;
     }
     candidates.sort((a, b) => b.at - a.at);
@@ -139,18 +158,43 @@ export class IdempotencyStore {
       entries.push({ key: item.key, at: item.at, fingerprint: item.fingerprint, result: item.result });
     }
     if (entries.length === 0) {
-      try {
-        if (existsSync(this.persistPath)) unlinkSync(this.persistPath);
-      } catch {}
+      if (this.isSafePersistFile(this.persistPath)) {
+        try { unlinkSync(this.persistPath); } catch {}
+      }
       return;
     }
+    const persistPath = this.persistPath;
+    if (!persistPath) return;
     let tmp: string | null = null;
     try {
-      mkdirSync(dirname(this.persistPath), { recursive: true, mode: 0o700 });
-      tmp = `${this.persistPath}.${randomUUID()}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
-      renameSync(tmp, this.persistPath);
-      tmp = null;
+      const parentDir = dirname(persistPath);
+      mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+      const parentStat = lstatSync(parentDir);
+      if (parentStat.isSymbolicLink() || !parentStat.isDirectory() || !isOwnedByCurrentUser(parentStat)) return;
+      try {
+        const destStat = lstatSync(persistPath);
+        if (destStat.isSymbolicLink() || !destStat.isFile() || !isOwnedByCurrentUser(destStat)) return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return;
+      }
+      const tmpPath = `${persistPath}.${randomUUID()}.tmp`;
+      tmp = tmpPath;
+      writeFileSync(tmpPath, JSON.stringify({ version: 1, entries }), { mode: 0o600, flag: 'wx', flush: true });
+      const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          renameSync(tmpPath, persistPath);
+          tmp = null;
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (attempt < 4 && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) {
+            try { Atomics.wait(sleepBuf, 0, 0, 15 * (attempt + 1)); } catch {}
+            continue;
+          }
+          throw err;
+        }
+      }
     } catch {
       if (tmp) {
         try { unlinkSync(tmp); } catch {}
@@ -162,7 +206,7 @@ export class IdempotencyStore {
   reserve(
     key: string,
     fingerprint: string,
-    reply: (result: any) => void,
+    reply: (result: unknown) => void,
     timeoutResult: unknown = { ok: false, error: 'Request timed out' },
   ): IdempotencyReserveState {
     return this.reserveWithToken(key, fingerprint, reply, timeoutResult).state;
@@ -171,7 +215,7 @@ export class IdempotencyStore {
   reserveWithToken(
     key: string,
     fingerprint: string,
-    reply: (result: any) => void,
+    reply: (result: unknown) => void,
     timeoutResult: unknown = { ok: false, error: 'Request timed out' },
   ): IdempotencyReservation {
     const now = Date.now();
@@ -239,7 +283,7 @@ export class IdempotencyStore {
     return { state: 'owner', token };
   }
 
-  complete(key: string, result: any, ownerToken?: symbol, options?: { persist?: boolean }): boolean {
+  complete(key: string, result: unknown, ownerToken?: symbol, options?: { persist?: boolean }): boolean {
     const hit = this.map.get(key);
     if (!hit) return false;
     if (ownerToken !== undefined && hit.token !== ownerToken) return false;
@@ -257,7 +301,7 @@ export class IdempotencyStore {
     return true;
   }
 
-  fail(key: string, result: any, ownerToken?: symbol): boolean {
+  fail(key: string, result: unknown, ownerToken?: symbol): boolean {
     const hit = this.map.get(key);
     if (!hit) return false;
     if (ownerToken !== undefined && hit.token !== ownerToken) return false;
@@ -270,10 +314,16 @@ export class IdempotencyStore {
     return true;
   }
 }
-export function canonicalPayload(value: any, topLevel = true): any {
-  if (Array.isArray(value)) return value.map(item => canonicalPayload(item, false));
+const MAX_CANONICAL_PAYLOAD_DEPTH = 64;
+
+export function canonicalPayload(value: unknown, topLevel = true, depth = 0): unknown {
+  if (depth > MAX_CANONICAL_PAYLOAD_DEPTH) {
+    throw new RangeError('IPC payload nesting depth exceeded');
+  }
+  if (Array.isArray(value)) return value.map(item => canonicalPayload(item, false, depth + 1));
   if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.keys(value)
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(Object.keys(record)
     .filter(key => !topLevel || !['requestId', 'idempotencyKey', 'authToken'].includes(key))
-    .sort().map(key => [key, canonicalPayload(value[key], false)]));
+    .sort().map(key => [key, canonicalPayload(record[key], false, depth + 1)]));
 }

@@ -104,12 +104,7 @@ fn get_cursor_pos() -> Option<(i32, i32)> {
     None
 }
 
-fn resolve_target_monitor_scale(
-    win: &WebviewWindow,
-    pt_x: i32,
-    pt_y: i32,
-    fallback: f64,
-) -> f64 {
+fn resolve_target_monitor_scale(win: &WebviewWindow, pt_x: i32, pt_y: i32, fallback: f64) -> f64 {
     if let Ok(monitors) = win.available_monitors() {
         for m in monitors {
             let pos = m.position();
@@ -169,7 +164,10 @@ fn compute_tray_popup_position(
 
     // Center horizontally on cursor, then clamp inside monitor work area
     let mut x = pt.x - popup_w / 2;
-    x = x.clamp(work.left + margin, (work.right - popup_w - margin).max(work.left + margin));
+    x = x.clamp(
+        work.left + margin,
+        (work.right - popup_w - margin).max(work.left + margin),
+    );
 
     // Determine taskbar edge relative to monitor vs work area
     let taskbar_top = work.top > mon.top;
@@ -185,7 +183,10 @@ fn compute_tray_popup_position(
         work.bottom - popup_h - margin
     };
 
-    y = y.clamp(work.top + margin, (work.bottom - popup_h - margin).max(work.top + margin));
+    y = y.clamp(
+        work.top + margin,
+        (work.bottom - popup_h - margin).max(work.top + margin),
+    );
     (x, y)
 }
 
@@ -257,21 +258,22 @@ pub fn build_tray_menu(app: &AppHandle, is_english: bool) -> tauri::Result<Menu<
     let open_main = MenuItem::with_id(
         app,
         "open_main",
-        if is_english { "Open GravityBox" } else { "打开主界面" },
-        true,
-        None::<&str>,
-    )?;
-    let toggle_loc = MenuItem::with_id(
-        app,
-        "toggle_localization",
-        if is_english { "Toggle Localization" } else { "切换汉化" },
+        if is_english {
+            "Open GravityBox"
+        } else {
+            "打开主界面"
+        },
         true,
         None::<&str>,
     )?;
     let open_ag = MenuItem::with_id(
         app,
         "open_antigravity",
-        if is_english { "Open Antigravity" } else { "打开 Antigravity" },
+        if is_english {
+            "Open Antigravity"
+        } else {
+            "打开 Antigravity"
+        },
         true,
         None::<&str>,
     )?;
@@ -291,26 +293,20 @@ pub fn build_tray_menu(app: &AppHandle, is_english: bool) -> tauri::Result<Menu<
     let quit = MenuItem::with_id(
         app,
         "quit",
-        if is_english { "Quit GravityBox" } else { "退出 GravityBox" },
+        if is_english {
+            "Quit GravityBox"
+        } else {
+            "退出 GravityBox"
+        },
         true,
         None::<&str>,
     )?;
 
-    Menu::with_items(
-        app,
-        &[
-            &open_main,
-            &sep1,
-            &toggle_loc,
-            &open_ag,
-            &safe_relaunch,
-            &sep2,
-            &quit,
-        ],
-    )
+    Menu::with_items(app, &[&open_main, &sep1, &open_ag, &safe_relaunch, &sep2, &quit])
 }
 
 pub fn update_tray_menu_language(app: &AppHandle, is_english: bool) {
+    crate::i18n::set_english(is_english);
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         if let Ok(menu) = build_tray_menu(app, is_english) {
             let _ = tray.set_menu(Some(menu));
@@ -343,8 +339,7 @@ pub fn setup_tray(app: &AppHandle, backend: Arc<BackendManager>, is_english: boo
                             .get_webview_window("tray")
                             .and_then(|w| w.is_visible().ok())
                             .unwrap_or(false);
-                        WAS_VISIBLE_ON_TRAY_DOWN
-                            .store(visible || is_recently_hidden(), Ordering::SeqCst);
+                        WAS_VISIBLE_ON_TRAY_DOWN.store(visible || is_recently_hidden(), Ordering::SeqCst);
                     }
                     MouseButtonState::Up => {
                         if WAS_VISIBLE_ON_TRAY_DOWN.swap(false, Ordering::SeqCst) {
@@ -361,65 +356,13 @@ pub fn setup_tray(app: &AppHandle, backend: Arc<BackendManager>, is_english: boo
                 hide_tray_window(app);
                 show_main_window_and_focus(app, None);
             }
-            "toggle_localization" => {
-                let mgr = Arc::clone(&backend_for_menu);
-                let handle = app.clone();
-                std::thread::spawn(move || {
-                    let status_val = mgr
-                        .request(json!({ "command": "status", "includeAccounts": false, "includeTasks": false }))
-                        .ok();
-                    let status_obj = status_val.as_ref().and_then(|v| v.get("status"));
-                    let loc_state = status_obj
-                        .and_then(|s| s.get("localizationState"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let active_locale = status_obj
-                        .and_then(|s| s.get("locale"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    // 英文界面或官方原生中文避让态下忽略托盘右键切换汉化，防止破坏语言解耦与原生中文避让
-                    if loc_state == "native_upstream" || loc_state == "disabled_by_locale" || active_locale == "en" {
-                        return;
-                    }
-                    let currently_enabled = status_obj
-                        .and_then(|s| s.get("translationEnabled"))
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(true);
-                    let next_enabled = !currently_enabled;
-                    let cmd = if currently_enabled { "pause" } else { "resume" };
-                    match mgr.request(json!({ "command": cmd })) {
-                        Ok(val) if val.get("ok").and_then(|v| v.as_bool()) != Some(false) => {
-                            let _ = crate::config::save_config_patch(
-                                mgr.state_dir.as_path(),
-                                json!({ "translationEnabled": next_enabled }),
-                            );
-                            let _ = handle.emit("backend-data-changed", json!({ "command": cmd }));
-                        }
-                        Ok(val) => {
-                            let msg = val
-                                .get("error")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("操作未能完成")
-                                .to_string();
-                            let _ = handle.emit("toast-message", json!({ "message": msg, "error": true }));
-                            let _ = handle.emit("backend-data-changed", json!({ "command": cmd }));
-                        }
-                        Err(err) => {
-                            let _ = handle.emit("toast-message", json!({ "message": err, "error": true }));
-                        }
-                    }
-                });
-            }
             "open_antigravity" => {
                 hide_tray_window(app);
                 let state_dir = backend_for_menu.state_dir.clone();
                 let handle = app.clone();
                 std::thread::spawn(move || {
                     if let Err(err) = launch_antigravity(Some(state_dir.as_path())) {
-                        let _ = handle.emit(
-                            "toast-message",
-                            json!({ "message": err, "error": true }),
-                        );
+                        let _ = handle.emit("toast-message", json!({ "message": err, "error": true }));
                     }
                 });
             }
@@ -440,7 +383,10 @@ pub fn setup_tray(app: &AppHandle, backend: Arc<BackendManager>, is_english: boo
                             );
                         }
                         Ok(res) => {
-                            let _ = handle.emit("toast-message", json!({ "message": res.message, "error": !res.ok }));
+                            let _ = handle.emit(
+                                "toast-message",
+                                json!({ "message": res.message, "error": !res.ok }),
+                            );
                         }
                         Err(err) => {
                             let _ = handle.emit("toast-message", json!({ "message": err, "error": true }));

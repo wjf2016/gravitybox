@@ -1,14 +1,35 @@
-import type { Account } from '../../accounts.js';
+import { cleanAndLocalizeRefreshError, type Account } from '../../accounts.js';
+import { validateAccountPolicy } from '../../account-policy.js';
 import { bt } from '../../i18n.js';
 import { registerObservedModelsFromSource } from '../../pricing-catalog-runtime.js';
-import { fuseAccountQuotaAcrossEnvironments } from '../../ipc-projections.js';
-import type { IpcHandlerContext, IpcReplyFn } from '../context.js';
+import { fuseAccountQuotaAcrossEnvironments, normalizeSubscriptionTier } from '../../ipc-projections.js';
+import type { IpcHandlerContext, IpcReplyFn, WriteCommandOutcome } from '../context.js';
+import { optRecord, optString, optStringArray, type IpcCommandPayload } from '../protocol.js';
+export type { WriteCommandOutcome };
 
-export type WriteCommandOutcome = 'replied' | 'status' | 'unhandled';
+function syncLocalAccountSnapshotForActiveAccount(
+  ctx: IpcHandlerContext,
+  account: Account | null | undefined,
+  nowMs = Date.now(),
+): void {
+  if (!account) {
+    ctx.setCachedLocalAccountSnapshot?.(null);
+    return;
+  }
+  const overview = ctx.accountsManager.getAccountQuotaOverview(account, { nowMs });
+  ctx.setCachedLocalAccountSnapshot?.({
+    email: account.email,
+    name: account.name ?? '',
+    tier: normalizeSubscriptionTier(overview.subscriptionTier),
+    quota: account.quota ?? null,
+    observedAtSec: account.quota?.last_updated ?? null,
+    lastError: cleanAndLocalizeRefreshError(account.quota_refresh_error) ?? '',
+  });
+}
 
 export async function handleAccountsWriteCommand(
   command: string,
-  parsed: any,
+  parsed: IpcCommandPayload,
   reply: IpcReplyFn,
   ctx: IpcHandlerContext
 ): Promise<WriteCommandOutcome> {
@@ -17,6 +38,7 @@ export async function handleAccountsWriteCommand(
       homeDir: ctx.homeDir,
       appSupportDir: ctx.appSupportDir,
     });
+    syncLocalAccountSnapshotForActiveAccount(ctx, acc);
     reply({
       ok: true,
       account: ctx.projectAccountForIpcNormalized(acc, {
@@ -29,6 +51,7 @@ export async function handleAccountsWriteCommand(
 
   if (command === 'account_import_json') {
     const res = await ctx.accountsManager.importAccountsFromJson(parsed.paths ?? parsed.files);
+    ctx.setCachedLocalAccountSnapshot?.(null);
     await ctx.syncActiveAccountToUsageManager(true).catch(() => {});
     reply({
       ok: true,
@@ -40,7 +63,7 @@ export async function handleAccountsWriteCommand(
     return 'replied';
   }
 
-  if (command === 'account_import_local_scan' || command === 'account_import_cockpit') {
+  if (command === 'account_import_local_scan') {
     const dryRun = parsed.dryRun === true;
     const customPaths = parsed.paths !== undefined ? parsed.paths : parsed.files;
     const scanToken = parsed.scanToken !== undefined ? String(parsed.scanToken ?? '') : undefined;
@@ -50,6 +73,7 @@ export async function handleAccountsWriteCommand(
       ...(scanToken !== undefined ? { scanToken } : {}),
     });
     if (!dryRun && res.imported + res.updated > 0) {
+      ctx.setCachedLocalAccountSnapshot?.(null);
       await ctx.syncActiveAccountToUsageManager(true).catch(() => {});
     }
     reply({
@@ -68,10 +92,11 @@ export async function handleAccountsWriteCommand(
   if (command === 'account_export_backup') {
     let accountIds: string[] | undefined;
     if (parsed.accountIds !== undefined) {
-      if (!Array.isArray(parsed.accountIds) || parsed.accountIds.some((id: unknown) => typeof id !== 'string')) {
+      const parsedIds = optStringArray(parsed.accountIds);
+      if (!parsedIds) {
         throw new Error(bt('accounts.export.err.no_accounts'));
       }
-      accountIds = parsed.accountIds;
+      accountIds = parsedIds;
     }
     const res = await ctx.accountsManager.exportAccountsBackup(
       String(parsed.path ?? ''),
@@ -91,6 +116,9 @@ export async function handleAccountsWriteCommand(
     const acc = await ctx.accountsManager.upsertAccount(payload);
     const identity = await ctx.resolveActiveIdentityForIpc();
     const isActive = ctx.isIdentityActiveAccount(identity, acc);
+    if (isActive) {
+      syncLocalAccountSnapshotForActiveAccount(ctx, acc);
+    }
     reply({
       ok: true,
       account: ctx.projectAccountForIpcNormalized(acc, {
@@ -102,9 +130,15 @@ export async function handleAccountsWriteCommand(
   }
 
   if (command === 'account_rename') {
+    if (typeof parsed.name !== 'string') {
+      throw new Error(bt('accounts.err.name_too_long'));
+    }
     const acc = await ctx.accountsManager.renameAccount(String(parsed.id ?? ''), parsed.name);
     const identity = await ctx.resolveActiveIdentityForIpc();
     const isActive = ctx.isIdentityActiveAccount(identity, acc);
+    if (isActive) {
+      syncLocalAccountSnapshotForActiveAccount(ctx, acc);
+    }
     reply({
       ok: true,
       account: ctx.projectAccountForIpcNormalized(acc, {
@@ -123,18 +157,27 @@ export async function handleAccountsWriteCommand(
     if (!deleteId) {
       throw new Error(bt('accounts.err.invalid_id'));
     }
-    const existingAccount = await ctx.accountsManager.getAccount(deleteId).catch(() => null);
-    const indexSummary = !existingAccount
-      ? (await ctx.accountsManager.loadIndex().catch(() => null))?.accounts.find(item => item.id === deleteId)
-      : undefined;
-    const deletedEmail = existingAccount?.email ?? indexSummary?.email ?? null;
-    // H-34: Ensure any pending rollback referencing this account is safely converged (or block deletion).
-    await ctx.switchService.guardAccountDeletion(deleteId);
-    // 03: Persist recovery-purge intent durably BEFORE deleting the account so a crash immediately
-    // after deletion still replays cleanup on restart; abort deletion if intent cannot be persisted.
-    await ctx.switchService.preparePendingRecoveryPurge({ id: deleteId, email: deletedEmail });
-    await ctx.accountsManager.deleteAccount(deleteId);
-    const purgeResult = await ctx.switchService
+    const switchService = await ctx.getSwitchService();
+    let deletedEmail: string | null = null;
+    const runExclusiveDelete = async () => {
+      // H-34 & BD-08: Guard pending rollback, resolve email, persist recovery-purge intent, and delete account
+      // inside one shared exclusive lock scope to close cross-process TOCTOU windows.
+      const existingAccount = await ctx.accountsManager.getAccount(deleteId).catch(() => null);
+      const indexSummary = !existingAccount
+        ? (await ctx.accountsManager.loadIndex().catch(() => null))?.accounts.find(item => item.id === deleteId)
+        : undefined;
+      deletedEmail = existingAccount?.email ?? indexSummary?.email ?? null;
+      await switchService.guardAccountDeletion(deleteId);
+      await switchService.preparePendingRecoveryPurge({ id: deleteId, email: deletedEmail });
+      await ctx.accountsManager.deleteAccount(deleteId);
+    };
+    if (typeof switchService.runAccountDeletionExclusive === 'function') {
+      await switchService.runAccountDeletionExclusive(runExclusiveDelete);
+    } else {
+      await runExclusiveDelete();
+    }
+    ctx.setCachedLocalAccountSnapshot?.(null);
+    const purgeResult = await switchService
       .purgeRecoveryForDeletedAccount({ id: deleteId, email: deletedEmail })
       .catch(() => ({ cleared: false, pending: true, reason: 'write_failed' as const }));
     const purgeStatus = purgeResult.pending
@@ -157,10 +200,11 @@ export async function handleAccountsWriteCommand(
   }
 
   if (command === 'account_reorder') {
-    if (!Array.isArray(parsed.ids) || parsed.ids.some((item: unknown) => typeof item !== 'string')) {
+    const ids = optStringArray(parsed.ids);
+    if (!ids) {
       throw new Error(bt('main.request_invalid_format'));
     }
-    const index = await ctx.accountsManager.reorderAccounts(parsed.ids);
+    const index = await ctx.accountsManager.reorderAccounts(ids);
     const identity = await ctx.resolveActiveIdentityForIpc();
     const hasLocalOAuthClient = ctx.hasLocalOAuthClientConfigured();
     const reordered = await Promise.all(
@@ -176,9 +220,10 @@ export async function handleAccountsWriteCommand(
   }
 
   if (command === 'account_switch') {
+    const switchService = await ctx.getSwitchService();
     const targetId = String(parsed.id || '');
     if (parsed.preflightToken !== undefined) {
-      await ctx.switchService.consumeAndVerifyPreflightToken(String(parsed.preflightToken ?? ''), targetId);
+      await switchService.consumeAndVerifyPreflightToken(String(parsed.preflightToken ?? ''), targetId);
     }
     if (parsed.autoRefreshToken === true && targetId) {
       const existing = await ctx.accountsManager.getAccount(targetId);
@@ -194,7 +239,9 @@ export async function handleAccountsWriteCommand(
       }
     }
     await ctx.usageManager.captureCurrentActiveSessions().catch(() => {});
-    const result = await ctx.switchService.switchAccount(targetId, parsed.target || 'all');
+    const switchTarget = optString(parsed.target) || 'all';
+    const result = await switchService.switchAccount(targetId, switchTarget);
+    ctx.setCachedLocalAccountSnapshot?.(null);
     await ctx.syncActiveAccountToUsageManager(true).catch(() => {});
     ctx.usageManager.invalidateCache();
     reply({ ok: true, ...result });
@@ -203,12 +250,15 @@ export async function handleAccountsWriteCommand(
 
   if (command === 'account_recovery_clear') {
     if (parsed.confirm !== true) throw new Error(bt('main.recovery_clear_confirm'));
-    reply({ ok: true, ...(await ctx.switchService.clearRecovery(String(parsed.digest))) });
+    const switchService = await ctx.getSwitchService();
+    reply({ ok: true, ...(await switchService.clearRecovery(String(parsed.digest))) });
     return 'replied';
   }
 
   if (command === 'account_switch_rollback') {
-    const result = await ctx.switchService.rollback();
+    const switchService = await ctx.getSwitchService();
+    const result = await switchService.rollback();
+    ctx.setCachedLocalAccountSnapshot?.(null);
     await ctx.syncActiveAccountToUsageManager(true).catch(() => {});
     ctx.usageManager.invalidateCache();
     reply({ ok: true, ...result });
@@ -216,17 +266,20 @@ export async function handleAccountsWriteCommand(
   }
 
   if (command === 'account_oauth_begin') {
-    reply({ ok: true, ...(await ctx.accountLogin.begin()) });
+    const accountLogin = await ctx.getAccountLogin();
+    reply({ ok: true, ...(await accountLogin.begin()) });
     return 'replied';
   }
 
   if (command === 'account_oauth_status') {
-    reply({ ok: true, ...ctx.accountLogin.status(String(parsed.id || '')) });
+    const accountLogin = await ctx.getAccountLogin();
+    reply({ ok: true, ...accountLogin.status(String(parsed.id || '')) });
     return 'replied';
   }
 
   if (command === 'account_oauth_cancel') {
-    reply({ ok: true, ...ctx.accountLogin.cancel(String(parsed.id || '')) });
+    const accountLogin = await ctx.getAccountLogin();
+    reply({ ok: true, ...accountLogin.cancel(String(parsed.id || '')) });
     return 'replied';
   }
 
@@ -245,7 +298,12 @@ export async function handleAccountsWriteCommand(
   }
 
   if (command === 'auto_switch_set') {
-    reply({ ok: true, config: await ctx.accountsManager.setAutoSwitchConfig(parsed.config ?? {}) });
+    const rawConfig = parsed.config ?? {};
+    validateAccountPolicy(rawConfig);
+    reply({
+      ok: true,
+      config: await ctx.accountsManager.setAutoSwitchConfig(rawConfig as Record<string, unknown>),
+    });
     return 'replied';
   }
 
@@ -284,8 +342,10 @@ export async function handleAccountsWriteCommand(
       reason: best.reason,
     };
     if (wantsExecute && best.shouldSwitch && best.bestCandidate) {
+      const switchService = await ctx.getSwitchService();
       await ctx.usageManager.captureCurrentActiveSessions().catch(() => {});
-      const result = await ctx.switchService.switchAccount(best.bestCandidate.id, 'all');
+      const result = await switchService.switchAccount(best.bestCandidate.id, 'all');
+      ctx.setCachedLocalAccountSnapshot?.(null);
       await ctx.syncActiveAccountToUsageManager(true).catch(() => {});
       ctx.usageManager.invalidateCache();
       reply({
@@ -315,15 +375,20 @@ export async function handleAccountsWriteCommand(
     const result = await ctx.accountsManager.refreshAllQuotas();
     for (const refreshed of result.accounts) {
       if (refreshed.quota?.models?.length) {
-        registerObservedModelsFromSource(refreshed.quota.models);
+        registerObservedModelsFromSource(refreshed.quota.models, {
+          sourceKind: refreshed.quota.source === 'live' ? 'account_live' : 'account_cloud',
+          observedAt: refreshed.quota.last_updated ?? null,
+        });
       }
     }
     const identity = await ctx.resolveActiveIdentityForIpc();
     const hasLocalOAuthClient = ctx.hasLocalOAuthClientConfigured();
     const allNowMs = Date.now();
     const remoteCandidates = ctx.toRemoteQuotaCandidates(ctx.controller.getRemoteSessionsSnapshot(allNowMs));
+    let activeRefreshedAccount: Account | null = null;
     const accounts = result.accounts.map(account => {
       const isActive = ctx.isIdentityActiveAccount(identity, account);
+      if (isActive) activeRefreshedAccount = account;
       const fused = fuseAccountQuotaAcrossEnvironments({
         email: account.email,
         savedQuota: account.quota,
@@ -340,15 +405,19 @@ export async function handleAccountsWriteCommand(
         activeRemoteEnvIds: fused.activeRemoteEnvIds,
       });
     });
+    syncLocalAccountSnapshotForActiveAccount(ctx, activeRefreshedAccount, allNowMs);
     reply({
       ok: result.failures.length === 0,
       accounts,
       failures: result.failures,
       skippedStandby: (result as { skippedStandby?: number }).skippedStandby ?? 0,
       partial:
-        (result.failures.length > 0 || accounts.some((account: any) => account?.refreshState?.complete === false)) &&
+        (result.failures.length > 0 || accounts.some((account) => optRecord(account?.refreshState)?.complete === false)) &&
         accounts.length > 0,
-      staleAccounts: accounts.filter((account: any) => (account?.quota?.stale_groups?.length ?? 0) > 0).length,
+      staleAccounts: accounts.filter((account) => {
+        const quota = optRecord(account?.quota);
+        return Array.isArray(quota?.stale_groups) && quota.stale_groups.length > 0;
+      }).length,
     });
     return 'replied';
   }

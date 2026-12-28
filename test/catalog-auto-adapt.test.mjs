@@ -1,24 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { antigravityLayout } from '../dist/platform/index.js';
-const OPENSSL_BIN = process.platform === 'win32'
-  ? (process.env.OPENSSL_BIN || (existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe') ? 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe' : 'openssl'))
-  : '/usr/bin/openssl';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
-import { createServer as createHttpServer } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 
 import {
+  OBSERVED_SOURCE_RANK,
   clearObservedIdeModelsForTest,
   getEffectiveModelDisplayName,
   getEffectiveModelPriceAlias,
+  getTrustedPublicModelDisplayName,
+  getUsageModelDisplayName,
   registerObservedIdeModels,
   resetAndRegisterRemoteModelMetadata,
   resolveObservedModelByEnum,
@@ -28,6 +21,7 @@ import {
   resolveDatabaseModelFullName,
   resolveDynamicOrchestratorModel,
 } from '../dist/usage-types.js';
+import { createModelQueryMatcher } from '../dist/usage-aggregate.js';
 import {
   DEFAULT_API_PRICES,
   canonicalActivePricingKeys,
@@ -41,16 +35,6 @@ import {
 import { resolveLinkedStepTimestamp } from '../dist/usage-scanner.js';
 import { UsageStatsManager } from '../dist/usage.js';
 import { ProtobufWriter as W } from '../dist/protobuf.js';
-import { BundleCache } from '../dist/bundle-cache.js';
-import {
-  computeBundleDictionaryCoverage,
-  extractUiStrings,
-  looksLikeNoise,
-} from '../dist/bundle.js';
-import { Controller } from '../dist/controller.js';
-import { dictionaryFromEntries } from '../dist/dictionary.js';
-
-const execFileAsync = promisify(execFile);
 
 test('ObservedIdeModelEntry 动态注册表：M532/1532 自动推导、多键检索与优先级（remote > observed > static）', (t) => {
   t.after(() => {
@@ -394,220 +378,6 @@ test('usage-scanner 时间戳回查回退：支持多步链接与 usage protobuf
   assert.equal(scan.events[0].timestamp_seconds, nowSec);
 });
 
-test('BundleCache.key 包含 Contents/Resources/bin/language_server，噪声过滤拦截 clamp 与 object-cover/block 而不误伤真词条', async (t) => {
-  // 1. BundleCache.key() 感知 language_server 变化
-  const dir = await mkdtemp(join(tmpdir(), 'gb-cache-ls-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const layout = antigravityLayout(dir);
-  await mkdir(dirname(layout.languageServerPath), { recursive: true });
-  await writeFile(layout.asarPath, 'same-asar');
-  await writeFile(layout.languageServerPath, 'ls-v1');
-
-  let reads = 0;
-  const fetcher = async () => ({ hash: `h-${++reads}`, source: 'body', bytes: 4 });
-  const cache = new BundleCache();
-  await cache.read(dir, 100, '2.34.0', 'https://127.0.0.1:443', fetcher);
-  assert.equal(reads, 1);
-  // 同文件命中缓存
-  await cache.read(dir, 100, '2.34.0', 'https://127.0.0.1:443', fetcher);
-  assert.equal(reads, 1);
-  // 仅更新 language_server（app.asar 未变）必须使缓存失效
-  await writeFile(layout.languageServerPath, 'ls-v2-updated-payload');
-  await cache.read(dir, 100, '2.34.0', 'https://127.0.0.1:443', fetcher);
-  assert.equal(reads, 2);
-
-  // 2. looksLikeNoise 拦截 2.34.0 新噪声且保留真实英文界面词条
-  assert.equal(looksLikeNoise('clamp(72px, calc(32vh - 66px), 264px)'), true);
-  assert.equal(looksLikeNoise('block h-full w-full object-cover'), true);
-  assert.equal(looksLikeNoise('block object-contain w-full'), true);
-  assert.equal(looksLikeNoise('Fold code block'), false);
-  assert.equal(looksLikeNoise('Unfold code block'), false);
-  assert.equal(looksLikeNoise('Block all browser JavaScript execution.'), false);
-});
-
-function encodeWsTextFrame(text) {
-  const payload = Buffer.from(text, 'utf8');
-  if (payload.length < 126) {
-    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
-  }
-  const header = Buffer.alloc(4);
-  header[0] = 0x81;
-  header[1] = 126;
-  header.writeUInt16BE(payload.length, 2);
-  return Buffer.concat([header, payload]);
-}
-
-test('Controller 未收录高覆盖率版本（>=85%）自动启用全量翻译模式，同时保留 unverifiedVersion 与 pending 导出', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'gb-adaptive-full-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
-  const fakeAppDir = join(dir, 'Antigravity.app');
-  await mkdir(join(fakeAppDir, 'Contents/Resources/bin'), { recursive: true });
-  await writeFile(join(fakeAppDir, 'Contents/Resources/app.asar'), 'mock-asar');
-  await writeFile(join(fakeAppDir, 'Contents/Resources/bin/language_server'), 'mock-ls');
-
-  const knownStrings = [
-    'Settings', 'History', 'Customizations', 'Reasoning effort', 'Orchestrator Settings',
-    'Customize Sidebar', 'Workspace', 'Extensions', 'Account', 'Billing',
-    'Usage Summary', 'Model Selector', 'Keyboard Shortcuts', 'Appearance', 'Notifications',
-    'Privacy Policy', 'Reload Window', 'Open Terminal', 'Check for Updates',
-  ];
-  const unmappedString = 'Brand New Feature';
-  // 19 / 20 = 95% coverage (>= 85% and >= 10 strings)
-  const bundleSource = [...knownStrings, unmappedString]
-    .map((label, i) => `const item${i} = { label: ${JSON.stringify(label)} };`)
-    .join('\n');
-
-  const dictEntries = Object.fromEntries(knownStrings.map((s) => [s, `译:${s}`]));
-  const dictionary = dictionaryFromEntries(dictEntries);
-  const extracted = extractUiStrings(bundleSource, { includeJsxRuntime: true });
-  const cov = computeBundleDictionaryCoverage(extracted, dictionary);
-  assert.equal(cov.total, 20);
-  assert.equal(cov.matched, 19);
-  assert.ok(cov.coverage >= 0.85);
-
-  const keyPath = join(dir, 'key.pem');
-  const certPath = join(dir, 'cert.pem');
-  await execFileAsync(OPENSSL_BIN, [
-    'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-    '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=127.0.0.1',
-  ]);
-  const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
-  const httpsServer = createHttpsServer({ key, cert }, (req, res) => {
-    if (req.url === '/main.js') {
-      res.writeHead(200, { 'Content-Type': 'application/javascript' });
-      res.end(bundleSource);
-      return;
-    }
-    res.writeHead(200, { 'Content-Type': 'text/html' });
-    res.end('<!doctype html><html><body></body></html>');
-  });
-  await new Promise((resolve) => httpsServer.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => httpsServer.close(() => resolve())));
-  const pageUrl = `https://127.0.0.1:${httpsServer.address().port}/`;
-
-  const bootConfigs = [];
-  const sockets = new Set();
-  const cdpServer = createHttpServer((req, res) => {
-    const port = cdpServer.address().port;
-    if (req.url === '/json/version') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/mock` }));
-      return;
-    }
-    if (req.url === '/json/list') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify([
-        { id: 'page-1', type: 'page', url: pageUrl, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/page-1` },
-      ]));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  cdpServer.on('upgrade', (req, socket) => {
-    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    sockets.add(socket);
-    let buf = Buffer.alloc(0);
-    let booted = false;
-    socket.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
-      while (buf.length >= 2) {
-        const opcode = buf[0] & 0x0f;
-        const masked = (buf[1] & 0x80) !== 0;
-        let len = buf[1] & 0x7f;
-        let offset = 2;
-        if (len === 126) { if (buf.length < 4) break; len = buf.readUInt16BE(2); offset = 4; }
-        else if (len === 127) { if (buf.length < 10) break; len = Number(buf.readBigUInt64BE(2)); offset = 10; }
-        const maskOffset = offset;
-        if (masked) offset += 4;
-        if (buf.length < offset + len) break;
-        const payload = Buffer.from(buf.subarray(offset, offset + len));
-        if (masked) {
-          const mask = buf.subarray(maskOffset, maskOffset + 4);
-          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
-        }
-        buf = buf.subarray(offset + len);
-        if (opcode === 0x8) { socket.end(); break; }
-        if (opcode === 0x1) {
-          const msg = JSON.parse(payload.toString('utf8'));
-          if (typeof msg?.id === 'number') {
-            let result = {};
-            if (msg.method === 'Page.getFrameTree') {
-              result = { frameTree: { frame: { id: 'f1', url: pageUrl } } };
-            } else if (msg.method === 'Page.createIsolatedWorld') {
-              result = { executionContextId: 1 };
-            } else if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
-              result = { identifier: 'reg-1' };
-            } else if (msg.method === 'Runtime.evaluate') {
-              const expr = String(msg.params?.expression || '');
-              const bootMatch = expr.match(/globalThis\.__GRAVITYBOX_BOOT__=(\{.*?\});/);
-              if (bootMatch) {
-                booted = true;
-                bootConfigs.push(JSON.parse(bootMatch[1]));
-                result = { result: { type: 'undefined' } };
-              } else if (expr.includes('document.querySelector')) {
-                result = { result: { type: 'boolean', value: true } };
-              } else if (expr === 'globalThis.__GRAVITYBOX_ENGINE_V1__?.state()') {
-                result = booted
-                  ? { result: { type: 'object', value: { active: true, version: dictionary.version, languageMode: 'zh', runtimeId: 'mock' } } }
-                  : { result: { type: 'undefined' } };
-              } else {
-                result = { result: { type: 'undefined' } };
-              }
-            }
-            socket.write(encodeWsTextFrame(JSON.stringify({ id: msg.id, result })));
-          }
-        }
-      }
-    });
-    socket.on('close', () => sockets.delete(socket));
-  });
-  await new Promise((resolve) => cdpServer.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    for (const s of sockets) s.destroy();
-    await new Promise((resolve) => cdpServer.close(() => resolve()));
-  });
-  const cdpPort = cdpServer.address().port;
-
-  const ctrl = new Controller({
-    appPath: fakeAppDir,
-    profile: dir,
-    stateDir: dir,
-    dictionary,
-    hudEnabled: false,
-    discoverEndpoint: async () => ({
-      port: cdpPort,
-      pid: process.pid,
-      browserURL: `ws://127.0.0.1:${cdpPort}/devtools/browser/mock`,
-      appVersion: '2.99.0',
-      legacyPatch: false,
-    }),
-    verifyPage: async () => true,
-    onStatus: () => {},
-  });
-  t.after(() => ctrl.stop());
-
-  await ctrl.start();
-  // 等待后台 inspectBundleInBackground 完成并自动升级至全量模式 (conservative: false)
-  for (let i = 0; i < 100; i++) {
-    if (bootConfigs.some((cfg) => cfg.conservative === false) && ctrl.status.pendingListPath) break;
-    await new Promise((r) => setTimeout(r, 30));
-  }
-
-  assert.equal(ctrl.status.unverifiedVersion, true, '仍必须明确报告 unverifiedVersion: true');
-  assert.equal(ctrl.status.newStringsCount, 1);
-  assert.ok(ctrl.status.pendingListPath, '仍必须导出 pending-2.99.0.json');
-  const pendingJson = JSON.parse(await readFile(ctrl.status.pendingListPath, 'utf8'));
-  assert.equal(pendingJson.entries[0].key, unmappedString);
-  assert.equal(
-    bootConfigs.at(-1)?.conservative,
-    false,
-    '高覆盖率未收录官方版本通过 DOM 契约后必须自动升级为 conservative: false 全量翻译模式'
-  );
-});
-
 test('UsageStatsManager 持久化缓存校验拒绝任意 MODEL_PLACEHOLDER_M*，且 ledger worker 同步加载 live-ide-models.json', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'gb-cache-placeholder-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -800,4 +570,130 @@ test('P1-7 #2: resolveDynamicOrchestratorModel 动态提取最高 Gemini 主版�
     resolveDynamicOrchestratorModel('gemini-pro-orchestrator-quasar', 'Orchestrator (Quasar)'),
     'gemini-4-quasar'
   );
+});
+
+test('观测新鲜度与时间戳裁决：旧账号快照不得锁定基座展示名，live 优先于过期远端且严守 Zero-PII', (t) => {
+  t.after(() => {
+    clearObservedIdeModelsForTest();
+    resetAndRegisterRemoteModelMetadata({});
+  });
+  clearObservedIdeModelsForTest();
+  resetAndRegisterRemoteModelMetadata({});
+
+  // 1. 先注册较旧的 account_live / account_cloud，再注册较新的 live
+  registerObservedIdeModels([
+    {
+      modelId: 'gemini-4-neon-high',
+      displayName: 'Gemini 4 Neon (High)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M532',
+      maxTokens: 1_048_576,
+      sourceRank: OBSERVED_SOURCE_RANK.account_live,
+      observedAt: 1_797_047_507,
+    },
+  ]);
+  registerObservedIdeModels([
+    {
+      modelId: 'gemini-4-neon-high',
+      displayName: 'Gemini Neon (High)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M532',
+      sourceRank: OBSERVED_SOURCE_RANK.live,
+      observedAt: 1_797_748_478,
+    },
+  ]);
+  assert.equal(getEffectiveModelDisplayName('gemini-4-neon'), 'Gemini Neon');
+  assert.equal(resolveObservedModelByEnum(1532)?.displayName, 'Gemini Neon (High)');
+  assert.equal(resolveObservedModelByEnum(1532)?.maxTokens, 1_048_576, '更新展示名时不得丢失已知 maxTokens');
+
+  // 2. 反向顺序：较旧 account_cloud 不得覆盖较新 live
+  registerObservedIdeModels([
+    {
+      modelId: 'gemini-4-neon-high',
+      displayName: 'Gemini 4 Neon (Old)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M532',
+      sourceRank: OBSERVED_SOURCE_RANK.account_cloud,
+      observedAt: 1_795_740_967,
+    },
+  ]);
+  assert.equal(getEffectiveModelDisplayName('gemini-4-neon'), 'Gemini Neon');
+  assert.equal(resolveObservedModelByEnum(1532)?.displayName, 'Gemini Neon (High)');
+
+  // 3. 远端 updatedAt 旧于 live observedAt -> live 胜出；远端 updatedAt 新于 live observedAt -> 远端胜出
+  resetAndRegisterRemoteModelMetadata(
+    { models: { 'gemini-4-neon': { displayName: 'Gemini 4 Neon' } } },
+    { updatedAt: '2026-12-19T02:26:00Z' }
+  );
+  assert.equal(getEffectiveModelDisplayName('gemini-4-neon'), 'Gemini Neon');
+
+  resetAndRegisterRemoteModelMetadata(
+    { models: { 'gemini-4-neon': { displayName: 'Gemini Neon Override' } } },
+    { updatedAt: '2026-12-21T00:00:00Z' }
+  );
+  assert.equal(getEffectiveModelDisplayName('gemini-4-neon'), 'Gemini Neon Override');
+
+  // 4. 陈旧 account_cloud 不得覆盖内置 MODEL_NAMES
+  clearObservedIdeModelsForTest();
+  resetAndRegisterRemoteModelMetadata({});
+  registerObservedIdeModels([
+    {
+      modelId: 'gemini-4-carbon-high',
+      displayName: 'Gemini 4 Carbon (High)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M427',
+      sourceRank: OBSERVED_SOURCE_RANK.account_cloud,
+      observedAt: 1_795_740_967,
+    },
+  ]);
+  assert.equal(getEffectiveModelDisplayName('gemini-4-carbon'), 'Gemini Carbon');
+
+  // 5. Zero-PII：未知 live 代号不得泄露到受信任公开目录
+  registerObservedIdeModels([
+    {
+      modelId: 'gemini-5-secret-live-high',
+      displayName: 'Gemini Secret Live (High)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M991',
+      sourceRank: OBSERVED_SOURCE_RANK.live,
+      observedAt: 1_797_748_478,
+    },
+  ]);
+  assert.equal(getEffectiveModelDisplayName('gemini-5-secret-live'), 'Gemini Secret Live');
+  assert.equal(getTrustedPublicModelDisplayName('gemini-5-secret-live'), null);
+});
+
+test('getUsageModelDisplayName 与搜索匹配：主展示对齐官方名、保留白名单变体原样且剥离冗余思考档位后缀', (t) => {
+  t.after(() => {
+    clearObservedIdeModelsForTest();
+    resetAndRegisterRemoteModelMetadata({});
+  });
+  clearObservedIdeModelsForTest();
+  resetAndRegisterRemoteModelMetadata({});
+
+  assert.equal(getUsageModelDisplayName('gemini-4-neon'), 'Gemini Neon');
+  assert.equal(getUsageModelDisplayName('gemini-4-carbon'), 'Gemini Carbon');
+  assert.equal(getUsageModelDisplayName('gemini-4-hydrogen'), 'Gemini Hydrogen');
+  assert.equal(getUsageModelDisplayName('gemini-helium'), 'Gemini Helium');
+  assert.equal(getUsageModelDisplayName('gemini-4-argon'), 'Gemini Argon');
+  assert.equal(getUsageModelDisplayName('claude-opus-5-5-high'), 'Claude Opus 5.5');
+  assert.equal(getUsageModelDisplayName('claude-opus-4-6-thinking'), 'Claude Opus 4.6');
+  assert.equal(getUsageModelDisplayName('gemini-3.8-flash-n'), 'gemini-3.8-flash-n');
+  assert.equal(getUsageModelDisplayName('gemini-3.8-flash-exp-a'), 'gemini-3.8-flash-exp-a');
+  assert.equal(getUsageModelDisplayName('gemini-3.8-flash-tiered'), 'gemini-3.8-flash-tiered');
+  assert.equal(getUsageModelDisplayName('gemini-4-argon-trial'), 'gemini-4-argon-trial');
+  assert.equal(getUsageModelDisplayName('some-unknown-model'), 'some-unknown-model');
+
+  registerObservedIdeModels([
+    {
+      modelId: 'gemini-4-neon-high',
+      displayName: 'Gemini Neon (High)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M532',
+      sourceRank: OBSERVED_SOURCE_RANK.live,
+      observedAt: 1_797_748_478,
+    },
+  ]);
+  assert.equal(getUsageModelDisplayName('gemini-4-neon-high'), 'Gemini Neon');
+
+  const matchDisplay = createModelQueryMatcher('Gemini Neon');
+  assert.equal(matchDisplay('gemini-4-neon', 'high'), true);
+  assert.equal(matchDisplay('gemini-4-carbon', 'high'), false);
+
+  const matchId = createModelQueryMatcher('gemini-4-neon');
+  assert.equal(matchId('gemini-4-neon', 'high'), true);
 });

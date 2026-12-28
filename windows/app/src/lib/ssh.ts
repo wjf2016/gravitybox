@@ -16,6 +16,7 @@ export interface NormalizedSshEnv {
   matchedLocalAccountId?: string;
   lastError: string;
   quotaLastUpdated: number;
+  quotaFreshness?: string;
   lastUsageSyncedAt: number;
   focused: boolean;
   raw: EnvironmentNode;
@@ -35,18 +36,29 @@ export function normalizeSshState(env: EnvironmentNode): SshHostState {
 }
 
 export function cleanSshHostLabel(raw: string | undefined, fallback: string): string {
-  const cleaned = String(raw ?? '')
-    .trim()
-    .replace(/^(?:ssh\s*(?:[:·]|-\s)\s*|host:\s*)+/i, '')
+  let result = String(raw ?? '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
-  return cleaned || fallback;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const withoutSuffix = result.replace(/(?:\s*(?:（离线）|\(离线\)|\(Offline\)))+$/i, '').trim();
+    if (withoutSuffix !== result) {
+      result = withoutSuffix;
+      changed = true;
+    }
+    const withoutPrefix = result.replace(/^(?:ssh\s*(?:[:·]|-\s)\s*|host:\s*)+/i, '').trim();
+    if (withoutPrefix !== result) {
+      result = withoutPrefix;
+      changed = true;
+    }
+  }
+  if (!result || result.toLowerCase() === 'ssh') return fallback;
+  return result;
 }
 
 const maskedSshIndexByKey = new Map<string, number>();
-
-export function resetMaskedSshHostRegistry(): void {
-  maskedSshIndexByKey.clear();
-}
 
 export function getStableMaskedSshHostIndex(envId: string | undefined, rawHost: string | undefined): number {
   const cleanId = String(envId ?? '').trim().toLowerCase();
@@ -126,6 +138,7 @@ export function normalizeSshEnvironment(
   const lastUsageSyncedAt = toEpochMs(
     env.lastUsageSyncedAt ?? rec.last_synced_at ?? rec.lastSyncedAt,
   );
+  const quotaFreshness = String(rec.quotaFreshness ?? quotaObj?.quotaFreshness ?? '').trim() || undefined;
   const flattenedRaw: EnvironmentNode = quotaObj ? { ...quotaObj, ...env } : env;
 
   return {
@@ -147,6 +160,7 @@ export function normalizeSshEnvironment(
       String(env.matchedLocalAccountId ?? rec.matched_local_account_id ?? '').trim() || undefined,
     lastError: String(env.lastError ?? rec.last_error ?? '').trim(),
     quotaLastUpdated,
+    quotaFreshness,
     lastUsageSyncedAt,
     focused: env.focused === true,
     raw: flattenedRaw,
@@ -166,6 +180,44 @@ export function sshStateSortOrder(state: SshHostState): number {
   }
 }
 
+export function isReachableSshState(state: SshHostState): boolean {
+  return state === 'online' || state === 'auth_expired';
+}
+
+export function normalizeAndSortSshHosts(
+  environments: ReadonlyArray<EnvironmentNode>,
+  remoteFallback: string,
+  options?: { masked?: boolean; locale?: ResolvedLocale },
+): NormalizedSshEnv[] {
+  return environments
+    .map((env) => normalizeSshEnvironment(env, remoteFallback, options))
+    .sort((a, b) => sshStateSortOrder(b.state) - sshStateSortOrder(a.state) || a.hostLabel.localeCompare(b.hostLabel));
+}
+
+export function partitionSshHostsByAccount(
+  hosts: ReadonlyArray<NormalizedSshEnv>,
+  accounts: ReadonlyArray<AccountRecord>,
+): { sshByLocalId: Map<string, NormalizedSshEnv[]>; unmanagedSshHosts: NormalizedSshEnv[] } {
+  const sshByLocalId = new Map<string, NormalizedSshEnv[]>();
+  const unmanagedSshHosts: NormalizedSshEnv[] = [];
+  for (const host of hosts) {
+    const hostEmailLower = host.email ? host.email.toLowerCase() : '';
+    const local = accounts.find(
+      (a) =>
+        (host.matchedLocalAccountId && a.id === host.matchedLocalAccountId) ||
+        (hostEmailLower !== '' && a.email.toLowerCase() === hostEmailLower),
+    );
+    if (local) {
+      const list = sshByLocalId.get(local.id) ?? [];
+      list.push(host);
+      sshByLocalId.set(local.id, list);
+    } else {
+      unmanagedSshHosts.push(host);
+    }
+  }
+  return { sshByLocalId, unmanagedSshHosts };
+}
+
 export function sshStatePillClass(state: SshHostState): string {
   switch (state) {
     case 'online':
@@ -182,22 +234,7 @@ export function sshStateI18nKey(state: SshHostState): string {
   return `ssh.picker.state.${state}`;
 }
 
-/**
- * Redact credentials from a proxy URL before rendering in UI text or diagnostics.
- * Example: http://user:pass@127.0.0.1:7890 -> http://***@127.0.0.1:7890
- */
-export function redactProxyUrl(raw: string | null | undefined): string {
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed) return '';
-  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed);
-  const schemePrefix = schemeMatch ? `${schemeMatch[1].toLowerCase()}://` : '';
-  const rest = schemeMatch ? trimmed.slice(schemeMatch[0].length) : trimmed;
-  const slashIdx = rest.search(/[/?#]/);
-  const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
-  const atIdx = authority.lastIndexOf('@');
-  if (atIdx < 0) return `${schemePrefix}${authority}`;
-  return `${schemePrefix}***@${authority.slice(atIdx + 1)}`;
-}
+export { redactProxyUrl } from './proxy-url';
 
 const REMOTE_FUSION_QUOTA_KEYS = [
   'quota',
@@ -247,6 +284,18 @@ export function fuseAccountWithSshHosts(
     ? { ...acc, standbyRefreshStatus: undefined }
     : { ...acc };
 
+  const activeRemoteIds = matchedHosts
+    .filter((h) => h.state === 'online' || h.state === 'auth_expired' || h.state === 'offline_recent')
+    .map((h) => h.id)
+    .filter(Boolean);
+  if (activeRemoteIds.length > 0) {
+    const mergedIds = Array.isArray(acc.activeRemoteEnvIds) ? [...acc.activeRemoteEnvIds] : [];
+    for (const envId of activeRemoteIds) {
+      if (!mergedIds.includes(envId)) mergedIds.push(envId);
+    }
+    fused.activeRemoteEnvIds = mergedIds;
+  }
+
   if (bestHost && (bestHost.quotaLastUpdated > localTsMs || localTsMs <= 0)) {
     const remoteRaw = bestHost.raw as Record<string, unknown>;
     const fusedRec = fused as Record<string, unknown>;
@@ -266,6 +315,10 @@ export function fuseAccountWithSshHosts(
       fused.subscription_tier = bestHost.tier;
     }
     fused.quotaSourceEnvironmentId = bestHost.id;
+    fused.quotaFreshness =
+      bestHost.quotaFreshness && bestHost.quotaFreshness !== 'unknown'
+        ? bestHost.quotaFreshness
+        : 'fresh';
     delete fused.quota_refresh_error;
     delete fusedRec.quotaRefreshError;
     delete fused.stale_groups;
@@ -288,6 +341,9 @@ export function fuseAccountWithSshHosts(
       null;
   } else if (bestHost && bestHost.quotaLastUpdated > 0 && bestHost.quotaLastUpdated === localTsMs) {
     quotaFromHost = bestHost.hostLabel;
+    if (!sourceEnvId) {
+      fused.quotaSourceEnvironmentId = bestHost.id;
+    }
   }
 
   return { fused, quotaFromHost, hasOnlineHost };

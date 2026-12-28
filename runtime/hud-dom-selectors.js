@@ -78,11 +78,12 @@ export const ANTIGRAVITY_DOM_SELECTORS = Object.freeze({
     editableControl: '[contenteditable="true"], textarea, input',
     toolbarButtons: '.surface-composer button, [data-testid="agent-input-box"] button',
     attachmentChipBoundary:
-      '[data-testid*="attachment"], [data-testid*="file-chip"], [data-testid*="context-chip"]',
+      '[data-testid*="attachment"], [data-testid*="file-chip"], [data-testid*="context-chip"], [data-testid="attached-context-pill"], [data-testid*="mention-chip"], [data-testid="entity-pill"], [data-testid="user-message-document-chip"], [data-testid="comment-pill"], .chat-mention-chip',
     popupOverlayBoundary: '[role="menu"], [role="listbox"], [role="dialog"], [data-select-popup]',
   }),
   model: Object.freeze({
     triggerTestId: '[data-testid="model-selector-trigger"]',
+    triggerLabel: '[data-testid="model-selector-trigger-label"]',
     triggerClass: '.model-selector',
     triggerFallbackButton:
       'button[data-context-window], button[data-model-id], button[aria-label*="Select model"], button[aria-label*="选择模型"]',
@@ -101,7 +102,7 @@ export const ANTIGRAVITY_DOM_SELECTORS = Object.freeze({
     runningStepsNodes:
       '[data-testid="running-subagent-steps-toggle"], [data-testid="running-subagent-browser-steps"]',
     openSubagentRefs:
-      '[aria-label^="Open Subagent:"], [aria-label^="打开子智能体："], [aria-label^="打开子智能体:"], [aria-label^="打开子代理："], [aria-label^="打开子代理:"]',
+      '[aria-label^="Open Subagent:"], [aria-label^="打开子智能体："], [aria-label^="打开子智能体:"], [aria-label^="打开子代理："], [aria-label^="打开子代理:"], [aria-label^="打开代理："], [aria-label^="打开代理:"]',
     permissionSource: '[data-testid="subagent-permission-source"]',
     refOwner: '[data-testid="browser-subagent-row"], [id^="subagentView-"]',
     toolCallCards:
@@ -120,7 +121,7 @@ export const ANTIGRAVITY_DOM_SELECTORS = Object.freeze({
     nestedNonForegroundCards:
       '[data-testid*="subagent-card"], [data-testid="browser-subagent-row"], [data-testid="tool-call"], [data-testid="tool-invocation"], [data-testid="running-items-card"], [data-testid="idle-status-text"]',
     embeddedNonForegroundCards:
-      '[aria-label^="Open Subagent:"], [aria-label^="打开子智能体："], [aria-label^="打开子智能体:"], [aria-label^="打开子代理："], [aria-label^="打开子代理:"], [data-testid*="subagent-card"], [data-testid="browser-subagent-row"], [data-testid="running-items-card"], [data-testid="idle-status-text"]',
+      '[aria-label^="Open Subagent:"], [aria-label^="打开子智能体："], [aria-label^="打开子智能体:"], [aria-label^="打开子代理："], [aria-label^="打开子代理:"], [aria-label^="打开代理："], [aria-label^="打开代理:"], [data-testid*="subagent-card"], [data-testid="browser-subagent-row"], [data-testid="running-items-card"], [data-testid="idle-status-text"]',
     ephemeralToolStatus: '[data-testid="ephemeral-tool-status"]',
     statusLoadingSpinner: '[data-testid="status-loading-spinner"]',
     shimmerText: '.animate-shimmer-text',
@@ -183,23 +184,52 @@ export function isSubpaneVisibleInDom(subpane) {
   return true;
 }
 
-export function isNodeVisibleInDom(el, stopAt = null) {
+export function isNodeVisibleInDom(el, stopAt = null, visibilityCache = null) {
   if (!el) return false;
+  if (visibilityCache && visibilityCache.has(el)) {
+    return Boolean(visibilityCache.get(el));
+  }
   const win = typeof window !== 'undefined' ? window : globalThis.window;
+  const visited = visibilityCache ? [] : null;
   let cursor = el;
   let depth = 0;
+  let visible = true;
   while (cursor && cursor !== stopAt && depth++ < 8) {
-    if (cursor.hasAttribute?.('hidden')) return false;
-    if (cursor.style?.display === 'none' || cursor.style?.visibility === 'hidden') return false;
+    if (visibilityCache && visibilityCache.has(cursor)) {
+      visible = Boolean(visibilityCache.get(cursor));
+      break;
+    }
+    if (visited) visited.push(cursor);
+    if (cursor.hasAttribute?.('hidden')) {
+      visible = false;
+      break;
+    }
+    if (cursor.style?.display === 'none' || cursor.style?.visibility === 'hidden') {
+      visible = false;
+      break;
+    }
     if (win && typeof win.getComputedStyle === 'function') {
       try {
         const cs = win.getComputedStyle(cursor);
-        if (cs?.display === 'none' || cs?.visibility === 'hidden') return false;
+        if (cs?.display === 'none' || cs?.visibility === 'hidden') {
+          visible = false;
+          break;
+        }
       } catch {}
     }
     cursor = cursor.parentElement || null;
   }
-  return true;
+  if (visited && visibilityCache) {
+    // Only cache when we walked to a definitive hidden node or reached stopAt/root (depth < 8).
+    if (!visible) {
+      for (const n of visited) visibilityCache.set(n, false);
+    } else if (!cursor || cursor === stopAt || visibilityCache.has(cursor)) {
+      for (const n of visited) visibilityCache.set(n, true);
+    } else {
+      visibilityCache.set(el, true);
+    }
+  }
+  return visible;
 }
 
 export function findVisibleOrFirstInDom(root, selector) {

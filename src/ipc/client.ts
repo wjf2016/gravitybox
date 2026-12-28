@@ -1,5 +1,4 @@
 import { createConnection } from 'node:net';
-import { StringDecoder } from 'node:string_decoder';
 import { resolve } from 'node:path';
 import { bt } from '../i18n.js';
 import {
@@ -24,14 +23,13 @@ export function sendIpcRequestToEndpoint(
   endpoint: string,
   requestPayload: Record<string, unknown>,
   timeoutMs: number
-): Promise<any> {
+): Promise<unknown> {
   return new Promise((resolveReply, reject) => {
     const client = createConnection(endpoint);
-    let buffer = '';
+    const chunks: Buffer[] = [];
     let received = 0;
     let settled = false;
-    const decoder = new StringDecoder('utf8');
-    const finishResolve = (value: any) => {
+    const finishResolve = (value: unknown) => {
       if (!settled) {
         settled = true;
         resolveReply(value);
@@ -48,29 +46,36 @@ export function sendIpcRequestToEndpoint(
       finishReject(new Error(bt('main.request_timeout')));
     });
     client.on('connect', () => client.write(JSON.stringify(requestPayload) + '\n'));
-    client.on('data', bytes => {
-      // CLI 必须与 socket 服务端一样按 UTF-8 流解码：多字节中文可能跨 chunk 边界，
-      // 逐 chunk toString() 会产生 U+FFFD 并损坏 coverage_report/dictionary_export 的 JSON。
+    client.on('data', rawBytes => {
+      // UTF-8 guarantees 0x0a ('\n') never appears inside multi-byte continuation bytes,
+      // so scanning per chunk avoids O(N^2) string flattening while staying UTF-8 safe.
+      const bytes = typeof rawBytes === 'string' ? Buffer.from(rawBytes, 'utf8') : rawBytes;
       received += bytes.length;
       if (received > 4_000_000) {
+        chunks.length = 0;
         client.destroy();
         finishReject(new Error(bt('main.response_too_large')));
         return;
       }
-      buffer += decoder.write(bytes);
-      if (buffer.includes('\n')) {
-        client.end();
-        try {
-          finishResolve(JSON.parse(buffer.split('\n')[0]!));
-        } catch {
-          finishReject(new Error(bt('main.response_invalid_format')));
-        }
+      const nlIndex = bytes.indexOf(0x0a);
+      if (nlIndex === -1) {
+        chunks.push(bytes);
+        return;
+      }
+      if (nlIndex > 0) chunks.push(bytes.subarray(0, nlIndex));
+      const line = Buffer.concat(chunks).toString('utf8');
+      chunks.length = 0;
+      client.end();
+      try {
+        finishResolve(JSON.parse(line));
+      } catch {
+        finishReject(new Error(bt('main.response_invalid_format')));
       }
     });
     client.on('end', () => {
-      buffer += decoder.end();
       if (!settled) {
-        const line = buffer.trim();
+        const line = Buffer.concat(chunks).toString('utf8').trim();
+        chunks.length = 0;
         if (line) {
           try {
             finishResolve(JSON.parse(line));
@@ -89,7 +94,7 @@ export function sendIpcRequestToEndpoint(
   });
 }
 
-export async function request(command: string, deps: IpcClientRequestDeps = {}): Promise<any> {
+export async function request(command: string, deps: IpcClientRequestDeps = {}): Promise<unknown> {
   const argv = process.argv.slice(2);
   const targetStateDir = resolve(deps.stateDir ?? cliOption(argv, '--state-dir', defaultGravityBoxStateDir()));
   const platform = deps.platform ?? process.platform;

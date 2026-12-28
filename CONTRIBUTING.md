@@ -1,176 +1,71 @@
 # Contributing Guide
 
-Thank you for your interest in contributing to **GravityBox**!
+Thank you for contributing to **GravityBox**! macOS native (`native/`) is the primary line, paired with a co-located, community-supported Windows x64 client isolated under `src/platform/` and `windows/`. External contributors are credited in `CHANGELOG.md` and release notes.
 
-GravityBox is centered on a native macOS experience (`native/`), with a co-located, community-supported Windows x64 client isolated under `src/platform/` and `windows/`. Whether you are reporting bugs, suggesting improvements, refining localization assets, or contributing macOS or Windows code, we welcome your participation and acknowledge external contributors in `CHANGELOG.md` and release notes.
+Participation is governed by our [Code of Conduct](./CODE_OF_CONDUCT.md). **Never** report security or privacy vulnerabilities via public issues—use [SECURITY.md](./SECURITY.md).
 
-By participating in this project, you agree to abide by our [Code of Conduct](./CODE_OF_CONDUCT.md). If you discover a security or privacy vulnerability, **do not** open a public issue—please report it privately following our [Security Policy](./SECURITY.md).
+## 1. Requirements & Quick Start
 
----
-
-## Table of Contents
-
-1. [Development Requirements](#1-development-requirements)
-2. [Quick Start](#2-quick-start)
-3. [Core Engineering Principles](#3-core-engineering-principles)
-4. [Testing & Verification Gates](#4-testing--verification-gates)
-5. [Branching & Commit Conventions](#5-branching--commit-conventions)
-6. [Pull Request Workflow](#6-pull-request-workflow)
-7. [Maintenance & Release Process](#7-maintenance--release-process)
-
----
-
-## 1. Development Requirements
-
-- **OS**: macOS 14 (Sonoma) or later. Both Apple Silicon (`arm64`) and Intel (`x86_64`) can build from source locally (official prebuilt macOS releases target Apple Silicon). Windows client development requires Windows 10/11 x64.
-- **Node.js**: `>=22.15.0 <23` (managed via `nvm` or `fnm` recommended). On macOS, use a Node.js binary matching your build architecture.
-- **Swift / Xcode CLI Tools** (macOS): System `swiftc` via Xcode Command Line Tools.
-- **Rust / Tauri 2 / NSIS** (Windows, optional): `cargo`/`rustc`, WebView2, and MSVC Build Tools (NSIS is required only for building `-setup.exe`).
-- **Test Browser** (required for full macOS `verify` / `package:mac`): Installed **Google Chrome** (`/Applications/Google Chrome.app`), or run `node tools/setup-test-browser.mjs` to download the pinned Chrome Headless Shell (can also be overridden via `CHROME_BIN`).
-
-Run the built-in environment check to verify your setup:
+- **OS**: macOS 14+ (`arm64` official prebuilt; `x86_64` local source build) or Windows 10/11 x64.
+- **Toolchains**: Node.js `>=22.15.0 <23` (arch-matched on macOS); Xcode CLI Tools (`swiftc`) on macOS; Rust (`cargo`/`rustc`), WebView2, MSVC Build Tools (plus NSIS for `-setup.exe`) on Windows.
+- **Test Browser** (for `test:browser` / `gate`): Google Chrome (`/Applications/Google Chrome.app`), or run `node tools/setup-test-browser.mjs` (or set `CHROME_BIN`).
 
 ```bash
-npm run doctor
-```
-
----
-
-## 2. Quick Start
-
-```bash
-# 1. Clone the repository
-git clone https://github.com/Enzoo404/gravitybox.git
-cd gravitybox
-
-# 2. Install dependencies and initialize local dev environment
+git clone https://github.com/Enzoo404/gravitybox.git && cd gravitybox
 npm ci
-npm run setup:dev
+npm run doctor          # Verify local toolchain
+npm run setup:dev       # Enable .githooks (pre-commit: gate commit; pre-push: gate push / release)
 
-# 3. Build TypeScript and run unit/integration tests
-npm test
-
-# 4. Run the full release gate (browser regression, Swift -O check, and coverage gates)
-npm run verify
+# Fast daily loop (macOS sandboxed incremental app & unified gate)
+npm run dev:mac         # Flags: -- --watch | -- --live | -- --build-only
+npm run gate -- push    # Change-aware parallel gate (AST impacted tests + incremental Swift; pass --all for full fast)
+npm run gate -- --fix   # Auto-format new TS/JS + changed Rust, tighten ratchets, prune stale cache
 ```
 
----
+## 2. Core Engineering Boundaries
 
-## 3. Core Engineering Principles
+1. **Zero Telemetry & Opt-In Outbound Only**: No analytics or unsolicited traffic. Only default-off, read-only outbound syncs are allowed (GitHub Releases and model pricing—never download/run remote code). Cloud quota polling is permanently retired; no `cloudcode-pa`, ACP bridges, or CLI `-p` keep-alive. **Manual Only** quota mode performs zero background polling.
+2. **Credential Isolation & Atomic Rollback**: Restrict local credentials/temp files to current user (`0600` on macOS; Windows Credential Manager scoped to official login sync). Redact archived switch histories; account deletion scrubs matching recovery snapshots and legacy `accounts-removed/` records. Never hard-delete user files—use 4-phase atomic rollback and OS Trash / Recycle Bin (`IFileOperation`).
+3. **Copyright Isolation & Zero-Patch Attachment**: Never commit upstream binaries (`vendor/`, `app.asar`). Runtime HUD/UI attach strictly via `127.0.0.1` CDP isolated worlds—never patch, unpack, or re-sign official Antigravity bundles.
+4. **Process Safety & Zero External `ssh`**: Never force-kill Antigravity in the background; refuse cache cleanup on `unknown` state. SSH remote support uses loopback CDP + same-origin RPC only—never spawn external `ssh`.
+5. **Cross-Platform Co-Location**: Keep shared abstractions in `src/platform/` and Windows code strictly in `windows/` (zero intrusion into `native/`, `runtime/`, `assets/`; excluded from macOS `sourceDigest`). No third desktop stack; split large cross-platform PRs into focused stages.
 
-Please uphold these security and architectural boundaries in all contributions:
+## 3. Testing, Hooks & Commands
 
-1. **Privacy & Low-Risk Safeguards**:
-   - Never add telemetry, analytics, or unsolicited outbound requests. Only opt-in, default-off read-only outbound syncs are permitted (GitHub Releases update checks, remote model pricing sync, and pure-data dictionary/fingerprint sync; never download or execute remote code).
-   - Direct cloud quota polling (`src/account-cloud.ts`) is permanently retired. Do not add cloud quota API polling, external ACP bridges, or CLI `-p` keep-alive scripts. **Manual Only** quota mode must perform zero background polling.
-   - Local account credentials and atomic temporary files must remain restricted to the current user (`0600` on macOS). Keychain and Windows Credential Manager access is scoped strictly to official login-state synchronization. Archived switch histories must redact sensitive tokens, and account deletion must scrub matching recovery snapshots and legacy `accounts-removed/` records.
-2. **Non-Destructive Cleanup & Atomic Transactions**:
-   - Cache maintenance and account switching must never permanently hard-delete user files. Use the 4-phase atomic rollback engine and OS Trash / Recycle Bin (`IFileOperation` on Windows) with undo snapshots.
-3. **Upstream Copyright Isolation**:
-   - Never commit official or third-party binaries (such as upstream `vendor/` bundles or `app.asar` files) to Git.
-   - Extracted UI string metadata lives in `ui-strings/`, verified against official release SHA-256 fingerprints and layered localization dictionaries in `dict/`.
-4. **Zero-Patch Runtime Attachment**:
-   - Runtime HUD and UI enhancements operate strictly via loopback (`127.0.0.1`) CDP isolated worlds and DOM observers. Never modify, unpack, or re-sign the official Antigravity application bundle.
-5. **Process Safety & Zero External `ssh`**:
-   - Never force-kill Antigravity in the background; guide the user through graceful relaunch instead. Refuse cache cleanup when process state is `unknown`.
-   - SSH remote window support operates exclusively through loopback CDP and same-origin RPC—never spawn external `ssh` processes.
-6. **Cross-Platform Co-Location Boundaries**:
-   - macOS native (`native/`) remains the primary line. Platform abstractions belong in `src/platform/`, and Windows-specific code stays strictly inside `windows/`, with zero intrusion into `native/`, `runtime/`, `dict/`, `ui-strings/`, or `assets/`.
-   - Windows release manifests and CI pipelines must stay decoupled from macOS `sourceDigest` and macOS release gates. Break large cross-platform changes into focused, reviewable PRs (backend abstraction → helper security boundary → desktop client & CI) without introducing a third desktop stack.
+| Command | Scope |
+| :--- | :--- |
+| `npm run gate -- commit` | Staged pre-commit gate (`<0.5s`: privacy + Biome lint/new-file format + staged JSON syntax) |
+| `npm run gate -- push` | Change-aware parallel DAG gate (`tools/gate/scope.mjs` AST dependency graph + incremental Swift + Rust/frontend checks) |
+| `npm run gate` (`pr`) | Full PR gate with `.cache/gate/` content-addressed cache: privacy v2 (high-entropy), Biome, arch-ratchet v2, three-stack IPC & security invariants, workflow & dependency audits, docs/contracts, LPT unit tests, SQLite persistence migration, core coverage ratchet, headless browser E2E, poster visual audit, incremental native Swift tests |
+| `npm run gate -- release` | Zero-cache (`--no-cache`) full release gate + Swift `-O -whole-module-optimization` + strict consistency check + `.cache/gate/verified-release.json` stamp (single version via `--target-app-version <x.y.z>`) |
+| `npm run gate -- --explain` / `--fix` / `--failed-first` / `--sarif` | Dry-run DAG & cache preview / auto-fix formats & ratchets / prioritize last-failed suites / export SARIF 2.1.0 |
+| `npm run dev:mac` | Incremental `-Onone` `.cache/GravityBox-dev.app` (symlinks `dist/`/`assets/`, sandbox `.cache/dev-mac-state`) |
+| `npm run lint` / `format` | Biome static lint (correctness, security, React 19 hooks) & formatting |
+| `npm run test:unit` / `test:fast` / `test:native` | Full unit+native, non-native fast, or lightweight native tests (historical-timing LPT-scheduled in `tools/run-tests.mjs`) |
+| `npm run test:native-ui` | 6 parallel AppKit UI suites (`test/native-ui/*.swift`); single suite via `GRAVITYBOX_UI_SUITE=<core\|accounts\|ssh-usage\|ssh-privacy\|usage-quota\|insights-annual>` |
+| `npm run test:browser` | 3-way parallel headless Chromium CDP regression (`node tools/setup-test-browser.mjs` pins `mac-arm64`/`mac-x64`/`linux64` with archive+binary SHA-256; filter via `--suite <core\|hud\|themes>` or `--filter <name>`) |
+| `npm run audit:poster` | Headless Chrome audit for Orbit annual posters (fails on G1/G2 empty regions or G3 text overlaps; integrated into `browser-e2e` CI) |
+| `node tools/check-docs.mjs --source-only` | Doc sync, audience isolation (`README.md` EN-only), and cross-platform manifest version check |
+| `npm run screenshots` | Regenerate 2x Retina assets (`screenshots:mac` 44 / `screenshots:win` 44 / `screenshots:hud` 20); `test:native-ui` only writes PNGs with `GRAVITYBOX_CAPTURE_SCREENSHOTS=1` |
+| `npm run package:mac` / `smoke:mac` / `package:mac:full` | Build `.app`/`.dmg`, run artifact forensics (`tools/gate/artifact-forensics.mjs`), and verify hash, signature, bundled Node 22, and UDS IPC loop |
+| `npm run test:win` / `package:win` / `smoke:win` | Windows backend+Rust tests (`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings`), `.zip`/`-setup.exe`, and Named Pipe IPC smoke test |
+| `npm run release:bump -- <X.Y.Z> [--seal] [--dry-run]` | Atomically sync all dual-platform manifests & own Rust crates (untouched third-party `Cargo.lock`) |
+| `npm run clean:artifacts` | Preview cleanable local build/DMG/Rust caches (pass `-- --apply` to delete) |
 
----
+**Git Hooks & CI**: `.githooks/pre-commit` runs `gate commit`; `pre-push` runs `gate push` on topic branches and `gate release` on `main`/`release/*`/tags. Both `.github/workflows/ci.yml` and `.github/workflows/ci-windows.yml` share the single routing source of truth `tools/gate/scope.mjs --ci`, running static/security/SARIF gates, unit tests, `browser-e2e` (+ `poster-audit`), `native-swift` (+ core coverage ratchet), and Windows `fmt`/`clippy -D warnings`/Tauri checks. Weekly security & dependency audits run via `.github/workflows/security-audit.yml`; `release.yml` attests SLSA Build Provenance for macOS DMG and Windows ZIP/EXE artifacts.
 
-## 4. Testing & Verification Gates
+## 4. Branching, Commits & PR Workflow
 
-Run the relevant test suites locally before opening a pull request:
+- **Trunk-Based**: `main` is the sole releasable branch (`CI Gate` required). Use short-lived topic branches (`feat/`, `fix/`, `docs/`, `chore/`); unfinished work stays off `main`. CI triggers on PRs and `main`/`release/**` pushes (open a draft PR for early CI). Cut releases from `main`; create temporary `release/x.y.x` only to patch older releases while `main` has unreleased commits.
+- **Conventional Commits**: `feat(scope): ...`, `fix(scope): ...`, `style(native-ui): ...`, `refactor(scope): ...`, `test(scope): ...`, `docs(scope): ...`.
+- **PR Steps**: Fork (or branch from `main`) → implement with tests → run `npm run gate -- push` (or `npm run gate -- pr` for runtime, native, or release changes; `npm run test:win` on Windows for `src/platform/` or `windows/`) → open PR against `Enzoo404/gravitybox:main`.
 
-### Unit & Integration Tests
+## 5. Maintenance & Release Process
 
-```bash
-npm run test:unit
-```
+Test dev builds under a separate macOS user account—renaming `.app` does not isolate production accounts, Keychain, or app data.
 
-Covers concurrent account transactions, 5-hour/weekly quota fusion, Protobuf/SQLite decoding, usage & cost calculations, and lightweight native behavior checks. Use `npm run test:fast` to run non-native tests only, or `npm run test:native` for lightweight native tests only (partial runs do not emit a release verification stamp).
-
-Contract tests are consolidated by domain under `*-contracts.test.mjs` with isolated scopes, clocks, and filesystem fixtures. Full synthetic native UI fixtures (`npm run test:native-ui`) are excluded from default CI and release gates; run them on demand when changing native UI, and always validate real appearance and interaction manually on an installed build.
-
-### Headless Browser Regression
-
-```bash
-node tools/setup-test-browser.mjs
-npm run test:browser
-```
-
-Launches headless Chromium via CDP to verify runtime injection, Shadow DOM traversal, live toggling, HUD rendering, and protected-element guards.
-
-macOS dev and CI environments use an architecture-matched pinned Chrome Headless Shell (`mac-arm64` or `mac-x64`) cached under `.cache/` with archive and binary SHA-256 verification (maintained in `tools/setup-test-browser.mjs`). You may override the binary with `CHROME_BIN`; test browsers are never bundled into the application.
-
-### Full Release Gate
-
-```bash
-npm run verify
-```
-
-Runs privacy checks (`npm run check:privacy`), orphan build cleanup, TypeScript compilation, runtime bundling, pricing-asset validation, unit/integration & native tests, headless browser regression (`npm run test:browser`), optimized Swift compilation (`-O`), and dictionary coverage gates across all supported Antigravity versions.
-
-Additional commands:
-
-- `npm run verify:strict` — strict release gate
-- `npm run audit:poster` — render annual posters with headless Chrome and fail on empty layout bands above `96px` (after `npm run build`)
-- `node tools/check-docs.mjs --source-only` — verify documentation and cross-platform manifest version consistency
-- `node tools/verify.mjs --target-app-version <x.y.z>` — targeted verification for a single Antigravity version
-- `npm run package:mac` / `npm run smoke:mac` / `npm run package:mac:full` — build `.app`/`.dmg` and verify DMG hash, bundle layout/signature, bundled Node 22, and UDS IPC loop
-
-### Windows x64 Testing & Packaging
-
-```bash
-npm run test:win        # Build backend and run fast tests + Win32 helper & Tauri Rust tests
-npm run package:win     # Build self-contained Windows .zip (pass --installer for user-level NSIS .exe)
-npm run smoke:win       # Smoke-test packaged Windows bundle/installer and Named Pipe IPC loop
-```
-
-Windows CI and packaging run independently in `.github/workflows/ci-windows.yml` and `.github/workflows/package-windows.yml` (`windows-latest`), without blocking day-to-day macOS PRs or draft DMG builds. Public dual-platform releases require green CI on both platforms for the same commit plus Windows installer smoke tests (see Section 7).
-
----
-
-## 5. Branching & Commit Conventions
-
-Development uses `main` with short-lived topic branches. Push changes after local verification, open a PR, and merge once checks pass.
-
-- `main` is the only long-lived branch and must stay releasable. Name topic branches `feat/…`, `fix/…`, `docs/…`, or `chore/…`, and keep them short-lived; unfinished work stays on its own branch until it is ready.
-- CI runs on every PR targeting `main` and again on `main` after merge. Pushes to topic branches do not trigger CI, so open a PR early (a draft PR is fine) to get feedback. The `CI Gate` check must pass before merging.
-- Releases are cut from `main`: bump the version and seal `CHANGELOG.md` in a dedicated PR, then tag `vX.Y.Z` on the merged commit. A temporary `release/x.y.x` branch is only needed to patch an older release while `main` holds unreleased work.
-
-We follow [Conventional Commits](https://www.conventionalcommits.org/):
-
-- `feat(scope): describe new feature`
-- `fix(scope): describe bug fix`
-- `style(native-ui): UI layout or visual polish`
-- `refactor(scope): code refactoring or architecture adjustment`
-- `test(scope): add or update tests`
-- `docs(scope): documentation updates`
-
----
-
-## 6. Pull Request Workflow
-
-1. Fork the repository to your GitHub account (maintainers may use topic branches directly).
-2. Create a branch from `main` (e.g., `feat/your-feature-name`).
-3. Implement your changes with matching unit, integration, or browser tests.
-4. Run `npm test` (and `npm run verify` for runtime, dictionary, native, or release-impacting changes; `npm run test:win` on Windows for `src/platform/` or `windows/` changes).
-5. Push your branch and open a Pull Request against `Enzoo404/gravitybox:main`.
-6. Maintainers will review and merge once CI passes.
-
----
-
-## 7. Maintenance & Release Process
-
-Test development builds under a separate macOS user account. Renaming the `.app` bundle alone does not isolate production accounts, Keychain entries, or app data—never overwrite your daily production installation with an unverified build.
-
-1. **Version Bump & Pre-Release Checks**: Update all versioned manifests in sync (`package.json`, `package-lock.json`, `windows/app/package.json`, `windows/app/package-lock.json`, `windows/app/src-tauri/tauri.conf.json`, `windows/app/src-tauri/Cargo.toml`, `windows/win-helper/Cargo.toml`, matching `Cargo.lock`, `CHANGELOG.md`, `PROJECT.md`, `SECURITY.md`, `AGENTS.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml`), and verify with `node tools/check-docs.mjs --source-only` and `npm run check:privacy`. (`README.md` and `README_ZH.md` are intentionally decoupled from GravityBox version numbers via `releases/latest` links.) Credit all external contributors whose PRs or issue reports drove changes in `CHANGELOG.md` and release notes. Confirm both `ci.yml` and `ci-windows.yml` pass on `main` before tagging.
-2. **Tag & Dual-Platform Draft Packaging**: Push an annotated tag `vX.Y.Z` to trigger **Release** (`release.yml`), which validates the commit, builds the macOS DMG, runs `smoke-test-mac-package.mjs`, and creates a **draft Release** (never auto-published; existing releases/drafts are never overwritten). In parallel, dispatch **Package Windows (Artifact Only)** (`package-windows.yml`) against the same `vX.Y.Z` tag (`include_installer=true`, `run_smoke_test=true`). Numeric stable versions only (`minor` and `patch` ≤ 99).
-3. **Attach Windows Artifacts & Verify Draft**: Download the `gravitybox-windows-x64` artifact, verify checksums locally, and upload the 5 Windows files (`.zip`, `.zip.sha256`, `-setup.exe`, `-setup.exe.sha256`, and `release-manifest-win.json` with `installerSmokePassed: true`) to the draft Release without `--clobber` (8 total attachments). Validate the complete draft via `tools/release-control.mjs` and write the bilingual draft Release Notes.
-4. **Manual Acceptance & Publish**: Download the draft artifacts, verify SHA-256 digests, and test fresh installation, upgrade from the prior stable release, and account/settings retention. Run **Publish Accepted Release** (`publish-release.yml`) from `main` with the verified SHA-256 digest(s) and acceptance confirmation. The workflow re-verifies dual-platform CI, clean-tree source digests, all 8 attachments, and installer smoke records, then publishes the exact accepted draft **without rebuilding**.
-5. **Post-Publish Policy**: Never move published tags or replace published assets—ship fixes under a new version number. Sync Homebrew Tap and Scoop Bucket after publication.
-
-CI and draft verification logs are retained as Actions artifacts for 7 days. To inspect a dual-platform draft without publishing, dispatch **Release** from `main` with `inspect_only` enabled (GitHub requires `contents: write` scoped to that job solely to list drafts via API; the inspection script performs GET requests only). In-app updates target published stable releases only.
+1. **Bump & Pre-Release PR**: Run `npm run release:bump -- X.Y.Z --seal` to sync all manifests (`package*.json`, `windows/app/package*.json`, `tauri.conf.json`, own Rust `Cargo.toml`/`Cargo.lock`, fallbacks, `CHANGELOG.md`, `PROJECT.md`, `SECURITY.md`, `AGENTS.md`, `assets/screenshots/README.md`, `bug_report.yml`), verify with `node tools/check-docs.mjs --source-only`, `npm run lint`, and `node tools/check-privacy.mjs` (`README*.md` stays version-decoupled via `releases/latest`), credit contributors, merge to `main`, and ensure both `ci.yml` and `ci-windows.yml` pass.
+2. **Tag & Dual-Platform Draft**: Push annotated tag `vX.Y.Z` (numeric semver, `minor`/`patch <= 99`) to trigger `release.yml`, which builds/smokes macOS (`macos-15`) and Windows (`windows-latest` via `package-windows.yml`) in parallel and assembles all 8 artifacts (DMG, `.zip`, `-setup.exe`, checksums, provenance manifests) into a single **draft Release** without auto-publishing or clobbering.
+3. **Notes & Inspection**: Write bilingual draft notes, lint via `node tools/release-prepare.mjs lint <notes.md> vX.Y.Z`, and verify the assembled 8-asset draft via `node tools/release-control.mjs inspect --require-all-platforms`.
+4. **Acceptance, Publish & Sync**: Verify downloaded SHA-256 digests, fresh install, upgrade, and data retention. Run `publish-release.yml` from `main` with verified hashes—it re-verifies dual-platform CI, source digests, all 8 assets, and smoke records, publishes the exact draft **without rebuilding**, and chains `sync-homebrew-tap.yml` + `sync-scoop-bucket.yml`.
+5. **Immutability**: Never move published tags or overwrite assets—ship a new version. In-app updates target published stable releases only. CI/draft logs retain 7 days; inspect drafts via `inspect-draft-release.yml` from `main` (GET-only despite GitHub's `contents: write` draft-listing requirement).

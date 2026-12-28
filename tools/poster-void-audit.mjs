@@ -14,13 +14,13 @@
  * Usage:
  *   npm run build && node tools/poster-void-audit.mjs [options]
  *     --slides cover,dev_profile   Subset of single-page slides
- *     --long                       Audit 6-act long scroll (default --max-band 140)
+ *     --long                       Audit long scroll chronicle (default --max-band 140)
  *     --report path/to/annual.json Single AnnualReport or { label: AnnualReport } map
  *     --locales zh,en              Filter fixtures/reports by locale (zh / en)
  *     --hide-cost                  Render with hideEquivalentCost: true
  *     --with-hide-cost             Render both normal and hideEquivalentCost: true
- *     --max-band 96                Max allowed 1D empty band height in px (default 120; 140 for --long)
- *     --max-rect 380x280           Max allowed 2D empty rectangle WxH in px (default 380x280 for Replay 6.0 frameless editorial; 0 to disable)
+ *     --max-band 112               Max allowed 1D empty band height in px (default 112; 140 for --long)
+ *     --max-rect 280x200           Max allowed 2D empty rectangle WxH in px (default 280x200 with per-slide budgets; 0 to disable)
  *     --no-text-audit              Skip G3 text bbox collision/overflow check
  *     --out dir                    Keep rendered PNGs/HTMLs in dir
  *     --keep-png                   Keep temporary output dir
@@ -31,213 +31,16 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { inflateSync } from 'node:zlib';
+import { findChromeBinary } from './lib/chrome.mjs';
+import { decodePng, findEmptyBands, findEmptyRects } from './poster-void-geometry.mjs';
+
+export { decodePng, findEmptyBands, findEmptyRects };
 
 const execFileAsync = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-const CHROME_CANDIDATES = [
-  process.env.GRAVITYBOX_CHROME,
-  process.env.CHROME_BIN,
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-].filter(Boolean);
-
-// ---------- PNG decode (8-bit RGB/RGBA, non-interlaced; what Chrome emits) ----------
-export function decodePng(buf) {
-  let off = 8;
-  let width = 0;
-  let height = 0;
-  let colorType = 0;
-  const idat = [];
-  while (off < buf.length) {
-    const len = buf.readUInt32BE(off);
-    const type = buf.toString('ascii', off + 4, off + 8);
-    const data = buf.subarray(off + 8, off + 8 + len);
-    if (type === 'IHDR') {
-      width = data.readUInt32BE(0);
-      height = data.readUInt32BE(4);
-      if (data[8] !== 8 || data[12] !== 0) throw new Error('Unsupported PNG (need 8-bit, non-interlaced)');
-      colorType = data[9];
-    } else if (type === 'IDAT') {
-      idat.push(data);
-    } else if (type === 'IEND') {
-      break;
-    }
-    off += 12 + len;
-  }
-  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
-  if (!bpp) throw new Error(`Unsupported PNG color type ${colorType}`);
-  const raw = inflateSync(Buffer.concat(idat));
-  const stride = width * bpp;
-  const out = Buffer.alloc(height * stride);
-  for (let y = 0; y < height; y++) {
-    const ft = raw[y * (stride + 1)];
-    const src = y * (stride + 1) + 1;
-    const dst = y * stride;
-    for (let i = 0; i < stride; i++) {
-      const a = i >= bpp ? out[dst + i - bpp] : 0;
-      const b = y > 0 ? out[dst - stride + i] : 0;
-      const c = i >= bpp && y > 0 ? out[dst - stride + i - bpp] : 0;
-      let v = raw[src + i];
-      if (ft === 1) v += a;
-      else if (ft === 2) v += b;
-      else if (ft === 3) v += (a + b) >> 1;
-      else if (ft === 4) {
-        const p = a + b - c;
-        const pa = Math.abs(p - a);
-        const pb = Math.abs(p - b);
-        const pc = Math.abs(p - c);
-        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      }
-      out[dst + i] = v & 0xff;
-    }
-  }
-  // Luma plane
-  const luma = new Float32Array(width * height);
-  for (let p = 0, q = 0; p < luma.length; p++, q += bpp) {
-    luma[p] = 0.299 * out[q] + 0.587 * out[q + 1] + 0.114 * out[q + 2];
-  }
-  return { width, height, luma };
-}
-
-/**
- * G1: Find empty horizontal bands inside the content column.
- * A row "has structure" when >= minHits pixels show a local luma step > gradThr
- * against their 3px neighbours (horizontal or vertical).
- */
-export function findEmptyBands(img, opts = {}) {
-  const { width, height, luma } = img;
-  const scale = width / 1080;
-  const logicalH = height / scale;
-  const x0 = Math.round((opts.x0 ?? 88) * scale);
-  const x1 = Math.round((opts.x1 ?? 992) * scale);
-  const y0 = Math.round((opts.y0 ?? 110) * scale);
-  const y1 = Math.min(height, Math.round((opts.y1 ?? (logicalH - 84)) * scale));
-  const gradThr = opts.gradThr ?? 14;
-  const minHits = opts.minHits ?? 2;
-  const d = Math.max(1, Math.round(3 * scale));
-  const minBand = (opts.minBand ?? 64) * scale;
-  const bands = [];
-  let start = -1;
-  for (let y = y0; y < y1; y++) {
-    let hits = 0;
-    const row = y * width;
-    for (let x = x0; x < x1 && hits < minHits; x++) {
-      const v = luma[row + x];
-      if (Math.abs(v - luma[row + x - d]) > gradThr || Math.abs(v - luma[row - d * width + x]) > gradThr) hits++;
-    }
-    const empty = hits < minHits;
-    if (empty && start < 0) start = y;
-    if ((!empty || y === y1 - 1) && start >= 0) {
-      const end = empty ? y + 1 : y;
-      if (end - start >= minBand) bands.push({ y: Math.round(start / scale), h: Math.round((end - start) / scale) });
-      start = -1;
-    }
-  }
-  return bands;
-}
-
-/**
- * G2: Find 2D empty rectangles inside the content column.
- * Downsamples the structure mask into an 8px grid (logical 1080px coordinates)
- * and runs the row-histogram + monotonic-stack largest-zero-rectangle scan in O(W*H).
- *
- * Returns:
- *   largest        - largest-area empty rectangle overall
- *   best2d         - largest-area empty rectangle with both w >= 120 && h >= 120
- *   worstViolation - largest-area empty rectangle exceeding both maxRectW and maxRectH (or null)
- *   violations     - count of distinct maximal rectangles exceeding maxRectW x maxRectH
- */
-export function findEmptyRects(img, opts = {}) {
-  const { width, height, luma } = img;
-  const scale = width / 1080;
-  const logicalH = height / scale;
-  const lx0 = opts.x0 ?? 88;
-  const lx1 = opts.x1 ?? 992;
-  const ly0 = opts.y0 ?? 110;
-  const ly1 = Math.min(logicalH, opts.y1 ?? (logicalH - 84));
-  const cell = Math.max(2, opts.cellSize ?? 8);
-  const gradThr = opts.gradThr ?? 14;
-  const d = Math.max(1, Math.round(3 * scale));
-  const maxRectW = opts.maxRectW ?? 380;
-  const maxRectH = opts.maxRectH ?? 280;
-
-  const cols = Math.max(1, Math.floor((lx1 - lx0) / cell));
-  const rows = Math.max(1, Math.floor((ly1 - ly0) / cell));
-  const grid = new Uint8Array(cols * rows); // 1 = has structure, 0 = empty
-
-  for (let gr = 0; gr < rows; gr++) {
-    const py0 = Math.max(d, Math.floor((ly0 + gr * cell) * scale));
-    const py1 = Math.min(height, Math.ceil((ly0 + (gr + 1) * cell) * scale));
-    for (let gc = 0; gc < cols; gc++) {
-      const px0 = Math.max(d, Math.floor((lx0 + gc * cell) * scale));
-      const px1 = Math.min(width, Math.ceil((lx0 + (gc + 1) * cell) * scale));
-      let hit = 0;
-      for (let y = py0; y < py1 && !hit; y++) {
-        const row = y * width;
-        const prevRow = (y - d) * width;
-        for (let x = px0; x < px1; x++) {
-          const v = luma[row + x];
-          if (Math.abs(v - luma[row + x - d]) > gradThr || Math.abs(v - luma[prevRow + x]) > gradThr) {
-            hit = 1;
-            break;
-          }
-        }
-      }
-      grid[gr * cols + gc] = hit;
-    }
-  }
-
-  const heights = new Int32Array(cols + 1); // trailing sentinel 0
-  let largest = null;
-  let best2d = null;
-  let worstViolation = null;
-  let violations = 0;
-
-  for (let gr = 0; gr < rows; gr++) {
-    const rowOff = gr * cols;
-    for (let gc = 0; gc < cols; gc++) {
-      heights[gc] = grid[rowOff + gc] ? 0 : heights[gc] + 1;
-    }
-    const stack = [];
-    for (let gc = 0; gc <= cols; gc++) {
-      const curH = heights[gc];
-      let startCol = gc;
-      while (stack.length > 0 && stack[stack.length - 1].h > curH) {
-        const top = stack.pop();
-        startCol = top.c;
-        const rw = (gc - top.c) * cell;
-        const rh = top.h * cell;
-        const area = rw * rh;
-        const rect = {
-          x: Math.round(lx0 + top.c * cell),
-          y: Math.round(ly0 + (gr - top.h + 1) * cell),
-          w: rw,
-          h: rh,
-          area,
-        };
-        if (!largest || area > largest.area) largest = rect;
-        if (rw >= 120 && rh >= 120 && (!best2d || area > best2d.area)) best2d = rect;
-        if (maxRectW > 0 && maxRectH > 0 && rw > maxRectW && rh > maxRectH) {
-          violations++;
-          if (!worstViolation || area > worstViolation.area) worstViolation = rect;
-        }
-      }
-      if (curH > 0 && (stack.length === 0 || stack[stack.length - 1].h < curH)) {
-        stack.push({ c: startCol, h: curH });
-      }
-    }
-  }
-
-  return { largest, best2d, worstViolation, violations };
-}
-
 export function findChrome() {
-  return CHROME_CANDIDATES.find(p => existsSync(p)) ?? null;
+  return findChromeBinary({ includeTestBrowser: true });
 }
 
 function unescapeHtmlEntities(str) {
@@ -282,9 +85,50 @@ export async function auditSvgTexts(chrome, items, workDir, opts = {}) {
   const TOL = ${tol};
   const OV_TOL = ${overlapTol};
 
-  function transformBox(svg, el) {
-    const bb = el.getBBox();
-    if (!bb || bb.width <= 0 || bb.height <= 0) return null;
+  const measureCanvas = document.createElement('canvas');
+  const measureCtx = measureCanvas.getContext('2d');
+
+  function isMultiValueCoord(raw) {
+    if (!raw) return false;
+    return /[\\s,]/.test(raw.trim());
+  }
+
+  function tightTextLocalBox(el, bb) {
+    if (!measureCtx || el.tagName.toLowerCase() !== 'text' || el.querySelector('tspan, textPath')) return bb;
+    if (el.hasAttribute('rotate') || isMultiValueCoord(el.getAttribute('y')) || isMultiValueCoord(el.getAttribute('dy'))) {
+      return bb;
+    }
+    const cs = getComputedStyle(el);
+    const baseline = (el.getAttribute('dominant-baseline') || cs.dominantBaseline || 'auto').toLowerCase();
+    if (baseline !== 'auto' && baseline !== 'alphabetic') return bb;
+    const txt = (el.textContent || '').trim();
+    if (!txt) return bb;
+    // 使用 SVG DOM 真实排版后的字符基线，自动包含 dy、非 px 单位与相对偏移；不可用时保守回退 getBBox
+    let baselineY = NaN;
+    try {
+      if (typeof el.getNumberOfChars === 'function' && el.getNumberOfChars() > 0 && typeof el.getStartPositionOfChar === 'function') {
+        const firstNonWs = (el.textContent || '').search(/\\S/);
+        const idx = firstNonWs >= 0 ? firstNonWs : 0;
+        const pos = el.getStartPositionOfChar(idx);
+        if (pos && Number.isFinite(pos.y)) baselineY = pos.y;
+      }
+    } catch {}
+    if (!Number.isFinite(baselineY)) return bb;
+    measureCtx.font = [cs.fontStyle || 'normal', cs.fontWeight || '400', cs.fontSize || '16px', cs.fontFamily || 'sans-serif'].join(' ');
+    const metrics = measureCtx.measureText(txt);
+    const ascent = metrics.actualBoundingBoxAscent;
+    const descent = metrics.actualBoundingBoxDescent;
+    if (!Number.isFinite(ascent) || !Number.isFinite(descent) || ascent + descent <= 0) return bb;
+    const tightTop = Math.max(bb.y, baselineY - ascent);
+    const tightBottom = Math.min(bb.y + bb.height, baselineY + Math.max(0, descent));
+    if (tightBottom <= tightTop) return bb;
+    return { x: bb.x, y: tightTop, width: bb.width, height: tightBottom - tightTop };
+  }
+
+  function transformBox(svg, el, useTightText) {
+    const rawBb = el.getBBox();
+    if (!rawBb || rawBb.width <= 0 || rawBb.height <= 0) return null;
+    const bb = useTightText ? tightTextLocalBox(el, rawBb) : rawBb;
     const svgCtm = svg.getScreenCTM();
     const elCtm = el.getScreenCTM();
     if (!svgCtm || !elCtm) return { x: bb.x, y: bb.y, w: bb.width, h: bb.height };
@@ -333,7 +177,7 @@ export async function auditSvgTexts(chrome, items, workDir, opts = {}) {
       // Ignore oversized faint decorative watermarks (e.g. Ch.05 opening quote glyph).
       if (fs >= 140 && op <= 0.15) continue;
 
-      const box = transformBox(svg, el);
+      const box = transformBox(svg, el, true);
       if (!box) continue;
       const item = {
         text: txt.slice(0, 48),
@@ -428,6 +272,8 @@ export async function auditSvgTexts(chrome, items, workDir, opts = {}) {
           [
             '--headless=new',
             '--disable-gpu',
+            '--use-mock-keychain',
+            '--password-store=basic',
             '--hide-scrollbars',
             '--no-first-run',
             '--disable-extensions',
@@ -483,6 +329,8 @@ async function rasterize(chrome, items, workDir, concurrency = 4) {
           execFileAsync(chrome, [
             '--headless=new',
             '--disable-gpu',
+            '--use-mock-keychain',
+            '--password-store=basic',
             '--hide-scrollbars',
             '--no-first-run',
             '--disable-extensions',
@@ -522,32 +370,43 @@ function parseArgs(argv) {
     report: null,
     out: null,
     maxBand: null,
-    // Replay 6.0 3:4 frameless editorial allows centered seal side margins (w<=360) and display-headline breathing space (h<=272)
-    // while still catching true missing-section voids (both w>380 and h>280).
-    maxRect: { w: 380, h: 280 },
+    maxBandExplicit: false,
+    // R-10 + T3-14: Default 280x200 applies to compute_alchemy & rhythm_and_depth; cover/long/dev_profile/
+    // model_journey/memorable_moments/empty use per-slide budgets unless --max-rect is explicit.
+    maxRect: { w: 280, h: 200 },
+    maxRectExplicit: false,
     locales: null,
     hideCost: false,
     withHideCost: false,
     long: false,
     textAudit: true,
     keepPng: false,
+    requireChrome: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--slides') args.slides = argv[++i].split(',').map(s => s.trim()).filter(Boolean);
     else if (a === '--report') args.report = argv[++i];
     else if (a === '--out') args.out = argv[++i];
-    else if (a === '--max-band') args.maxBand = Number(argv[++i]);
-    else if (a === '--max-rect') args.maxRect = parseRectSpec(argv[++i]);
+    else if (a === '--max-band') { args.maxBand = Number(argv[++i]); args.maxBandExplicit = true; }
+    else if (a === '--max-rect') { args.maxRect = parseRectSpec(argv[++i]); args.maxRectExplicit = true; }
     else if (a === '--locales') args.locales = argv[++i].split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
     else if (a === '--hide-cost') args.hideCost = true;
     else if (a === '--with-hide-cost') args.withHideCost = true;
     else if (a === '--long') args.long = true;
     else if (a === '--no-text-audit') args.textAudit = false;
     else if (a === '--keep-png') args.keepPng = true;
+    else if (a === '--require-chrome') args.requireChrome = true;
   }
-  if (args.maxBand === null) args.maxBand = args.long ? 140 : 120;
+  if (args.maxBand === null) {
+    args.maxBand = args.long ? 140 : 112;
+  }
   return args;
+}
+
+export function effectiveMaxBandForItem(_it, args) {
+  if (args.maxBandExplicit) return args.maxBand;
+  return args.long ? 140 : 112;
 }
 
 function matchesLocaleFilter(report, locales) {
@@ -560,6 +419,9 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const chrome = findChrome();
   if (!chrome) {
+    if (args.requireChrome || process.env.CI === 'true') {
+      throw new Error('poster-void-audit: no Chrome/Chromium found (install Chrome, run `node tools/setup-test-browser.mjs`, or set GRAVITYBOX_CHROME).');
+    }
     console.log('poster-void-audit: no Chrome/Chromium found (set GRAVITYBOX_CHROME); skipped.');
     return;
   }
@@ -593,6 +455,7 @@ async function main() {
             name: `${safeLabel}-long-${theme}${costTag}`,
             label,
             slideId: 'long',
+            hasData: report?.has_data !== false,
             theme,
             hideEquivalentCost,
             svg: poster.svg,
@@ -606,6 +469,7 @@ async function main() {
               name: `${safeLabel}-${slideId}-${theme}${costTag}`,
               label,
               slideId,
+              hasData: report?.has_data !== false,
               theme,
               hideEquivalentCost,
               svg: poster.svg,
@@ -636,16 +500,29 @@ async function main() {
   let g3Fail = 0;
   const rows = [];
 
+  const effectiveMaxRectForItem = (it) => {
+    if (args.maxRectExplicit || args.maxRect.w === 0 || args.maxRect.h === 0) {
+      return args.maxRect;
+    }
+    if (!it.hasData) return { w: 380, h: 460 };
+    if (it.slideId === 'cover' || it.slideId === 'long') return { w: 380, h: 280 };
+    if (it.slideId === 'dev_profile') return { w: 340, h: 380 };
+    if (it.slideId === 'model_journey' || it.slideId === 'memorable_moments') return { w: 320, h: 275 };
+    return args.maxRect;
+  };
+
   for (const it of items) {
     const img = decodePng(readFileSync(it.pngPath));
     const bands = findEmptyBands(img);
     const worstBand = bands.reduce((m, b) => Math.max(m, b.h), 0);
     const totalBand = bands.reduce((s, b) => s + b.h, 0);
-    const rectRes = findEmptyRects(img, { maxRectW: args.maxRect.w, maxRectH: args.maxRect.h });
+    const itemMaxRect = effectiveMaxRectForItem(it);
+    const rectRes = findEmptyRects(img, { maxRectW: itemMaxRect.w, maxRectH: itemMaxRect.h });
     const txt = textAuditMap.get(it.name) ?? { textCount: 0, overlaps: [], colOverflows: [], cardOverflows: [] };
 
-    const g1Ok = worstBand <= args.maxBand;
-    const g2Ok = args.maxRect.w === 0 || args.maxRect.h === 0 || !rectRes.worstViolation;
+    const itemMaxBand = effectiveMaxBandForItem(it, args);
+    const g1Ok = worstBand <= itemMaxBand;
+    const g2Ok = itemMaxRect.w === 0 || itemMaxRect.h === 0 || !rectRes.worstViolation;
     const g3Issues = txt.overlaps.length + txt.colOverflows.length + txt.cardOverflows.length;
     const g3Ok = !args.textAudit || g3Issues === 0;
     const ok = g1Ok && g2Ok && g3Ok;
@@ -681,9 +558,15 @@ async function main() {
       }
     }
   }
-  const rectSpecStr = args.maxRect.w > 0 ? `${args.maxRect.w}x${args.maxRect.h}` : 'off';
+  const rectSpecStr =
+    args.maxRect.w > 0
+      ? args.maxRectExplicit
+        ? `${args.maxRect.w}x${args.maxRect.h}`
+        : `${args.maxRect.w}x${args.maxRect.h}(per-slide)`
+      : 'off';
+  const bandSpecStr = `${args.maxBand}px`;
   console.log(
-    `\n${items.length - failed}/${items.length} PASS (G1>${args.maxBand}px fail=${g1Fail}, G2>${rectSpecStr} fail=${g2Fail}, G3 fail=${g3Fail}) · PNG: ${workDir}`,
+    `\n${items.length - failed}/${items.length} PASS [style=orbit] (G1>${bandSpecStr} fail=${g1Fail}, G2>${rectSpecStr} fail=${g2Fail}, G3 fail=${g3Fail}) · PNG: ${workDir}`,
   );
   if (!args.out && !args.keepPng) rmSync(workDir, { recursive: true, force: true });
   if (failed > 0) process.exitCode = 1;

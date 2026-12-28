@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
-import { createConnection } from 'node:net';
 import { once } from 'node:events';
 import {
   ALLOWED_DATA_DIRECTORY_NAMES,
@@ -14,7 +13,6 @@ import {
   savedApplicationChannel,
   allApplicationTargets,
   applicationTarget,
-  channelStateDirectory,
   detectInstalledChannels,
   matchingTargetForLanguageServerCommand,
   probeBundleCapabilities,
@@ -23,9 +21,8 @@ import {
 } from '../dist/application-target.js';
 import { ProtobufWriter as W } from '../dist/protobuf.js';
 import { defaultAntigravityProfileDir } from '../dist/platform/index.js';
-import { compareLayers } from '../dist/dictionary.js';
 import { UsageStatsManager } from '../dist/usage.js';
-import { AccountsManager, MockKeychainAdapter, cloudProviderContextFromCommand, validCachedCloudProviderContext } from '../dist/accounts.js';
+import { AccountsManager, MockKeychainAdapter } from '../dist/accounts.js';
 import { AccountSwitchService } from '../dist/account-switch.js';
 import { sendBackendRpc, stopBackendChild, waitForBackendReady } from './test-ipc.mjs';
 
@@ -57,7 +54,6 @@ test('仅正式版可作为运行目标，旧持久配置可迁移而显式 Insi
   const stable = applicationTarget('stable', '/synthetic-home');
   assert.equal(stable.bundleId, 'com.google.antigravity');
   assert.equal(stable.profile, defaultAntigravityProfileDir('/synthetic-home', {}));
-  assert.equal(channelStateDirectory('/state', 'stable'), '/state');
   assert.equal(allApplicationTargets().length, 1);
 });
 
@@ -106,8 +102,6 @@ test('只发现正式版，不向仅安装的 Insiders 回落；保留正式版 
   assert.equal(futureCaps.architecture, 'wcv-hub');
   assert.equal(futureCaps.supportsAccountSwitch, true);
   assert.equal(futureCaps.dataDirectoryName, 'antigravity');
-
-  assert.equal(compareLayers('2.28.0.json', '1.0.20261103010115.json') < 0, true);
 });
 
 test('仅统计正式版与同源 agy CLI 会话库，排除 Insiders、备份、旧 IDE、非同源目录和符号链接', async t => {
@@ -316,32 +310,21 @@ test('旧共享恢复记录原样保留，不能被正式版自动回滚', async
   assert.equal(await readFile(legacyPath, 'utf8'), legacy);
 });
 
-test('语言服务只匹配正式版并保留 WCV hub 身份，拒绝 Insiders 进程', () => {
+test('语言服务只匹配正式版，拒绝 Insiders 进程', () => {
   const target = applicationTarget('stable');
   const version = '2.29.0';
   const lsPath = resolveBundleLayout(target.appPath).languageServerPath;
   const lsPrefix = /\s/.test(lsPath) ? `"${lsPath}"` : lsPath;
-  const command = lsPrefix + ' --cloud_code_endpoint https://daily-cloudcode-pa.googleapis.com --subclient_type hub --override_ide_version ' + version;
+  const command = lsPrefix + ' --subclient_type hub --override_ide_version ' + version;
   assert.equal(matchingTargetForLanguageServerCommand(command)?.channel, 'stable');
-  const context = cloudProviderContextFromCommand(command, version, target);
-  assert.equal(cloudProviderContextFromCommand(command + ' --app_data_dir antigravity-insiders', version, target), null);
-  assert.equal(cloudProviderContextFromCommand(command + ' --app_data_dir antigravity-cli', version, target), null);
-  assert.equal(context.userAgent, 'antigravity/hub/' + version);
-  assert.equal(validCachedCloudProviderContext(context, version, target), true);
   const unsupported = command.includes('Antigravity.app')
     ? command.replace('Antigravity.app', 'Antigravity - Insiders.app')
     : command.replace(/antigravity/i, 'Antigravity - Insiders');
   assert.equal(matchingTargetForLanguageServerCommand(unsupported), null);
-  assert.equal(cloudProviderContextFromCommand(unsupported, version), null);
 });
 
-test('历史 Insiders 配额原样保留但不作为正式版配额展示', async t => {
+test('用量统计仅支持正式版目录，拒绝 Insiders 与非正式目录', async t => {
   const state = await temporary(t);
-  const manager = new AccountsManager(state);
-  await manager.saveAccount({ ...account, insiders_quota: quota('ULTRA') });
-  const loaded = await manager.getAccount(account.id);
-  assert.equal(loaded.quota ?? null, null);
-  assert.equal(loaded.insiders_quota.subscription_tier, 'ULTRA');
   assert.throws(() => new UsageStatsManager({ stateDir: state, dataDirectoryName: 'antigravity-insiders' }), /仅统计/);
   assert.throws(() => new UsageStatsManager({ stateDir: state, dataDirectoryName: 'antigravity-ide' }), /仅统计/);
   const usage = new UsageStatsManager({ stateDir: state });
@@ -354,15 +337,33 @@ function request(stateDir, command) {
 }
 
 test('IPC 将旧 Insiders 配置备份后迁移到正式版，拒绝通道切换', { timeout: 15000 }, async t => {
-  const state = await temporary(t);
+  const state = await mkdtemp(join(tmpdir(), 'gb-channel-'));
+  let child = null;
+  t.after(async () => {
+    if (child) await stopBackendChild(child);
+    await rm(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   await mkdir(join(state, 'profile'));
   await writeFile(join(state, 'config.json'), JSON.stringify({ applicationChannel: 'insiders', futureSetting: 'preserve' }));
-  const child = spawn(
+  child = spawn(
     process.execPath,
-    ['dist/main.js', '--state-dir', state, '--profile', join(state, 'profile'), '--gemini-dir', join(state, 'gemini')],
+    [
+      'dist/main.js',
+      '--state-dir',
+      state,
+      '--app',
+      '/nonexistent',
+      '--profile',
+      join(state, 'profile'),
+      '--home-dir',
+      join(state, 'home'),
+      '--app-support-dir',
+      join(state, 'app-support'),
+      '--gemini-dir',
+      join(state, 'gemini'),
+    ],
     { env: { ...process.env, GRAVITYBOX_PROBE_LS: 'false' }, stdio: 'ignore' },
   );
-  t.after(async () => { await stopBackendChild(child); });
   await waitForBackendReady(state, { timeoutMs: 10000 });
   const ping = await request(state, { command: 'ping' });
   assert.equal(ping.ok, true);

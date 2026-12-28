@@ -64,6 +64,9 @@ struct UpdateInstallReceipt: Codable {
 /// The same implementation is exercised with synthetic app bundles and injected launch/failure hooks.
 enum UpdateInstaller {
     static let receiptName = "install-receipt.json"
+    static let backupPrefix = ".GravityBox-backup-"
+    /// Use a non-.app suffix so macOS Spotlight / LaunchServices never indexes the rollback backup as a duplicate app.
+    static let backupExtension = "gbbackup"
 
     static func executable(_ app: URL) -> URL { app.appendingPathComponent("Contents/MacOS/GravityBox") }
 
@@ -81,13 +84,24 @@ enum UpdateInstaller {
     }
 
     static func configuredExpectedTeamID() -> String? {
-        if let envTeam = ProcessInfo.processInfo.environment["GRAVITYBOX_EXPECTED_TEAM_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !envTeam.isEmpty {
-            return envTeam
-        }
+        // 1) 主 .app 包内置 Info.plist 优先且不可被环境变量覆写/降级
         if let plistTeam = (Bundle.main.object(forInfoDictionaryKey: "GravityBoxExpectedTeamID") as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !plistTeam.isEmpty {
+           !plistTeam.isEmpty,
+           plistTeam.lowercased() != "not set" {
             return plistTeam
+        }
+        // 2) 仅对无 .app 包的独立更新助手（workDir/installer）或 UI 测试夹具允许从受控环境读取有效 TeamID（严禁接受 "not set"）
+        let isStandaloneHelper = !Bundle.main.bundlePath.hasSuffix(".app")
+        #if NATIVE_UI_TEST
+        let allowEnvTeam = true
+        #else
+        let allowEnvTeam = isStandaloneHelper
+        #endif
+        if allowEnvTeam,
+           let envTeam = ProcessInfo.processInfo.environment["GRAVITYBOX_EXPECTED_TEAM_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envTeam.isEmpty,
+           envTeam.lowercased() != "not set" {
+            return envTeam
         }
         return nil
     }
@@ -113,7 +127,8 @@ enum UpdateInstaller {
             inspect.standardOutput = FileHandle.nullDevice
             inspect.standardError = errPipe
             try inspect.run()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            defer { try? errPipe.fileHandleForReading.close() }
+            let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
             inspect.waitUntilExit()
             let details = String(data: errData, encoding: .utf8) ?? ""
             let actualTeam = details
@@ -150,9 +165,9 @@ enum UpdateInstaller {
     }
 
     static func matchesCurrentArchitecture(_ binary: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: binary),
-              let header = try? handle.read(upToCount: 4096), header.count >= 8 else { return false }
-        try? handle.close()
+        guard let handle = try? FileHandle(forReadingFrom: binary) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4096), header.count >= 8 else { return false }
         let magic = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         #if arch(x86_64)
         let expectedCpu: UInt32 = 0x01000007 // CPU_TYPE_X86_64
@@ -189,10 +204,22 @@ enum UpdateInstaller {
         try verifyCodeSignature(app)
     }
 
+    /// 回滚专用轻校验：在字节级 oldAppHash 已核验通过后，仅校验 Bundle ID 与主可执行文件存在，
+    /// 避免未来签名策略/Team ID 变化导致旧版本无法自动回滚。
+    static func validateRollbackBundle(_ app: URL, appHash: String) throws {
+        let info = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+        guard let plist = try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any],
+              plist["CFBundleIdentifier"] as? String == "local.gravitybox.app",
+              FileManager.default.fileExists(atPath: executable(app).path),
+              try UpdatePackageIntegrity.appHash(app) == appHash else {
+            throw UpdatePackageIntegrity.failure(L10n.t("update.error.backup_changed", fallback: "旧版本恢复副本已变化。"))
+        }
+    }
+
     /// Copy onto the target volume before quitting; the existing app is untouched on any error.
     static func prepare(stagedApp: URL, target: URL, work: URL, version: String, dmg: URL, validate: (URL, String, String) throws -> Void = validateApp) throws -> URL {
         let fm = FileManager.default
-        let backup = target.deletingLastPathComponent().appendingPathComponent(".GravityBox-backup-\(UUID().uuidString).app")
+        let backup = target.deletingLastPathComponent().appendingPathComponent("\(backupPrefix)\(UUID().uuidString).\(backupExtension)")
         let hash = try UpdatePackageIntegrity.appHash(stagedApp)
         try validate(stagedApp, version, hash)
         if fm.fileExists(atPath: target.path), let currentVer = try? Self.version(target),
@@ -218,8 +245,9 @@ enum UpdateInstaller {
     static func launch(_ target: URL, receipt: URL?, token: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-n", target.path, "--args", "--restarted-after-update"]
-        if let receipt { process.arguments! += ["--update-receipt", receipt.path, "--update-token", token] }
+        var args = ["-n", target.path, "--args", "--restarted-after-update"]
+        if let receipt { args += ["--update-receipt", receipt.path, "--update-token", token] }
+        process.arguments = args
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         try process.run(); process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.launch_failed", fallback: "新版本未能启动。")) }
@@ -235,8 +263,12 @@ enum UpdateInstaller {
     }
 
     static func stopNewApp(_ target: URL) throws {
+        let selfPid = getpid()
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: "local.gravitybox.app")
-            .filter { $0.bundleURL?.resolvingSymlinksInPath().path == target.resolvingSymlinksInPath().path }
+            .filter {
+                $0.processIdentifier != selfPid &&
+                $0.bundleURL?.resolvingSymlinksInPath().path == target.resolvingSymlinksInPath().path
+            }
         for app in running { _ = app.terminate() }
         let end = Date().addingTimeInterval(3)
         while running.contains(where: { !$0.isTerminated }) && Date() < end { Thread.sleep(forTimeInterval: 0.1) }
@@ -249,6 +281,7 @@ enum UpdateInstaller {
     static func run(receiptURL: URL,
                     exchange: (URL, URL) throws -> Void = swap,
                     validate: (URL, String, String) throws -> Void = validateApp,
+                    validateRollback: ((URL, String) throws -> Void)? = nil,
                     openApp: (URL, URL?, String) throws -> Void = launch,
                     awaitReady: (URL, String) -> Bool = { waitForReady($0, token: $1) },
                     stopApp: (URL) throws -> Void = stopNewApp) throws {
@@ -261,8 +294,11 @@ enum UpdateInstaller {
         var receipt = try JSONDecoder().decode(UpdateInstallReceipt.self, from: Data(contentsOf: requestedReceipt))
         guard receipt.schema == 1 else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.receipt_unsupported", fallback: "更新恢复记录版本不受支持。")) }
         let target = URL(fileURLWithPath: receipt.targetPath), backup = URL(fileURLWithPath: receipt.backupPath)
-        guard target != backup, target.deletingLastPathComponent() == backup.deletingLastPathComponent(),
-              backup.lastPathComponent.hasPrefix(".GravityBox-backup-") else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.backup_path_invalid", fallback: "更新恢复路径无效。")) }
+        let targetIsSymlink = (try? target.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+        let backupIsSymlink = (try? backup.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+        guard !targetIsSymlink, !backupIsSymlink,
+              target != backup, target.deletingLastPathComponent() == backup.deletingLastPathComponent(),
+              backup.lastPathComponent.hasPrefix(Self.backupPrefix) else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.backup_path_invalid", fallback: "更新恢复路径无效。")) }
         func currentHash(_ app: URL) -> String? { try? UpdatePackageIntegrity.appHash(app) }
         if receipt.phase == "confirmed" || receipt.phase == "rolled-back" { return }
         if receipt.oldAppHash != nil, currentHash(target) == receipt.oldAppHash,
@@ -302,7 +338,7 @@ enum UpdateInstaller {
                     guard currentHash(target) == receipt.newAppHash else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.target_changed_abort", fallback: "目标应用已变化，停止覆盖。")) }
                     if let oldHash = receipt.oldAppHash {
                         guard currentHash(backup) == oldHash else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.backup_changed", fallback: "旧版本恢复副本已变化。")) }
-                        try validate(backup, version(backup), oldHash)
+                        try (validateRollback ?? validateRollbackBundle)(backup, oldHash)
                         try exchange(backup, target)
                     } else { try fm.moveItem(at: target, to: backup) }
                     receipt.phase = "rolled-back"; try receipt.save(to: receiptURL)

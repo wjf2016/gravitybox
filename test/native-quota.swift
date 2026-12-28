@@ -32,13 +32,15 @@ import Cocoa
         var zeroRaw = modelRaw; zeroRaw["familyModelQuota"] = ["gemini":["remaining":0,"known":true,"stale":false]]
         check(QuotaPresentation.contract(zeroRaw).geminiPrimary.window?.percentage == 0, "Model zero is exhausted, never unknown")
         check(QuotaPresentation.fingerprint(modelRaw) != QuotaPresentation.fingerprint(zeroRaw), "Model-only updates repaint cards")
-        check(contract.argon?.percentage == nil && contract.argon?.title == "Gemini 4 Argon", "No invented Argon week/value")
+        check(contract.argon?.percentage == nil && contract.argon?.title == "Gemini Argon", "No invented Argon week/value")
         check(contract.argon?.resetText == "配额未知", "Missing metadata cannot deny permission")
         check(QuotaPresentation.menuQuotaText(raw).contains("5 小时 未知 · 每周 73%"), "Menu shares contract")
         let nested = QuotaPresentation.contract(["quota":raw])
         check(nested.argon?.placeholder == contract.argon?.placeholder, "Nested IPC shares contract")
         let known = QuotaPresentation.contract(["argonStatus":["availability":"available", "quotaState":"known", "remaining":0.42, "period":"unspecified"]])
-        check(known.argon?.percentage == 42 && known.argon?.title == "Gemini 4 Argon" && known.argon?.periodLabel == "模型配额" && known.argon?.resetText == "", "Own quota must not claim weekly or 周期未知")
+        check(known.argon?.percentage == 42 && known.argon?.title == "Gemini Argon" && known.argon?.periodLabel == "模型配额" && known.argon?.resetText == "", "Own quota must not claim weekly or 周期未知")
+        let customArgon = QuotaPresentation.contract(["argonStatus":["key":"argon", "displayName":"Gemini Custom Argon", "availability":"available", "quotaState":"known", "remaining":0.5, "period":"weekly"]])
+        check(customArgon.argon?.title == "Gemini Custom Argon · 每周", "argonStatus must honor explicit upstream displayName")
         let disabled = QuotaPresentation.contract(["argonStatus":["availability":"disabled", "quotaState":"not_reported"]])
         check(disabled.argon?.percentage == nil && disabled.argon?.placeholder == "不可用" && disabled.argon?.resetText == "", "Disabled is not zero and shows 不可用")
         let stale = QuotaPresentation.contract(["familyWindows":["gemini":["weekly":["remaining":0.6,"known":true,"stale":true]]],
@@ -58,21 +60,28 @@ import Cocoa
         check(ModelDisplayName.name("gemini-3.8-flash-n") == "gemini-3.8-flash-n", "Response model with -n suffix stays exact")
         check(ModelDisplayName.name("claude-opus-5-5-high") == "claude-opus-5-5-high", "Raw response model with -high suffix is preserved verbatim")
         check(ModelDisplayName.name("gemini-4-argon-trial") == "gemini-4-argon-trial", "Response model with trial variant stays exact raw slug")
-        check(ModelDisplayName.name("gemini-4-carbon") == "Gemini 4 Carbon", "Format Gemini 4 Carbon")
-        check(ModelDisplayName.name("gemini-4-neon") == "Gemini 4 Neon", "Auto-format future Gemini 4+ codename models")
+        check(ModelDisplayName.name("gemini-4-carbon") == "Gemini Carbon", "Format Gemini Carbon")
+        check(ModelDisplayName.name("gemini-4-neon") == "Gemini Neon", "Format Gemini Neon from catalog")
+        check(InterfaceText.modelDisplayLabel(["model": "gemini-4-neon", "displayName": "Gemini Neon"]) == "Gemini Neon", "Prefer explicit displayName over raw ID")
+        check(InterfaceText.modelDisplayLabel(["model": "gemini-4-hydrogen"]) == "Gemini Hydrogen", "Fallback to catalog display name when displayName omitted")
+        check(InterfaceText.modelDisplayLabel(["model": "gemini-3.8-flash-exp-a"]) == "gemini-3.8-flash-exp-a", "Raw variant stays verbatim in modelDisplayLabel")
+        check(InterfaceText.modelDisplayLabel(["model": "未知模型"]) == "未知模型", "Unknown model sentinel remains localized")
         check(ModelDisplayName.name("gemini-3.8-flash-exp-a") == "gemini-3.8-flash-exp-a", "Response model with -exp-a suffix stays exact")
         check(ModelDisplayName.name("Gemini 3.8 Flash (High)") == "Gemini 3.8 Flash", "Bracketed reasoning effort is stripped")
-        check(ModelDisplayName.name("Gemini 4 Neon (XHigh)") == "Gemini 4 Neon", "Bracketed XHigh effort is stripped cleanly")
-        check(ModelDisplayName.name("Gemini 4 Neon (Extra)") == "Gemini 4 Neon", "Bracketed Extra effort is stripped cleanly")
-        check(ModelDisplayName.name("Gemini 4 Neon (Extra High)") == "Gemini 4 Neon", "Bracketed Extra High effort is stripped cleanly")
-        check(ModelDisplayName.name("Gemini 4 Neon (Extra-High)") == "Gemini 4 Neon", "Bracketed Extra-High effort is stripped cleanly")
-        check(ModelDisplayName.name("Gemini 4 Neon (Minimal)") == "Gemini 4 Neon", "Bracketed Minimal effort is stripped cleanly")
-        check(ModelDisplayName.name("Gemini 4 Neon (Max)") == "Gemini 4 Neon", "Bracketed Max effort is stripped cleanly")
-        check(ModelDisplayName.name("gemini-4-neon-xhigh-thinking") == "Gemini 4 Neon Thinking", "xhigh-thinking suffix formats cleanly")
-        check(ModelDisplayName.name("gemini-4-neon-extra-thinking") == "Gemini 4 Neon Thinking", "extra-thinking suffix formats cleanly")
-        check(ModelDisplayName.name("gemini-4-neon-extra-high-thinking") == "Gemini 4 Neon Thinking", "extra-high-thinking suffix formats cleanly")
-        check(ModelDisplayName.name("gemini-4-neon-extra") == "Gemini 4 Neon", "extra suffix strips cleanly for known model")
+        check(ModelDisplayName.name("Gemini Neon (XHigh)") == "Gemini Neon", "Bracketed XHigh effort is stripped cleanly")
+        check(ModelDisplayName.name("Gemini Neon (Extra)") == "Gemini Neon", "Bracketed Extra effort is stripped cleanly")
+        check(ModelDisplayName.name("Gemini Neon (Extra High)") == "Gemini Neon", "Bracketed Extra High effort is stripped cleanly")
+        check(ModelDisplayName.name("Gemini Neon (Extra-High)") == "Gemini Neon", "Bracketed Extra-High effort is stripped cleanly")
+        check(ModelDisplayName.name("Gemini Neon (Minimal)") == "Gemini Neon", "Bracketed Minimal effort is stripped cleanly")
+        check(ModelDisplayName.name("Gemini Neon (Max)") == "Gemini Neon", "Bracketed Max effort is stripped cleanly")
+        check(ModelDisplayName.name("gemini-4-neon-xhigh-thinking") == "Gemini Neon Thinking", "xhigh-thinking suffix formats cleanly")
+        check(ModelDisplayName.name("gemini-4-neon-extra-thinking") == "Gemini Neon Thinking", "extra-thinking suffix formats cleanly")
+        check(ModelDisplayName.name("gemini-4-neon-extra-high-thinking") == "Gemini Neon Thinking", "extra-high-thinking suffix formats cleanly")
+        check(ModelDisplayName.name("gemini-4-neon-extra") == "Gemini Neon", "extra suffix strips cleanly for known model")
         check(ModelDisplayName.name("gemini-5-nova-xhigh-thinking") == "Gemini 5 Nova Thinking", "Future Gemini 4+ xhigh-thinking suffix formats cleanly")
+        check(ModelDisplayName.name("gemini-helium") == "Gemini Helium", "Unversioned Gemini codename formats cleanly")
+        check(ModelDisplayName.name("Gemini Helium (High)") == "Gemini Helium", "Unversioned Gemini codename bracketed effort strips cleanly")
+        check(ModelDisplayName.name("gemini-helium-xhigh-thinking") == "Gemini Helium Thinking", "Unversioned Gemini codename xhigh-thinking suffix formats cleanly")
         check(ModelDisplayName.name("Claude Opus 5.5 (XHigh)") == "Claude Opus 5.5", "Non-Gemini bracketed XHigh effort is stripped cleanly")
         check(ModelDisplayName.name("claude-opus-4-6-xhigh-thinking") == "Claude Opus 4.6 Thinking", "Claude xhigh-thinking suffix formats cleanly")
         check(ModelDisplayName.name("Claude Opus 4.6 (Orchestrator)") == "Claude Opus 4.6 Orchestrator", "Non-Gemini orchestrator display name is preserved cleanly")
@@ -89,9 +98,9 @@ import Cocoa
                 ["key":"gemini-4-neon", "modelName":"gemini-4-neon", "availability":"available", "quotaState":"known", "remaining":0.92, "period":"weekly"]
             ]
         ])
-        check(ultraWithNewModel.carbon?.percentage == 85 && ultraWithNewModel.carbon?.title == "Gemini 4 Carbon · 每周", "Ultra Carbon quota parsed")
-        check(ultraWithNewModel.extraStandaloneModels.count == 1 && ultraWithNewModel.extraStandaloneModels.first?.title == "Gemini 4 Neon · 每周" && ultraWithNewModel.extraStandaloneModels.first?.percentage == 92, "Auto-detected standalone model parsed")
-        check(InterfaceText.quotaMessage("HTTP 403 (#3501)") == "许可校验失败 · 3501", "Concise service state")
+        check(ultraWithNewModel.carbon?.percentage == 85 && ultraWithNewModel.carbon?.title == "Gemini Carbon · 每周", "Ultra Carbon quota parsed")
+        check(ultraWithNewModel.extraStandaloneModels.count == 1 && ultraWithNewModel.extraStandaloneModels.first?.title == "Gemini Neon · 每周" && ultraWithNewModel.extraStandaloneModels.first?.percentage == 92, "Auto-detected standalone model parsed")
+        check(InterfaceText.quotaMessage("HTTP 403 (#3501)") == "账号许可校验失败", "Concise service state")
         check(InterfaceText.isMultiAccountSummary("已读取 1 个账号；2 个刷新失败。详情见账号卡片。"), "Detects multi-account summary message")
         check(InterfaceText.quotaMessage("已读取 1 个账号；2 个刷新失败。详情见账号卡片。") == "部分账号配额未更新", "Multi-account partial error must not misreport current account failure")
         // Replaces JS copies of retired UI algorithms with production Swift contracts.
@@ -223,6 +232,15 @@ import Cocoa
         let fpB = QuotaPresentation.fingerprint(["subscription_tier": "ULTRA", "quotaGroups": [["key": "gemini"]]])
         check(fpA != fpB && fpA.contains("argon"), "Fingerprint reflects quotaGroups and subscription_tier changes")
         check(QuotaPresentation.inferredBrands(for: "Orchestrator (Argon)") == ["gemini"], "Orchestrator group infers gemini brand icon")
+        check(QuotaPresentation.inferredBrands(for: "Helium Preview") == ["gemini"], "Standalone Helium codename infers gemini brand")
+        check(QuotaPresentation.inferredBrands(for: "o3-mini") == ["openai"] && QuotaPresentation.inferredBrands(for: "o1") == ["openai"], "OpenAI o1-o9 reasoning models infer openai brand")
+        let heliumScope = QuotaPresentation.activeScopeProfile([
+            "subscription_tier": "PRO",
+            "quotaGroups": [
+                ["key": "helium", "displayName": "Helium Preview", "summaryLabel": "Helium", "brands": [], "isStandalone": true, "availability": "available", "quotaState": "known", "windows": [["id": "weekly", "period": "weekly", "label": "每周", "known": true, "remaining": 0.8, "stale": false]]]
+            ]
+        ])
+        check(heliumScope.geminiStandalones.count == 1 && heliumScope.geminiStandalones[0].key == "helium", "Standalone Helium model classifies into Gemini pool")
         let slugBrandPro = QuotaPresentation.contract([
             "subscription_tier": "PRO",
             "quotaGroups": [
@@ -231,7 +249,7 @@ import Cocoa
             ]
         ])
         check(slugBrandPro.standaloneGroups.count == 2 && slugBrandPro.standaloneGroups[0].brands == ["gemini"] && slugBrandPro.standaloneGroups[1].brands == ["gemini"], "Non-canonical standalone brand slugs normalize to canonical icon brands")
-        check(QuotaPresentation.monitoredModelDisplayName("argon", accounts: []) == "Gemini 4 Argon", "Monitored model display name resolves argon")
+        check(QuotaPresentation.monitoredModelDisplayName("argon", accounts: []) == "Gemini Argon", "Monitored model display name resolves argon")
 
         // Per-tier adaptive monitored scope choices, fallback mapping, and disambiguation subtitles
         let ultraAccPayload: [String: Any] = [
@@ -438,8 +456,6 @@ import Cocoa
 
         let connectedStatus = LiveStatus([
             "mode": "connected",
-            "languageMode": "zh",
-            "translationEnabled": true,
             "pricingRevision": "feed-20261119-sha",
             "oauthClientConfigured": true,
             "accountsRevision": 7,
@@ -448,23 +464,22 @@ import Cocoa
         ])
         check(connectedStatus.pricingRevision == "feed-20261119-sha", "LiveStatus parses pricingRevision")
         check(connectedStatus.oauthClientConfigured == true, "LiveStatus parses oauthClientConfigured=true")
-        check(connectedStatus.accountsRevision == "7" && connectedStatus.enabled == true && connectedStatus.color == .systemGreen, "Connected LiveStatus parses accountsRevision, enabled state, and green indicator")
+        check(connectedStatus.accountsRevision == "7" && connectedStatus.isConnected == true && connectedStatus.color == .systemGreen, "Connected LiveStatus parses accountsRevision, connected state, and green indicator")
 
         L10n.shared.setLanguage("zh-Hans", notify: false)
         let debugPortMissingZh = LiveStatus([
             "mode": "debug-port-missing",
-            "translationEnabled": true,
             "pricingRevision": "rev-debug",
             "oauthClientConfigured": false
         ])
-        check(debugPortMissingZh.enabled == false, "debug-port-missing must force enabled=false even when translationEnabled=true")
+        check(debugPortMissingZh.isConnected == false, "debug-port-missing must report isConnected=false")
         check(debugPortMissingZh.title == "未开启调试端口", "Chinese debug-port-missing title matches L10n asset")
         check(debugPortMissingZh.color == .systemOrange, "debug-port-missing indicator color must be systemOrange")
         check(debugPortMissingZh.pricingRevision == "rev-debug" && debugPortMissingZh.oauthClientConfigured == false, "debug-port-missing retains pricingRevision and oauthClientConfigured=false")
 
         L10n.shared.setLanguage("en", notify: false)
-        let debugPortMissingEn = LiveStatus(["mode": "debug-port-missing", "locale": "en", "translationEnabled": true])
-        check(debugPortMissingEn.enabled == false && debugPortMissingEn.title == "Debug Port Not Enabled" && debugPortMissingEn.color == .systemOrange, "English debug-port-missing status maps cleanly")
+        let debugPortMissingEn = LiveStatus(["mode": "debug-port-missing", "locale": "en"])
+        check(debugPortMissingEn.isConnected == false && debugPortMissingEn.title == "Debug Port Not Enabled" && debugPortMissingEn.color == .systemOrange, "English debug-port-missing status maps cleanly")
         L10n.shared.setLanguage("zh-Hans", notify: false)
 
         // Reset time parsing, live local countdown, and overdue reset detection
@@ -679,6 +694,23 @@ import Cocoa
         check(d33Contract.coreGroups.map(\.key) == ["gemini", "claude"], "D3-3: coreGroups must retain core pools regardless of availability")
         check(d33Contract.standaloneGroups.map(\.key) == ["argon"], "D3-3: standaloneGroups must filter out disabled and unreported nil-percentage standalone groups")
         check(d33Contract.displayGroups.map(\.key) == ["gemini", "claude", "argon"], "D3-3: displayGroups must match filtered core + standalone groups")
+
+        // Tier classification parity with Node subscription-tier.ts (MAX + word-boundary matching)
+        check(AccountIdentity.normalizeTier("MAX") == "MAX", "MAX tier normalizes to MAX")
+        check(AccountIdentity.normalizeTier("google-ai-max") == "MAX", "Hyphenated MAX tier normalizes to MAX")
+        check(AccountIdentity.normalizeTier("max_trial") == "MAX", "MAX takes priority over TRIAL")
+        check(AccountIdentity.normalizeTier("pro-trial") == "PRO", "PRO takes priority over TRIAL")
+        check(AccountIdentity.normalizeTier("google_ai_teams") == "TEAM", "TEAMS token normalizes to TEAM")
+        check(AccountIdentity.normalizeTier("FREEDOM") == "", "FREEDOM must not match FREE")
+        check(AccountIdentity.normalizeTier("profile-starter") == "FREE", "profile-starter must match STARTER (FREE), not PRO")
+        check(AccountIdentity.normalizeTier("profile_custom") == "", "profile_custom must not match PRO")
+        check(QuotaPresentation.normalizeMonitoredAlias("gpt") == "claude", "gpt alias normalizes to claude")
+        let maxScope = QuotaPresentation.activeScopeProfile(["subscription_tier": "google-ai-max"])
+        check(maxScope.isUltra && !maxScope.isPro && !maxScope.isFree, "MAX tier maps to isUltra scope profile")
+        let freedomScope = QuotaPresentation.activeScopeProfile(["subscription_tier": "FREEDOM"])
+        check(!freedomScope.isUltra && !freedomScope.isPro && !freedomScope.isFree, "FREEDOM must not classify as FREE/PRO/ULTRA")
+        let profileStarterScope = QuotaPresentation.activeScopeProfile(["subscription_tier": "profile-starter"])
+        check(!profileStarterScope.isPro && profileStarterScope.isFree, "profile-starter must classify as FREE, not PRO")
 
         print("\(assertionCount) native quota assertions passed")
     }

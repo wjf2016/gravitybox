@@ -1,8 +1,7 @@
 use crate::antigravity::resolve_win_helper_exe;
 use crate::config::load_config;
 use crate::ipc_pipe::{
-    read_ipc_session, resolve_log_dir, send_session_ndjson_request, strip_verbatim_prefix,
-    PipeError,
+    read_ipc_session, resolve_log_dir, send_session_ndjson_request, strip_verbatim_prefix, PipeError,
 };
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -69,12 +68,7 @@ pub(crate) fn detect_system_preferred_locales() -> Vec<String> {
         if ok_size != 0 && buf_len > 1 && buf_len <= 4096 {
             let mut buf: Vec<u16> = vec![0; buf_len as usize];
             let ok_read = unsafe {
-                GetUserPreferredUILanguages(
-                    MUI_LANGUAGE_NAME,
-                    &mut num_langs,
-                    buf.as_mut_ptr(),
-                    &mut buf_len,
-                )
+                GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut num_langs, buf.as_mut_ptr(), &mut buf_len)
             };
             if ok_read != 0 {
                 let mut start = 0usize;
@@ -208,11 +202,7 @@ pub struct BackendManager {
 }
 
 impl BackendManager {
-    pub fn new_with_options(
-        state_dir: PathBuf,
-        resource_dir: Option<PathBuf>,
-        isolated_logs: bool,
-    ) -> Self {
+    pub fn new_with_options(state_dir: PathBuf, resource_dir: Option<PathBuf>, isolated_logs: bool) -> Self {
         let state_dir = strip_verbatim_prefix(&state_dir);
         let resource_dir = resource_dir.map(|p| strip_verbatim_prefix(&p));
         Self {
@@ -291,40 +281,39 @@ impl BackendManager {
         }
 
         // 2. Development mode: locate repo root containing `dist/main.js` and `package.json`
-        let mut search_starts: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            let clean_exe = strip_verbatim_prefix(&exe);
-            if let Some(dir) = clean_exe.parent() {
-                search_starts.push(dir.to_path_buf());
-            }
-        }
         #[cfg(debug_assertions)]
-        if let Ok(cwd) = std::env::current_dir() {
-            search_starts.push(strip_verbatim_prefix(&cwd));
-        }
-        for start in search_starts {
-            for anc in start.ancestors().take(8) {
-                let candidate_main = strip_verbatim_prefix(&anc.join("dist").join("main.js"));
-                let candidate_pkg = anc.join("package.json");
-                let candidate_tauri_conf = anc
-                    .join("windows")
-                    .join("app")
-                    .join("src-tauri")
-                    .join("tauri.conf.json");
-                if candidate_main.is_file()
-                    && candidate_pkg.is_file()
-                    && candidate_tauri_conf.is_file()
-                {
-                    let node_exe = std::env::var("GRAVITYBOX_NODE_PATH")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| strip_verbatim_prefix(Path::new(s.trim())))
-                        .unwrap_or_else(|| PathBuf::from("node"));
-                    return Some(RuntimeTarget {
-                        node_exe,
-                        main_js: candidate_main,
-                        working_dir: strip_verbatim_prefix(anc),
-                    });
+        {
+            let mut search_starts: Vec<PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                let clean_exe = strip_verbatim_prefix(&exe);
+                if let Some(dir) = clean_exe.parent() {
+                    search_starts.push(dir.to_path_buf());
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                search_starts.push(strip_verbatim_prefix(&cwd));
+            }
+            for start in search_starts {
+                for anc in start.ancestors().take(8) {
+                    let candidate_main = strip_verbatim_prefix(&anc.join("dist").join("main.js"));
+                    let candidate_pkg = anc.join("package.json");
+                    let candidate_tauri_conf = anc
+                        .join("windows")
+                        .join("app")
+                        .join("src-tauri")
+                        .join("tauri.conf.json");
+                    if candidate_main.is_file() && candidate_pkg.is_file() && candidate_tauri_conf.is_file() {
+                        let node_exe = std::env::var("GRAVITYBOX_NODE_PATH")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| strip_verbatim_prefix(Path::new(s.trim())))
+                            .unwrap_or_else(|| PathBuf::from("node"));
+                        return Some(RuntimeTarget {
+                            node_exe,
+                            main_js: candidate_main,
+                            working_dir: strip_verbatim_prefix(anc),
+                        });
+                    }
                 }
             }
         }
@@ -352,35 +341,37 @@ impl BackendManager {
                 let _ = fs::rename(&log_path, &archive_path);
             }
         }
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .ok()
+        OpenOptions::new().create(true).append(true).open(&log_path).ok()
+    }
+
+    pub(crate) fn is_ping_reply_ok(res: &Result<Value, PipeError>) -> bool {
+        matches!(
+            res,
+            Ok(val) if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        )
     }
 
     pub fn ping(&self) -> bool {
-        send_session_ndjson_request(
+        let reply = send_session_ndjson_request(
             &self.state_dir,
             &json!({ "command": "ping" }),
             Duration::from_millis(450),
-        )
-        .is_ok()
+        );
+        Self::is_ping_reply_ok(&reply)
     }
 
     fn consume_restart_budget(&self) -> Result<u32, String> {
-        let mut budget = self
-            .restart_budget
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut budget = self.restart_budget.lock().unwrap_or_else(|e| e.into_inner());
         if budget.window_start.elapsed() > RESTART_BUDGET_WINDOW {
             budget.window_start = Instant::now();
             budget.count = 0;
         }
         if budget.count >= MAX_RESTARTS_PER_WINDOW {
             return Err(
-                "后端在 60 秒内重启次数已达上限，已暂停自动重启。请排查日志后点击「重新连接」。"
-                    .to_string(),
+                crate::i18n::tr_s(
+                    "后端在 60 秒内重启次数已达上限，已暂停自动重启。请排查日志后点击「重新连接」。",
+                    "Backend restart limit reached within 60 seconds; auto-restart paused. Check logs and click Reconnect.",
+                ),
             );
         }
         budget.count += 1;
@@ -388,19 +379,13 @@ impl BackendManager {
     }
 
     fn reset_restart_budget(&self) {
-        let mut budget = self
-            .restart_budget
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut budget = self.restart_budget.lock().unwrap_or_else(|e| e.into_inner());
         budget.window_start = Instant::now();
         budget.count = 0;
     }
 
     fn peek_restart_count_in_window(&self) -> u32 {
-        let mut budget = self
-            .restart_budget
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut budget = self.restart_budget.lock().unwrap_or_else(|e| e.into_inner());
         if budget.window_start.elapsed() > RESTART_BUDGET_WINDOW {
             budget.window_start = Instant::now();
             budget.count = 0;
@@ -416,13 +401,19 @@ impl BackendManager {
         allow_budget_bypass: bool,
     ) -> Result<(), String> {
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("应用正在退出，跳过后端启动".to_string());
+            return Err(crate::i18n::tr_s(
+                "应用正在退出，跳过后端启动",
+                "Application is exiting; skipping backend startup",
+            ));
         }
         if self.ping() {
             return Ok(());
         }
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("应用正在退出，跳过后端启动".to_string());
+            return Err(crate::i18n::tr_s(
+                "应用正在退出，跳过后端启动",
+                "Application is exiting; skipping backend startup",
+            ));
         }
 
         // Check if our owned child is already running
@@ -441,11 +432,19 @@ impl BackendManager {
         }
 
         let target = self.resolve_runtime_target().ok_or_else(|| {
-            "未找到 GravityBox Node 后端 (dist/main.js)。请先运行根目录 `npm run build` 或重新安装完整包。".to_string()
+            crate::i18n::tr_s(
+                "未找到 GravityBox Node 后端 (dist/main.js)。请先运行根目录 `npm run build` 或重新安装完整包。",
+                "GravityBox Node backend (dist/main.js) not found. Run `npm run build` or reinstall the complete package.",
+            )
         })?;
 
-        fs::create_dir_all(&self.state_dir)
-            .map_err(|e| format!("无法创建 GravityBox 数据目录: {}", e))?;
+        fs::create_dir_all(&self.state_dir).map_err(|e| {
+            crate::i18n::tr_err(
+                "无法创建 GravityBox 数据目录",
+                "Unable to create GravityBox data directory",
+                e,
+            )
+        })?;
 
         let cfg = load_config(&self.state_dir);
 
@@ -485,13 +484,28 @@ impl BackendManager {
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("应用正在退出，跳过后端启动".to_string());
+            return Err(crate::i18n::tr_s(
+                "应用正在退出，跳过后端启动",
+                "Application is exiting; skipping backend startup",
+            ));
         }
 
         self.is_booting.store(true, Ordering::SeqCst);
         let child_proc = cmd.spawn().map_err(|e| {
             self.is_booting.store(false, Ordering::SeqCst);
-            format!("无法启动 GravityBox Node 后端 ({}): {}", target.node_exe.display(), e)
+            if crate::i18n::is_english() {
+                format!(
+                    "Unable to start GravityBox Node backend ({}): {}",
+                    target.node_exe.display(),
+                    e
+                )
+            } else {
+                format!(
+                    "无法启动 GravityBox Node 后端 ({}): {}",
+                    target.node_exe.display(),
+                    e
+                )
+            }
         })?;
 
         #[cfg(windows)]
@@ -576,9 +590,7 @@ impl BackendManager {
     pub(crate) fn command_timeout(command: &str) -> Duration {
         match command {
             "stop" => Duration::from_secs(30),
-            "account_switch" | "account_switch_rollback" | "auto_switch_execute" => {
-                Duration::from_secs(65)
-            }
+            "account_switch" | "account_switch_rollback" | "auto_switch_execute" => Duration::from_secs(65),
             "status" | "ping" | "task_list" => Duration::from_secs(8),
             _ => Duration::from_secs(45),
         }
@@ -586,10 +598,7 @@ impl BackendManager {
 
     /// Send an NDJSON command over the Windows Named Pipe with retry/backoff matching `native/Backend.swift`.
     pub fn request(&self, payload: Value) -> Result<Value, String> {
-        let command = payload
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let command = payload.get("command").and_then(|v| v.as_str()).unwrap_or("");
         let timeout = Self::command_timeout(command);
 
         let booting = self.is_booting.load(Ordering::SeqCst) || self.owns_process.load(Ordering::SeqCst);
@@ -617,9 +626,12 @@ impl BackendManager {
             }
         }
 
-        Err(last_err
-            .map(|e| e.message)
-            .unwrap_or_else(|| "后台尚未连接。请稍候，或点击重新连接。".to_string()))
+        Err(last_err.map(|e| e.message).unwrap_or_else(|| {
+            crate::i18n::tr_s(
+                "后台尚未连接。请稍候，或点击重新连接。",
+                "Backend not connected yet. Wait a moment or click Reconnect.",
+            )
+        }))
     }
 
     /// Internal locked child shutdown routine (PE-07): caller MUST hold `self.start_lock`.
@@ -668,7 +680,10 @@ impl BackendManager {
     pub fn restart(&self) -> Result<(), String> {
         let guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("应用正在退出，无法重启后端".to_string());
+            return Err(crate::i18n::tr_s(
+                "应用正在退出，无法重启后端",
+                "Application is exiting; unable to restart backend",
+            ));
         }
         let was_owned = self.owns_process.load(Ordering::SeqCst);
         self.reset_restart_budget();
@@ -682,7 +697,10 @@ impl BackendManager {
             let deadline = Instant::now() + Duration::from_millis(1800);
             while self.ping() && Instant::now() < deadline {
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return Err("应用正在退出，无法重启后端".to_string());
+                    return Err(crate::i18n::tr_s(
+                        "应用正在退出，无法重启后端",
+                        "Application is exiting; unable to restart backend",
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -710,143 +728,4 @@ impl Drop for BackendManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_runtime_target_and_win_helper_strip_verbatim_prefix() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let base = strip_verbatim_prefix(&std::env::temp_dir())
-            .join(format!("gb-verbatim-test-{}-{}", std::process::id(), stamp));
-        let resources = base.join("resources");
-        let runtime_dir = resources.join("runtime");
-        let core_dist = resources.join("core").join("dist");
-        fs::create_dir_all(&runtime_dir).unwrap();
-        fs::create_dir_all(&core_dist).unwrap();
-        fs::write(runtime_dir.join("node.exe"), b"stub").unwrap();
-        fs::write(core_dist.join("main.js"), b"// stub").unwrap();
-        fs::write(resources.join("gravitybox-win-helper.exe"), b"stub").unwrap();
-
-        // Simulate Tauri 2 on Windows returning a `\\?\` verbatim path from `app.path().resource_dir()`
-        let verbatim_resource_dir = PathBuf::from(format!(r"\\?\{}", base.display()));
-        let verbatim_state_dir = PathBuf::from(format!(r"\\?\{}", base.join("state").display()));
-
-        let mgr = BackendManager::new_with_options(
-            verbatim_state_dir,
-            Some(verbatim_resource_dir.clone()),
-            true,
-        );
-        assert!(
-            !mgr.state_dir.to_string_lossy().starts_with(r"\\?\"),
-            "state_dir must not contain verbatim prefix: {:?}",
-            mgr.state_dir
-        );
-        let target = mgr
-            .resolve_runtime_target()
-            .expect("should resolve portable runtime target");
-        assert!(
-            !target.node_exe.to_string_lossy().starts_with(r"\\?\"),
-            "node_exe must not contain verbatim prefix: {:?}",
-            target.node_exe
-        );
-        assert!(
-            !target.main_js.to_string_lossy().starts_with(r"\\?\"),
-            "main_js must not contain verbatim prefix: {:?}",
-            target.main_js
-        );
-        assert!(
-            !target.working_dir.to_string_lossy().starts_with(r"\\?\"),
-            "working_dir must not contain verbatim prefix: {:?}",
-            target.working_dir
-        );
-        assert_eq!(target.node_exe, runtime_dir.join("node.exe"));
-        assert_eq!(target.main_js, core_dist.join("main.js"));
-        assert_eq!(target.working_dir, resources.join("core"));
-
-        // Verify resolve_win_helper_exe also strips `\\?\` when passed a verbatim resource_dir
-        let helper = resolve_win_helper_exe(Some(&verbatim_resource_dir))
-            .expect("should resolve portable win-helper");
-        assert!(
-            !helper.to_string_lossy().starts_with(r"\\?\"),
-            "win-helper path must not contain verbatim prefix: {:?}",
-            helper
-        );
-        assert_eq!(helper, resources.join("gravitybox-win-helper.exe"));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn command_timeout_aligns_switch_rollback_and_auto_switch_to_65s() {
-        assert_eq!(BackendManager::command_timeout("account_switch"), Duration::from_secs(65));
-        assert_eq!(
-            BackendManager::command_timeout("account_switch_rollback"),
-            Duration::from_secs(65)
-        );
-        assert_eq!(
-            BackendManager::command_timeout("auto_switch_execute"),
-            Duration::from_secs(65)
-        );
-        assert_eq!(BackendManager::command_timeout("stop"), Duration::from_secs(30));
-        assert_eq!(BackendManager::command_timeout("status"), Duration::from_secs(8));
-        assert_eq!(BackendManager::command_timeout("usage_summary"), Duration::from_secs(45));
-    }
-
-    #[test]
-    fn restart_budget_trips_after_five_attempts_and_resets_cleanly() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = strip_verbatim_prefix(&std::env::temp_dir())
-            .join(format!("gb-budget-test-{}-{}", std::process::id(), stamp));
-        let mut mgr = BackendManager::new_with_options(dir.clone(), None, true);
-        mgr.disable_runtime_target = true;
-        for expected in 1..=MAX_RESTARTS_PER_WINDOW {
-            assert_eq!(mgr.consume_restart_budget().unwrap(), expected);
-        }
-        assert!(mgr.consume_restart_budget().is_err());
-        mgr.reset_restart_budget();
-        assert_eq!(mgr.consume_restart_budget().unwrap(), 1);
-        drop(mgr);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn restart_and_graceful_stop_never_deadlock_pe07() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = strip_verbatim_prefix(&std::env::temp_dir())
-            .join(format!("gb-pe07-test-{}-{}", std::process::id(), stamp));
-        let mut raw_mgr = BackendManager::new_with_options(dir.clone(), None, true);
-        // Isolate from repo-level `dist/main.js` in CI so this test never spawns a real `node` process
-        raw_mgr.disable_runtime_target = true;
-        assert!(raw_mgr.resolve_runtime_target().is_none());
-        let mgr = Arc::new(raw_mgr);
-
-        // Direct restart() when no runtime target exists must return promptly without self-deadlock
-        assert!(mgr.restart().is_err());
-
-        // Concurrent restart() + graceful_stop() must both terminate without deadlock
-        let m1 = Arc::clone(&mgr);
-        let m2 = Arc::clone(&mgr);
-        let t1 = std::thread::spawn(move || {
-            let _ = m1.restart();
-        });
-        let t2 = std::thread::spawn(move || {
-            m2.graceful_stop();
-        });
-        t1.join().expect("restart thread must not panic or deadlock");
-        t2.join().expect("graceful_stop thread must not panic or deadlock");
-        // After graceful_stop(), restart() must fail closed rather than reviving shutting_down
-        assert!(mgr.restart().is_err());
-
-        drop(mgr);
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

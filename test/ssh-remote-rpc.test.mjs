@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { syncRemoteSessionUsage } from '../dist/remote-usage-sync.js';
 import { buildLiveProbeResultFromRpc } from '../dist/account-probe.js';
 import { CdpHudBridge, buildConversationHudMetrics } from '../dist/hud.js';
 import {
@@ -14,6 +15,11 @@ import {
   parseConnectDurationSeconds,
   parseConnectTimestampSeconds,
 } from '../dist/ssh-remote-rpc.js';
+import {
+  buildPaginatedRpcLoopScript,
+  extractRemoteProjectId,
+  normalizeExecutorMetadataPayload,
+} from '../dist/ssh-remote-rpc-normalizers.js';
 import { HudInstance } from '../runtime/hud-instance.js';
 import { HUD_I18N } from '../runtime/hud-i18n.js';
 
@@ -211,6 +217,7 @@ test('SshRemoteRpcClient 在页面内强裁剪 promptSections/tools 且绝不泄
   assert.equal(trajRes.ok, true);
   assert.equal(genRes.ok, true);
   assert.equal(stepsRes.ok, true);
+  assert.ok(calls.length > 0, 'RPC calls must be recorded');
   assert.equal(calls.every(c => c.headers['x-codeium-csrf-token'] === token), true);
 
   const wireDump = JSON.stringify({ quotaRes, trajRes, genRes, stepsRes });
@@ -430,7 +437,7 @@ test('CdpHudBridge 隔离：慢远端不阻塞本机 P95、同源 remote_stale �
       remotePushed.push(m);
       return true;
     },
-  }, () => 2, 'GRAVITYBOX-localization-v1', {
+  }, () => 2, 'GRAVITYBOX-hud-v1', {
     sourceKind: 'remote',
     remoteKey: 'rk-demo',
     hostLabel: 'demo-ssh-host',
@@ -497,7 +504,7 @@ test('CdpHudBridge 隔离：慢远端不阻塞本机 P95、同源 remote_stale �
       remotePushed.push(m);
       return true;
     },
-  }, () => 2, 'GRAVITYBOX-localization-v1', {
+  }, () => 2, 'GRAVITYBOX-hud-v1', {
     sourceKind: 'remote',
     remoteKey: 'rk-demo',
     hostLabel: 'demo-ssh-host',
@@ -1093,4 +1100,280 @@ test('D6-5: src/upstream/ 防腐层与 remote-observation-store 单向隔离、�
   assert.equal(codecMod.isPlannerStepType(15), true);
   assert.equal(codecMod.isPlannerStepType('CORTEX_STEP_TYPE_PLANNER_RESPONSE'), true);
   assert.equal(codecMod.isPlannerStepType('CORTEX_STEP_TYPE_USER_INPUT'), false);
+});
+
+test('A2-01: SSH getGeneratorMetadata 与 getTrajectorySteps 拒绝矛盾分页、未知嵌套与无效元素，且兼容合法 Proto3 空对象 {}', async () => {
+  const makeRpc = (responder) =>
+    new SshRemoteRpcClient({
+      getContextId: () => 1,
+      cdp: {
+        evaluate: async (expression) =>
+          vm.runInNewContext(expression, {
+            localStorage: { getItem: () => 'fixture' },
+            fetch: async (_url, init) => ({
+              ok: true,
+              status: 200,
+              json: async () => responder(JSON.parse(init.body)),
+            }),
+            AbortController,
+            setTimeout,
+            clearTimeout,
+          }),
+      },
+    });
+
+  const ts = Math.floor(Date.now() / 1000) - 60;
+  const emptyOk = await makeRpc(() => ({})).getGeneratorMetadata('sample', 0);
+  assert.equal(emptyOk.ok, true);
+  assert.equal(emptyOk.complete, true);
+
+  const invalidGenPayloads = [
+    { generatorMetadata: [], hasMore: true },
+    { generatorMetadata: [], nextOffset: 3 },
+    { unexpectedObject: { records: [{}] } },
+    { generatorMetadata: [null] },
+    { generatorMetadata: [{}], nextOffset: 3, totalCount: 3 },
+  ];
+  for (const payload of invalidGenPayloads) {
+    const reply = await makeRpc(() => payload).getGeneratorMetadata('sample', 0);
+    assert.equal(reply.ok, false, `异常载荷应返回 ok=false: ${JSON.stringify(payload)}`);
+    assert.equal(reply.reason, 'schema_mismatch');
+
+    let calls = 0;
+    const target = {
+      remoteKey: 'remote',
+      hostLabel: 'remote',
+      environmentId: 'ssh:remote',
+      state: 'connected',
+      email: 'test@example.invalid',
+      rpcClient: {
+        getUserStatus: async () => ({ ok: true, data: { email: 'test@example.invalid' } }),
+        getAllCascadeTrajectories: async () => ({
+          ok: true,
+          data: [{ cascadeId: 'sample', trajectoryId: 'sample', stepCount: 3, lastModifiedTime: { seconds: ts } }],
+        }),
+        getGeneratorMetadata: async () =>
+          ++calls === 1
+            ? reply
+            : {
+                ok: true,
+                data: [
+                  {
+                    stepIndices: [0],
+                    createdAt: { seconds: ts },
+                    model: 'gemini-3.1-pro',
+                    usage: { inputTokens: 100, outputTokens: 20 },
+                  },
+                ],
+                complete: true,
+                nextOffset: 1,
+              },
+        getTrajectorySteps: async () => ({ ok: true, data: [], complete: true }),
+      },
+    };
+    const first = await syncRemoteSessionUsage({ target });
+    assert.equal(first.receipts.length, 0, '异常响应不得落下完成回执');
+    const receipts = Object.fromEntries(first.receipts.map((v) => [`${v.environment_id}::${v.source_id}`, v]));
+    const normalRetry = await syncRemoteSessionUsage({ target, receipts });
+    assert.equal(normalRetry.events.length, 1, `下一轮普通同步应自动补采: ${JSON.stringify(payload)}`);
+  }
+
+  const emptyStepsOk = await makeRpc(() => ({})).getTrajectorySteps('sample', 0);
+  assert.equal(emptyStepsOk.ok, true);
+  assert.equal(emptyStepsOk.complete, true);
+
+  const invalidStepPayloads = [
+    { steps: [], hasMore: true },
+    { steps: [], nextStepOffset: 3 },
+    { steps: [], stepCount: 3 },
+    { unexpectedObject: { records: [{}] } },
+    { steps: [null] },
+    { steps: [{}], nextStepOffset: 3, totalSteps: 3 },
+  ];
+  for (const payload of invalidStepPayloads) {
+    const reply = await makeRpc(() => payload).getTrajectorySteps('sample', 0);
+    assert.equal(reply.ok, false, `异常步骤载荷应返回 ok=false: ${JSON.stringify(payload)}`);
+    assert.equal(reply.reason, 'schema_mismatch');
+  }
+
+  // Non-empty step pagination honors totalCount and nextOffset aliases consistently
+  let stepPageCall = 0;
+  const pagedSteps = await makeRpc(() => {
+    stepPageCall++;
+    if (stepPageCall === 1) {
+      return {
+        steps: [{ idx: 0, type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' }],
+        nextOffset: 1,
+        totalCount: 2,
+      };
+    }
+    return {
+      steps: [{ idx: 1, type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE' }],
+      totalCount: 2,
+    };
+  }).getTrajectorySteps('sample-totalcount', 0);
+  assert.equal(pagedSteps.ok, true);
+  assert.equal(pagedSteps.complete, true);
+  assert.equal(pagedSteps.data.length, 2);
+  assert.equal(pagedSteps.nextOffset, 2);
+
+  let pageCall = 0;
+  const partialGen = await makeRpc(() => {
+    pageCall++;
+    if (pageCall === 1) {
+      return {
+        generatorMetadata: [{ executionId: 'e1', stepIndices: [0], chatModel: { model: 'gemini-3.1-pro' } }],
+        nextOffset: 1,
+        hasMore: true,
+      };
+    }
+    return { generatorMetadata: [], nextOffset: 5 };
+  }).getGeneratorMetadata('sample-p2', 0);
+  assert.equal(partialGen.ok, true);
+  assert.equal(partialGen.complete, false);
+  assert.equal(partialGen.partialReason, 'schema_mismatch');
+  assert.equal(partialGen.nextOffset, 1);
+});
+
+test('ssh-remote-rpc-normalizers: extractRemoteProjectId, normalizeExecutorMetadataPayload, and default loop options', () => {
+  assert.equal(extractRemoteProjectId(undefined), null);
+  assert.equal(extractRemoteProjectId({}), null);
+  assert.equal(extractRemoteProjectId({ projectId: '  proj-direct  ' }), 'proj-direct');
+  assert.equal(extractRemoteProjectId({ projectId: '   ', cloudaicompanionProject: '  proj-str  ' }), 'proj-str');
+  assert.equal(
+    extractRemoteProjectId({ cloudaicompanionProject: { id: '  proj-obj  ' } }),
+    'proj-obj',
+  );
+  assert.equal(extractRemoteProjectId({ cloudaicompanionProject: { id: '   ' } }), null);
+  assert.equal(extractRemoteProjectId({ cloudaicompanionProject: 42 }), null);
+
+  assert.equal(normalizeExecutorMetadataPayload(null), null);
+  assert.equal(normalizeExecutorMetadataPayload({ plannerModelName: '   ' }), null);
+  assert.deepEqual(
+    normalizeExecutorMetadataPayload({
+      planModel: 'MODEL_PLACEHOLDER_M37',
+      executionModel: 'MODEL_PLACEHOLDER_M36',
+      plannerModelName: '  Gemini 3.1 Pro  ',
+      maxContextTokens: '1000000',
+      checkpointMaxTokenLimit: 500000,
+    }),
+    {
+      planModelEnum: 1037,
+      executionModelEnum: 1036,
+      plannerModelName: 'Gemini 3.1 Pro',
+      maxContextTokens: 1000000,
+      checkpointMaxTokenLimit: 500000,
+    },
+  );
+  assert.deepEqual(normalizeExecutorMetadataPayload({ plannerModelName: 'Custom Model' }), {
+    plannerModelName: 'Custom Model',
+  });
+  assert.deepEqual(normalizeExecutorMetadataPayload({ maxContextTokens: 256000 }), {
+    maxContextTokens: 256000,
+  });
+
+  const minimalLoop = buildPaginatedRpcLoopScript({
+    rpcMethod: 'TestMethod',
+    safeOffset: 0,
+    maxPages: 1,
+    pageThreshold: 50,
+    effectiveEvalBudgetMs: 1000,
+    requestBodyExpr: '{}',
+    listField: 'items',
+    allowedEmptyKeys: ['items'],
+    totalCountKeys: ['total'],
+    nextOffsetKeys: ['nextOffset'],
+    processPageBody: 'allOut.push(...pageList);',
+  });
+  assert.ok(minimalLoop.includes('invoke("TestMethod"'));
+  assert.ok(minimalLoop.includes('|| 0'));
+});
+
+test('SshRemoteRpcClient: evaluateInWorld error classification, includeQuota=false, missing email, and executor error passthrough', async () => {
+  const noCtxClient = new SshRemoteRpcClient({
+    cdp: { evaluate: async () => ({ ok: true, data: [] }) },
+    getContextId: () => undefined,
+  });
+  assert.deepEqual(await noCtxClient.getAllCascadeTrajectories(), {
+    ok: false,
+    reason: 'context_unavailable',
+    authExpired: false,
+  });
+
+  const nonObjClient = new SshRemoteRpcClient({
+    cdp: { evaluate: async () => null },
+    getContextId: () => 9,
+  });
+  assert.deepEqual(await nonObjClient.getAllCascadeTrajectories(), {
+    ok: false,
+    reason: 'rpc_error',
+    authExpired: false,
+  });
+
+  for (const [thrown, expectedReason] of [
+    [new Error('CDP request timeout'), 'timeout'],
+    [new Error('调用超时'), 'timeout'],
+    [new Error('Protocol error -32000: Execution context was destroyed'), 'context_unavailable'],
+    [new Error('Cannot find context with specified id'), 'context_unavailable'],
+    [new Error('unexpected socket reset'), 'rpc_error'],
+    ['raw non-error failure', 'rpc_error'],
+  ]) {
+    const errClient = new SshRemoteRpcClient({
+      cdp: {
+        evaluate: async () => {
+          throw thrown;
+        },
+      },
+      getContextId: () => 9,
+    });
+    const res = await errClient.getExecutorMetadata('conv-err');
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, expectedReason);
+    assert.equal(res.authExpired, false);
+    assert.ok(typeof res.error === 'string' && res.error.length > 0);
+  }
+
+  const { cdp: cdpNoQuota, calls: noQuotaCalls } = createInPageHarness({
+    routes: {
+      GetUserStatus: {
+        status: 200,
+        body: {
+          userStatus: {
+            email: 'user@example.test',
+            name: 'Synthetic User',
+            cloudaicompanionProject: { id: 'proj-remote-9' },
+          },
+        },
+      },
+    },
+  });
+  const noQuotaClient = new SshRemoteRpcClient({ cdp: cdpNoQuota, getContextId: () => 42, timeoutMs: 2000 });
+  const noQuotaRes = await noQuotaClient.probeUserAndQuota({ includeQuota: false, budgetMs: 1200 });
+  assert.equal(noQuotaRes.ok, true);
+  assert.equal(noQuotaRes.data.quota.refresh_state?.projectId, 'proj-remote-9');
+  assert.deepEqual(
+    noQuotaCalls.map((c) => c.method),
+    ['GetUserStatus'],
+  );
+
+  const { cdp: cdpNoEmail } = createInPageHarness({
+    routes: {
+      GetUserStatus: { status: 200, body: { userStatus: { name: 'Missing Email' } } },
+    },
+  });
+  const noEmailClient = new SshRemoteRpcClient({ cdp: cdpNoEmail, getContextId: () => 42, timeoutMs: 2000 });
+  const noEmailRes = await noEmailClient.probeUserAndQuota({ includeQuota: false });
+  assert.equal(noEmailRes.ok, false);
+  assert.equal(noEmailRes.reason, 'rpc_error');
+  assert.equal(noEmailRes.error, 'missing_user_email');
+
+  const { cdp: cdpExecAuthErr } = createInPageHarness({
+    routes: {
+      GetCascadeTrajectoryExecutorMetadatas: { status: 401, body: {} },
+    },
+  });
+  const execErrClient = new SshRemoteRpcClient({ cdp: cdpExecAuthErr, getContextId: () => 42, timeoutMs: 2000 });
+  const execErrRes = await execErrClient.getExecutorMetadata('conv-unauth');
+  assert.equal(execErrRes.ok, false);
+  assert.equal(execErrRes.authExpired, true);
 });

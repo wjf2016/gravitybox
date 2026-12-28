@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowDownCircle,
   BarChart2,
@@ -7,12 +7,15 @@ import {
   Info,
   LayoutGrid,
   Moon,
+  RotateCw,
   Settings,
   Sun,
   Users,
 } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { Modal } from '../components/Modal';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { ToastBanner } from '../components/Toast';
 import { useAppActions, useAppShell, useLiveStatus } from '../context/AppContext';
 import type { InsightsRangeId, InsightsReportPayload, PageKey } from '../lib/types';
@@ -45,12 +48,13 @@ export function MainWindow() {
     toast,
     confirmDialog,
   } = useAppShell();
-  const { reachable, status } = useLiveStatus();
+  const { reachable, reconnecting, status } = useLiveStatus();
   const {
     setThemeMode,
     setActivePage,
     openUpdateModal,
     openAntigravity,
+    reconnectBackend,
     clearToast,
   } = useAppActions();
 
@@ -71,35 +75,18 @@ export function MainWindow() {
         updateCheck.status,
       ),
   );
-  const latestTag = updateCheck.latestVersion
-    ? (updateCheck.latestVersion.startsWith('v') ? updateCheck.latestVersion : `v${updateCheck.latestVersion}`)
-    : '';
-
-  const isConnectedByState =
-    status.connectionState === 'connected' ||
-    (!status.connectionState && (status.windows ?? 0) > 0);
-  const isConnectedNativeZh =
-    status.localizationState === 'native_upstream' && isConnectedByState;
-  const isConnectedHudOnly =
-    status.mode === 'paused' &&
-    isConnectedByState &&
-    (status.hudState === 'active' || (!status.hudState && status.hudEnabled === true));
-  const isConnectedEnglish =
-    status.mode === 'paused' &&
-    isConnectedByState &&
-    status.localizationState === 'disabled_by_locale';
 
   const statusDotColor = !reachable
     ? 'var(--danger)'
-    : isConnectedNativeZh || status.mode === 'connected' || status.mode === 'adaptive'
+    : status.mode === 'connected'
     ? 'var(--success)'
-    : isConnectedHudOnly || isConnectedEnglish
-    ? 'var(--blue-fill)'
-    : status.mode === 'debug-port-missing' || status.mode === 'unsupported'
+    : status.mode === 'debug-port-missing'
     ? 'var(--warning)'
     : 'var(--text-tertiary)';
 
   const pageScrollRef = useRef<HTMLDivElement>(null);
+  const pageScrollPositionsRef = useRef<Record<string, number>>({});
+  const prevActivePageRef = useRef<string>(activePage);
   const syncPageScrollEdge = useCallback(() => {
     const el = pageScrollRef.current;
     if (!el) return;
@@ -115,8 +102,51 @@ export function MainWindow() {
     }
   }, [activePage]);
 
-  useEffect(() => {
+  const handlePageScroll = useCallback(() => {
+    const el = pageScrollRef.current;
+    if (!el) return;
+    pageScrollPositionsRef.current[activePage] = el.scrollTop;
     syncPageScrollEdge();
+  }, [activePage, syncPageScrollEdge]);
+
+  useLayoutEffect(() => {
+    const el = pageScrollRef.current;
+    if (!el) return;
+    if (prevActivePageRef.current !== activePage) {
+      prevActivePageRef.current = activePage;
+      el.scrollTop = pageScrollPositionsRef.current[activePage] ?? 0;
+    }
+    syncPageScrollEdge();
+  }, [activePage, syncPageScrollEdge]);
+
+  useEffect(() => {
+    const el = pageScrollRef.current;
+    if (!el) return;
+    // C04: When navigating from an unmounted in-page trigger (e.g. Overview KPI / model row),
+    // prevent focus from dropping to document.body by landing it cleanly on the new page heading.
+    let focusTimer: number | undefined;
+    const focusHeadingIfDropped = (attempt: number) => {
+      if (document.querySelector('.gb-modal-overlay')) return;
+      const activeEl = document.activeElement;
+      const focusDropped = !activeEl || activeEl === document.body || !document.contains(activeEl);
+      if (!focusDropped) return;
+      const heading = el.querySelector<HTMLElement>('.gb-page-title');
+      if (heading) {
+        if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
+        heading.focus({ preventScroll: true });
+      } else if (attempt < 5) {
+        focusTimer = window.setTimeout(() => focusHeadingIfDropped(attempt + 1), 60);
+      }
+    };
+    focusTimer = window.setTimeout(() => focusHeadingIfDropped(0), 20);
+    const raf = window.requestAnimationFrame(syncPageScrollEdge);
+    const ro = new ResizeObserver(syncPageScrollEdge);
+    ro.observe(el);
+    return () => {
+      if (focusTimer !== undefined) window.clearTimeout(focusTimer);
+      window.cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
   }, [activePage, syncPageScrollEdge]);
 
   useEffect(() => {
@@ -155,7 +185,16 @@ export function MainWindow() {
                 key={key}
                 type="button"
                 className={`gb-nav-item ${active ? 'active' : ''}`}
-                onClick={() => setActivePage(key)}
+                onClick={() => {
+                  if (active) {
+                    const el = pageScrollRef.current;
+                    if (el) el.scrollTop = 0;
+                    pageScrollPositionsRef.current[key] = 0;
+                    syncPageScrollEdge();
+                  } else {
+                    setActivePage(key);
+                  }
+                }}
               >
                 <Icon size={16} strokeWidth={active ? 2.2 : 1.8} />
                 <span>{t(labelKey)}</span>
@@ -194,22 +233,10 @@ export function MainWindow() {
               >
                 {!reachable
                   ? t('sidebar.waiting_service')
-                  : isConnectedNativeZh
-                  ? t('status.connected_native_zh')
-                  : status.mode === 'connected' || status.mode === 'adaptive'
+                  : status.mode === 'connected'
                   ? t('status.connected')
                   : status.mode === 'debug-port-missing'
                   ? t('status.debug_port_missing')
-                  : status.mode === 'unsupported'
-                  ? t('status.unsupported')
-                  : status.mode === 'paused'
-                  ? status.localizationState === 'disabled_by_locale'
-                    ? isConnectedByState
-                      ? t('status.connected_english')
-                      : t('status.english_mode')
-                    : isConnectedHudOnly
-                    ? t('status.connected_hud_only')
-                    : t('status.paused')
                   : status.mode === 'starting'
                   ? t('status.starting')
                   : t('status.waiting_app')}
@@ -226,6 +253,26 @@ export function MainWindow() {
               {isDark ? <Sun size={13} /> : <Moon size={13} />}
             </button>
           </div>
+
+          {!reachable && (
+            <button
+              type="button"
+              className="gb-nav-item"
+              data-testid="win-sidebar-reconnect-btn"
+              disabled={reconnecting}
+              style={{
+                fontSize: 12.5,
+                height: 32,
+                background: 'var(--warning-soft)',
+                color: 'var(--warning)',
+                fontWeight: 600,
+              }}
+              onClick={() => void reconnectBackend()}
+            >
+              <RotateCw size={13.5} className={reconnecting ? 'gb-spin' : undefined} />
+              <span>{t('common.reconnect')}</span>
+            </button>
+          )}
 
           {hasAvailableUpdate && (
             <button
@@ -259,26 +306,28 @@ export function MainWindow() {
 
       {/* Main Scrollable Content Pane */}
       <main className="gb-main-area">
-        <div ref={pageScrollRef} className="gb-page-scroll" onScroll={syncPageScrollEdge}>
-          <Suspense fallback={<div className="gb-page-inner" aria-busy="true" />}>
-            {activePage === 'overview' && <OverviewPage />}
-            {activePage === 'accounts' && <AccountsPage />}
-            {activePage === 'usage' && <UsagePage />}
-            {activePage === 'insights' && (
-              <InsightsPage
-                range={insightsFilter.range}
-                accountId={insightsFilter.accountId}
-                environmentId={insightsFilter.environmentId}
-                cachedSession={insightsSessionCache}
-                onRangeChange={(range) => setInsightsFilter((prev) => ({ ...prev, range }))}
-                onAccountChange={(accountId) => setInsightsFilter((prev) => ({ ...prev, accountId }))}
-                onEnvironmentChange={(environmentId) => setInsightsFilter((prev) => ({ ...prev, environmentId }))}
-                onCacheReport={setInsightsSessionCache}
-              />
-            )}
-            {activePage === 'settings' && <SettingsPage />}
-            {activePage === 'about' && <AboutPage />}
-          </Suspense>
+        <div ref={pageScrollRef} className="gb-page-scroll" onScroll={handlePageScroll}>
+          <ErrorBoundary key={activePage} locale={locale}>
+            <Suspense fallback={<PageSkeleton />}>
+              {activePage === 'overview' && <OverviewPage />}
+              {activePage === 'accounts' && <AccountsPage />}
+              {activePage === 'usage' && <UsagePage />}
+              {activePage === 'insights' && (
+                <InsightsPage
+                  range={insightsFilter.range}
+                  accountId={insightsFilter.accountId}
+                  environmentId={insightsFilter.environmentId}
+                  cachedSession={insightsSessionCache}
+                  onRangeChange={(range) => setInsightsFilter((prev) => ({ ...prev, range }))}
+                  onAccountChange={(accountId) => setInsightsFilter((prev) => ({ ...prev, accountId }))}
+                  onEnvironmentChange={(environmentId) => setInsightsFilter((prev) => ({ ...prev, environmentId }))}
+                  onCacheReport={setInsightsSessionCache}
+                />
+              )}
+              {activePage === 'settings' && <SettingsPage />}
+              {activePage === 'about' && <AboutPage />}
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </main>
 

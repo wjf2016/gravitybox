@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, open } from 'node:fs/promises';
+import { lstat, mkdir, readdir, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicJson } from './files.js';
 import { bt } from './i18n.js';
-import { atomicRenameWithRetry, isOwnedByCurrentUser, pathsEqual } from './platform/index.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, pathsEqual, safeOpenFlagsNoFollow } from './platform/index.js';
 export interface JournalMove {
     from: string;
     to: string;
+    kind?: 'file' | 'directory';
     identity?: string;
     destIdentity?: string;
     initialDestIdentity?: string;
@@ -19,36 +20,37 @@ interface MoveTransaction {
     purpose: 'clear' | 'restore';
     moves: JournalMove[];
 }
-export type MaintenanceManifest = Record<string, any> & {
+export type MaintenanceManifest = Record<string, unknown> & {
     transaction?: MoveTransaction;
+    clearEvidence?: { moves: JournalMove[] };
 };
 export type JournalMoveFn = (from: string, to: string) => Promise<void>;
 
-const MAX_FULL_HASH_BYTES = 4 * 1024 * 1024;
+const LEGACY_INLINE_HASH_BYTES = 4 * 1024 * 1024;
 const STREAM_HASH_CHUNK_BYTES = 256 * 1024;
-const MAX_DIR_FINGERPRINT_ENTRIES = 5000;
+const LEGACY_INLINE_DIR_ENTRIES = 5000;
 
 async function defaultMovePath(from: string, to: string): Promise<void> {
     await atomicRenameWithRetry(from, to, { allowCrossDevice: true });
 }
 
 /** Stream full SHA-256 over the entire file in bounded chunks so large files never suffer blind spots outside sample windows. */
-async function hashFileContent(filePath: string, size: number): Promise<string> {
+async function hashFileContent(filePath: string, size: number, expectedIdentity?: { dev: number; ino: number }): Promise<string> {
     const hash = createHash('sha256');
     hash.update(`file:${size}:`);
     if (size === 0) {
         return hash.digest('hex');
     }
-    if (size <= MAX_FULL_HASH_BYTES) {
-        hash.update(await readFile(filePath));
-        return hash.digest('hex');
-    }
-    const fh = await open(filePath, 'r');
+    const fh = await open(filePath, safeOpenFlagsNoFollow());
     try {
-        const chunkBuf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
+        const fst = await fh.stat();
+        if (!fst.isFile() || (expectedIdentity && (fst.dev !== expectedIdentity.dev || fst.ino !== expectedIdentity.ino))) {
+            throw Error(bt('maintenance.journal.err.path_changed_during'));
+        }
+        const chunkBuf = Buffer.allocUnsafe(Math.min(STREAM_HASH_CHUNK_BYTES, size));
         let offset = 0;
         while (offset < size) {
-            const toRead = Math.min(STREAM_HASH_CHUNK_BYTES, size - offset);
+            const toRead = Math.min(chunkBuf.length, size - offset);
             const { bytesRead } = await fh.read(chunkBuf, 0, toRead, offset);
             if (bytesRead <= 0) break;
             hash.update(chunkBuf.subarray(0, bytesRead));
@@ -58,12 +60,14 @@ async function hashFileContent(filePath: string, size: number): Promise<string> 
             throw Error(bt('maintenance.journal.err.path_changed_during'));
         }
     } finally {
-        await fh.close().catch(() => {});
+        try {
+            await fh.close();
+        } catch {}
     }
     return hash.digest('hex');
 }
 
-async function computePathFingerprint(targetPath: string): Promise<{ size: number; digest: string; precision: 'full' | 'partial' } | null> {
+export async function computePathFingerprint(targetPath: string): Promise<{ size: number; digest: string; precision: 'full' | 'partial'; kind: 'file' | 'directory' } | null> {
     let rootStat;
     try {
         rootStat = await lstat(targetPath);
@@ -77,56 +81,73 @@ async function computePathFingerprint(targetPath: string): Promise<{ size: numbe
     if (rootStat.isFile()) {
         return {
             size: rootStat.size,
-            digest: await hashFileContent(targetPath, rootStat.size),
+            digest: await hashFileContent(targetPath, rootStat.size, { dev: rootStat.dev, ino: rootStat.ino }),
             precision: 'full',
+            kind: 'file',
         };
     }
     if (!rootStat.isDirectory()) {
         return null;
     }
     let totalBytes = 0;
-    let hashedBytes = 0;
     let count = 0;
-    let isPartial = false;
-    const entries: string[] = [];
-    const walk = async (dir: string, relPrefix: string): Promise<boolean> => {
-        const names = (await readdir(dir)).sort();
+    // Keep legacy in-memory entry list for small directories (<=4 MiB and <=5000 entries) so
+    // existing snapshots created by earlier versions remain byte-for-byte digest-compatible;
+    // seamlessly switch to O(1)-memory streaming full SHA-256 digest above either threshold
+    // with zero truncation and full per-file content verification.
+    let legacyEntries: string[] | null = [];
+    const streamHash = createHash('sha256');
+    streamHash.update('dir-stream-v1:\n');
+
+    const stack: Array<{ dir: string; relPrefix: string }> = [{ dir: targetPath, relPrefix: '' }];
+    while (stack.length > 0) {
+        const current = stack.pop()!;
+        const names = (await readdir(current.dir)).sort();
+        const childDirs: Array<{ dir: string; relPrefix: string }> = [];
         for (const name of names) {
-            if (++count > MAX_DIR_FINGERPRINT_ENTRIES) return false;
-            const full = join(dir, name);
-            const rel = relPrefix ? `${relPrefix}/${name}` : name;
+            count += 1;
+            const full = join(current.dir, name);
+            const rel = current.relPrefix ? `${current.relPrefix}/${name}` : name;
             const st = await lstat(full);
             if (st.isSymbolicLink()) {
                 throw Error(bt('maintenance.journal.err.symlink'));
             }
+            let line: string;
             if (st.isDirectory()) {
-                entries.push(`d:${rel}`);
-                const ok = await walk(full, rel);
-                if (!ok) return false;
+                line = `d:${rel}`;
+                childDirs.push({ dir: full, relPrefix: rel });
             } else if (st.isFile()) {
                 totalBytes += st.size;
-                let filePart = '';
-                if (hashedBytes + st.size <= MAX_FULL_HASH_BYTES) {
-                    hashedBytes += st.size;
-                    filePart = `:${await hashFileContent(full, st.size)}`;
-                } else {
-                    isPartial = true;
-                }
-                entries.push(`f:${rel}:${st.size}${filePart}`);
+                const fileDigest = await hashFileContent(full, st.size, { dev: st.dev, ino: st.ino });
+                line = `f:${rel}:${st.size}:${fileDigest}`;
             } else {
-                entries.push(`o:${rel}`);
+                line = `o:${rel}`;
+            }
+            streamHash.update(line).update('\n');
+            if (legacyEntries !== null) {
+                if (count > LEGACY_INLINE_DIR_ENTRIES || totalBytes > LEGACY_INLINE_HASH_BYTES) {
+                    legacyEntries = null;
+                } else {
+                    legacyEntries.push(line);
+                }
             }
         }
-        return true;
-    };
-    const complete = await walk(targetPath, '');
-    if (!complete) return null;
-    const hash = createHash('sha256');
-    hash.update(`dir:${totalBytes}:${entries.length}:`);
-    for (const line of entries) {
-        hash.update(line).update('\n');
+        // Push subdirectories in reverse lexical order so iterative DFS matches recursive order.
+        for (let i = childDirs.length - 1; i >= 0; i -= 1) {
+            stack.push(childDirs[i]!);
+        }
     }
-    return { size: totalBytes, digest: hash.digest('hex'), precision: isPartial ? 'partial' : 'full' };
+
+    if (legacyEntries !== null) {
+        const legacyHash = createHash('sha256');
+        legacyHash.update(`dir:${totalBytes}:${legacyEntries.length}:`);
+        for (const line of legacyEntries) {
+            legacyHash.update(line).update('\n');
+        }
+        return { size: totalBytes, digest: legacyHash.digest('hex'), precision: 'full', kind: 'directory' };
+    }
+    streamHash.update(`end:${totalBytes}:${count}\n`);
+    return { size: totalBytes, digest: streamHash.digest('hex'), precision: 'full', kind: 'directory' };
 }
 
 async function identity(path: string): Promise<string | null> {
@@ -306,6 +327,7 @@ export async function executeMoves(
         }
         const fp = await computePathFingerprint(move.from);
         if (fp) {
+            move.kind = fp.kind;
             move.size = fp.size;
             move.digest = fp.digest;
             move.digestPrecision = fp.precision;
@@ -313,7 +335,13 @@ export async function executeMoves(
         simulated.set(move.from, null);
         simulated.set(move.to, source);
     }
-    manifest.transaction = { phase: 'prepared', purpose: committedPatch.restoredAt ? 'restore' : 'clear', moves };
+    const purpose: 'clear' | 'restore' = committedPatch.restoredAt ? 'restore' : 'clear';
+    if (purpose === 'clear') {
+        manifest.clearEvidence = { moves: moves.map(m => ({ ...m })) };
+    } else if (!manifest.clearEvidence && manifest.transaction?.purpose === 'clear' && manifest.transaction.phase === 'committed') {
+        manifest.clearEvidence = { moves: manifest.transaction.moves.map(m => ({ ...m })) };
+    }
+    manifest.transaction = { phase: 'prepared', purpose, moves };
     // Durable write-ahead plan covers crashes after rename but before the next status write.
     await persist(path, manifest);
     try {
@@ -342,21 +370,54 @@ export async function executeMoves(
         throw error;
     }
 }
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+
 export async function readMaintenanceManifest(path: string): Promise<MaintenanceManifest> {
-    const stat = await lstat(path);
-    if (!stat.isFile() || stat.isSymbolicLink() || !isOwnedByCurrentUser(stat))
+    const lst = await lstat(path);
+    if (!lst.isFile() || lst.isSymbolicLink() || !isOwnedByCurrentUser(lst) || lst.size > MAX_MANIFEST_BYTES) {
         throw Error(bt('maintenance.journal.err.manifest_identity'));
-    const manifest = JSON.parse(await readFile(path, 'utf8')) as MaintenanceManifest;
-    if (manifest.transaction && (!Array.isArray(manifest.transaction.moves) || !['prepared', 'committed', 'rolled-back', 'recovery-required'].includes(manifest.transaction.phase)
-        || manifest.transaction.moves.some(move =>
-            typeof move.from !== 'string'
-            || typeof move.to !== 'string'
-            || !/^\d+:\d+$/.test(move.identity ?? '')
-            || (move.destIdentity !== undefined && (typeof move.destIdentity !== 'string' || !/^\d+:\d+$/.test(move.destIdentity)))
-            || (move.initialDestIdentity !== undefined && (typeof move.initialDestIdentity !== 'string' || !/^\d+:\d+$/.test(move.initialDestIdentity)))
-            || (move.size !== undefined && (typeof move.size !== 'number' || !Number.isSafeInteger(move.size) || move.size < 0))
-            || (move.digest !== undefined && (typeof move.digest !== 'string' || !/^[a-f0-9]{64}$/.test(move.digest)))
-        )))
+    }
+    let raw: string;
+    let fh;
+    try {
+        fh = await open(path, safeOpenFlagsNoFollow());
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ELOOP') {
+            throw Error(bt('maintenance.journal.err.manifest_identity'));
+        }
+        throw error;
+    }
+    try {
+        const st = await fh.stat();
+        const identityChanged =
+            process.platform !== 'win32' && (st.dev !== lst.dev || st.ino !== lst.ino);
+        if (!st.isFile() || !isOwnedByCurrentUser(st) || st.size > MAX_MANIFEST_BYTES || identityChanged) {
+            throw Error(bt('maintenance.journal.err.manifest_identity'));
+        }
+        raw = (await fh.readFile()).toString('utf8');
+    } finally {
+        try {
+            await fh.close();
+        } catch {}
+    }
+    const manifest = JSON.parse(raw) as MaintenanceManifest;
+    const validateMoves = (rawMoves: unknown): boolean =>
+        Array.isArray(rawMoves) &&
+        !rawMoves.some(move =>
+            !move ||
+            typeof move !== 'object' ||
+            typeof (move as JournalMove).from !== 'string' ||
+            typeof (move as JournalMove).to !== 'string' ||
+            !/^\d+:\d+$/.test((move as JournalMove).identity ?? '') ||
+            ((move as JournalMove).kind !== undefined && (move as JournalMove).kind !== 'file' && (move as JournalMove).kind !== 'directory') ||
+            ((move as JournalMove).destIdentity !== undefined && (typeof (move as JournalMove).destIdentity !== 'string' || !/^\d+:\d+$/.test((move as JournalMove).destIdentity!))) ||
+            ((move as JournalMove).initialDestIdentity !== undefined && (typeof (move as JournalMove).initialDestIdentity !== 'string' || !/^\d+:\d+$/.test((move as JournalMove).initialDestIdentity!))) ||
+            ((move as JournalMove).size !== undefined && (typeof (move as JournalMove).size !== 'number' || !Number.isSafeInteger((move as JournalMove).size) || (move as JournalMove).size! < 0)) ||
+            ((move as JournalMove).digest !== undefined && (typeof (move as JournalMove).digest !== 'string' || !/^[a-f0-9]{64}$/.test((move as JournalMove).digest!)))
+        );
+    if (manifest.transaction && (!['prepared', 'committed', 'rolled-back', 'recovery-required'].includes(manifest.transaction.phase) || !validateMoves(manifest.transaction.moves)))
+        throw Error(bt('maintenance.journal.err.manifest_invalid'));
+    if (manifest.clearEvidence !== undefined && (!manifest.clearEvidence || typeof manifest.clearEvidence !== 'object' || !validateMoves(manifest.clearEvidence.moves)))
         throw Error(bt('maintenance.journal.err.manifest_invalid'));
     return manifest;
 }

@@ -1,41 +1,61 @@
-import { normalizeHudLocale } from './hud-i18n.js';
+import { normalizeHudLocale, HUD_I18N } from './hud-i18n.js';
+import { HUD_STYLES_CSS } from './hud-styles.js';
 import { HudInstance } from './hud-instance.js';
 import { computeUpwardPopoverPosition } from './hud-popover.js';
 import { resolveHudBootContext, createHudStandaloneGuards } from './hud-bootstrap.js';
 import {
   ANTIGRAVITY_DOM_SELECTORS,
   RESTRICTED_HUD_ROUTE,
-  URGENT_CHILD_MUTATION_SELECTOR,
-  URGENT_TARGET_ANCESTOR_SELECTOR,
-  HUD_OBSERVED_ATTRIBUTES,
-  isSubpaneVisibleInDom,
+  SIDE_QUESTION_HEADER_BUTTON_TESTIDS,
   isNodeVisibleInDom,
   findVisibleOrFirstInDom,
-  isInsideNestedSubpaneInDom,
-  isInsideFloatingComposerInDom,
   pickNonNestedInDom,
 } from './hud-dom-selectors.js';
 import {
   discoverPaneViewsInDocument,
   inferPaneContextFromDom,
   collectDomSubagentIdsFromDom,
-  pickComposerCandidateFromDom,
   resolveComposerElementFromDom,
   resolveConversationIdFromDom,
   parseContextWindowTokensValue,
-  findGlobalNonSubpaneModelTriggerInDom,
-  findModelSelectorTriggerFromDom,
   resolveActiveModelCapacityFromDom,
   resolveActiveModelFromDom,
   resolveSubagentStateFromDom,
   resolveActivityPhaseFromDom,
 } from './hud-dom-probe.js';
+import {
+  hudManagerAttachDomObservers,
+  hudManagerStartRouteTimer,
+  hudManagerClearComposerObservers,
+  hudManagerHandleContextRingMutations,
+  hudManagerHandleComposerTextMutations,
+  hudManagerSyncComposerObservers,
+} from './hud-manager-observers.js';
+import { SUBAGENT_STOP_ALL_OR_SINGLE_BUTTON_RE } from './hud-dom-activity-probe.js';
 
 /**
  * 分栏多会话 HUD 顶层生命周期管理器 (AntigravityHudManager v2.1)
- * 专注 MutationObserver 调度、路由安全守卫、多实例生命周期与 Bridge 分发；
- * 官方 DOM 选择器契约收口于 hud-dom-selectors.js，探测逻辑收口于 hud-dom-probe.js。
+ * 专注路由安全守卫、多实例生命周期与 Bridge 分发；
+ * DOM 观测器与定时器调度位于 hud-manager-observers.js，官方 DOM 选择器契约位于
+ * hud-dom-selectors.js，探测逻辑位于 hud-dom-probe.js。
  */
+
+const HUD_LAYOUT_MUTATION_ATTRS = new Set([
+  'data-side-panel-open',
+  'data-aux-pane-open',
+  'data-split-transition',
+  'hidden',
+]);
+
+function isPotentialSubagentStopButton(btn) {
+  if (!btn) return false;
+  const btnTestId = (btn.getAttribute?.('data-testid') || '').toLowerCase();
+  if (SIDE_QUESTION_HEADER_BUTTON_TESTIDS.has(btnTestId)) return false;
+  const rawLabel =
+    btn.getAttribute?.('aria-label') || btn.getAttribute?.('title') || btn.textContent || '';
+  if (!rawLabel || rawLabel.length > 96) return false;
+  return SUBAGENT_STOP_ALL_OR_SINGLE_BUTTON_RE.test(rawLabel.trim());
+}
 
 export class AntigravityHudManager {
   constructor(options = {}) {
@@ -76,183 +96,23 @@ export class AntigravityHudManager {
     this.checkRoute();
 
     const attachDomObservers = () => {
-      if (!this.active || this.mutationObserver) return;
-      if (typeof document === 'undefined' || !document.body) return;
-      if (this.enabled && !this.routeExcluded) {
-        this.reconcileMounts();
+      if (this.domReadyAbort) {
+        this.domReadyAbort.abort();
+        this.domReadyAbort = null;
       }
-      if (typeof MutationObserver !== 'function') return;
-      const isUrgentChildElement = (node) => {
-        if (!node || node.nodeType !== 1) return false;
-        if (
-          node.hasAttribute?.('data-testid') ||
-          node.hasAttribute?.('data-cascade-id') ||
-          node.hasAttribute?.('data-conversation-id') ||
-          node.hasAttribute?.('data-subagent-id') ||
-          node.hasAttribute?.('data-media-drop-scope') ||
-          node.hasAttribute?.('data-model-id') ||
-          node.hasAttribute?.('data-context-window') ||
-          node.matches?.(URGENT_CHILD_MUTATION_SELECTOR)
-        ) {
-          return true;
-        }
-        return Boolean(node.querySelector?.(URGENT_CHILD_MUTATION_SELECTOR));
-      };
-      const isUrgentChildMutation = (m, t) => {
-        if (
-          !t ||
-          t === document.body ||
-          t === document.documentElement ||
-          t.hasAttribute?.('data-cascade-id') ||
-          t.hasAttribute?.('data-conversation-id') ||
-          t.hasAttribute?.('data-subagent-id') ||
-          t.hasAttribute?.('data-media-drop-scope') ||
-          t.closest?.(URGENT_TARGET_ANCESTOR_SELECTOR)
-        ) {
-          return true;
-        }
-        const lists = [m.addedNodes, m.removedNodes];
-        for (const list of lists) {
-          if (!list || !list.length) continue;
-          const limit = Math.min(list.length, 16);
-          for (let i = 0; i < limit; i++) {
-            if (isUrgentChildElement(list[i])) return true;
+      hudManagerAttachDomObservers(this, {
+        onNonAriaAttrMutation: (attr) => {
+          if (attr === 'data-theme') {
+            for (const inst of this.instances.values()) {
+              inst.markThemeDirty?.();
+            }
+          } else if (HUD_LAYOUT_MUTATION_ATTRS.has(attr)) {
+            for (const inst of this.instances.values()) {
+              inst.markGeometryDirty?.();
+            }
           }
-        }
-        return false;
-      };
-      this.mutationObserver = new MutationObserver((mutations) => {
-        if (!this.active || !this.enabled) return;
-        if (this.reconcileTimer !== null) return;
-        let hasUrgent = false;
-        let hasAttrMutation = false;
-        let hasContentChildList = false;
-        if (Array.isArray(mutations) && mutations.length > 0) {
-          let hasRelevant = false;
-          let childChecks = 0;
-          for (const m of mutations) {
-            const t = m?.target;
-            if (
-              t &&
-              (t.classList?.contains?.('__gravitybox_hud_host__') ||
-                t.closest?.('.__gravitybox_hud_host__'))
-            ) {
-              continue;
-            }
-            if (m?.type === 'childList') {
-              hasRelevant = true;
-              if (!hasUrgent && childChecks < 32) {
-                childChecks++;
-                if (isUrgentChildMutation(m, t)) hasUrgent = true;
-                else hasContentChildList = true;
-              } else {
-                hasContentChildList = true;
-              }
-              if (hasUrgent) break;
-              continue;
-            }
-            const attr = m?.attributeName || '';
-            // attributeFilter 仅监听 data-*、hidden 与 aria-label：非 aria-label 属性全部视为紧急状态变化
-            if (attr !== 'aria-label') {
-              if (attr === 'data-theme') {
-                for (const inst of this.instances.values()) {
-                  inst.markThemeDirty?.();
-                }
-              }
-              hasRelevant = true;
-              hasUrgent = true;
-              hasAttrMutation = true;
-              break;
-            }
-            if (
-              !t ||
-              t === document.body ||
-              t === document.documentElement ||
-              typeof t.matches !== 'function'
-            ) {
-              hasRelevant = true;
-              hasAttrMutation = true;
-              continue;
-            }
-            if (
-              t.tagName === 'BUTTON' ||
-              t.getAttribute?.('role') === 'button' ||
-              t.hasAttribute?.('data-testid') ||
-              t.hasAttribute?.('data-cascade-id') ||
-              t.hasAttribute?.('data-conversation-id') ||
-              t.hasAttribute?.('data-subagent-id') ||
-              t.hasAttribute?.('data-media-drop-scope') ||
-              t.matches(ANTIGRAVITY_DOM_SELECTORS.observer.ariaRelevantMatches) ||
-              t.closest?.(ANTIGRAVITY_DOM_SELECTORS.observer.ariaRelevantAncestors)
-            ) {
-              hasRelevant = true;
-              hasAttrMutation = true;
-              if (t.tagName === 'BUTTON' || attr === 'aria-label') hasUrgent = true;
-            }
-            if (hasRelevant && hasUrgent) break;
-          }
-          if (!hasRelevant) return;
-        } else {
-          hasUrgent = true;
-        }
-
-        const delayMs = hasUrgent ? 20 : hasContentChildList && !hasAttrMutation ? 140 : 60;
-        this.reconcileTimer = setTimeout(() => {
-          this.reconcileTimer = null;
-          this.checkRoute();
-          if (this.enabled && !this.routeExcluded) {
-            this.reconcileMounts();
-          }
-        }, delayMs);
+        },
       });
-      this.mutationObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: [...HUD_OBSERVED_ATTRIBUTES],
-      });
-      // 仅对根节点 (document.body / document.documentElement, subtree: false) 监听主题 class/style，避免流式光标/动画引发全子树回调风暴
-      this.themeObserver = new MutationObserver(() => {
-        if (!this.active || !this.enabled) return;
-        for (const inst of this.instances.values()) {
-          inst.markThemeDirty?.();
-        }
-        if (this.reconcileTimer !== null) return;
-        this.reconcileTimer = setTimeout(() => {
-          this.reconcileTimer = null;
-          this.checkRoute();
-          if (this.enabled && !this.routeExcluded) {
-            this.reconcileMounts();
-          }
-        }, 60);
-      });
-      try {
-        this.themeObserver.observe(document.body, {
-          attributes: true,
-          attributeFilter: ['class', 'data-theme', 'style', 'hidden'],
-        });
-      } catch {}
-      if (document.documentElement && typeof document.documentElement.nodeType === 'number') {
-        try {
-          this.themeObserver.observe(document.documentElement, {
-            attributes: true,
-            attributeFilter: ['class', 'data-theme', 'style', 'hidden'],
-          });
-        } catch {}
-      }
-      if (!this.visibilityHandler && typeof document.addEventListener === 'function') {
-        this.visibilityHandler = () => {
-          if (!this.active || document.hidden === true) return;
-          for (const inst of this.instances.values()) {
-            inst.markThemeDirty?.();
-          }
-          this.checkRoute();
-          if (this.enabled && !this.routeExcluded) {
-            this.reconcileMounts();
-          }
-        };
-        document.addEventListener('visibilitychange', this.visibilityHandler);
-      }
     };
 
     if (typeof document !== 'undefined' && document.body) {
@@ -269,48 +129,7 @@ export class AntigravityHudManager {
       );
     }
 
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      this.lastRoutePathname = typeof window.location?.pathname === 'string' ? window.location.pathname : '';
-      this.lastSafetyReconcileAtMs = Date.now();
-      this.routeTimer = setInterval(() => {
-        if (!this.active) return;
-        if (typeof document !== 'undefined' && document.hidden === true) return;
-        if (!this.mutationObserver && typeof document !== 'undefined' && document.body) {
-          attachDomObservers();
-          return;
-        }
-        const curPath = typeof window.location?.pathname === 'string' ? window.location.pathname : '';
-        const pathChanged = curPath !== this.lastRoutePathname;
-        if (pathChanged) {
-          this.lastRoutePathname = curPath;
-        }
-        this.checkRoute();
-        if (!this.enabled || this.routeExcluded) return;
-        let needsReconcile = pathChanged || this.instances.size === 0;
-        if (!needsReconcile) {
-          for (const inst of this.instances.values()) {
-            if (!inst.host?.isConnected || !inst.targetComposer?.isConnected) {
-              needsReconcile = true;
-              break;
-            }
-          }
-        }
-        const nowMs = Date.now();
-        if (!needsReconcile && nowMs - this.lastSafetyReconcileAtMs >= 10_000) {
-          needsReconcile = true;
-          for (const inst of this.instances.values()) {
-            inst.markThemeDirty?.();
-          }
-        }
-        if (needsReconcile) {
-          this.lastSafetyReconcileAtMs = nowMs;
-          this.reconcileMounts();
-        }
-      }, 2000);
-      if (typeof this.routeTimer?.unref === 'function') {
-        this.routeTimer.unref();
-      }
-    }
+    hudManagerStartRouteTimer(this, attachDomObservers);
   }
 
   setEnabled(enabled) {
@@ -390,146 +209,19 @@ export class AntigravityHudManager {
   }
 
   clearComposerTextObservers() {
-    for (const obs of this.composerTextObservers.values()) {
-      try {
-        obs.disconnect();
-      } catch {}
-    }
-    this.composerTextObservers.clear();
-    for (const entry of this.composerContextRingObservers.values()) {
-      try {
-        entry.obs.disconnect();
-      } catch {}
-    }
-    this.composerContextRingObservers.clear();
+    hudManagerClearComposerObservers(this);
   }
 
   handleComposerContextRingMutations(mutations, ownerSlotId) {
-    if (!this.active || !this.enabled || this.routeExcluded || !ownerSlotId) return;
-    if (!Array.isArray(mutations) || mutations.length === 0) return;
-    let hasContextRingWake = false;
-    for (const m of mutations) {
-      if (m?.type === 'attributes' && m.attributeName === 'stroke-dashoffset') {
-        const t = m.target;
-        if (
-          t &&
-          typeof t.closest === 'function' &&
-          !t.closest(ANTIGRAVITY_DOM_SELECTORS.observer.contextRingSpinnerBoundary)
-        ) {
-          hasContextRingWake = true;
-          break;
-        }
-      }
-    }
-    if (!hasContextRingWake) return;
-    const nowMs = Date.now();
-    const lastAt = this.lastContextWakeupAtBySlot.get(ownerSlotId) || 0;
-    if (nowMs - lastAt >= 200) {
-      this.lastContextWakeupAtBySlot.set(ownerSlotId, nowMs);
-      const inst = this.instances.get(ownerSlotId);
-      if (inst?.currentConvId) {
-        if (typeof inst.requestSoftWake === 'function') {
-          inst.requestSoftWake();
-        } else {
-          inst.requestRefresh?.({ softWake: true });
-        }
-      }
-    }
+    hudManagerHandleContextRingMutations(this, mutations, ownerSlotId);
   }
 
   handleComposerTextMutations(mutations) {
-    if (!this.active || !this.enabled || this.routeExcluded || this.reconcileTimer !== null) return;
-    if (!Array.isArray(mutations) || mutations.length === 0) return;
-
-    let hasRelevant = false;
-    for (const m of mutations) {
-      if (m?.type !== 'characterData') continue;
-      const parent = m.target?.parentElement || m.target?.parentNode;
-      if (!parent) continue;
-      if (
-        parent.classList?.contains?.('__gravitybox_hud_host__') ||
-        parent.closest?.('.__gravitybox_hud_host__')
-      ) {
-        continue;
-      }
-      if (parent.closest?.(ANTIGRAVITY_DOM_SELECTORS.composer.editableControl)) {
-        continue;
-      }
-      if (parent.closest?.(ANTIGRAVITY_DOM_SELECTORS.model.composerMutationTrigger)) {
-        hasRelevant = true;
-        break;
-      }
-    }
-    if (!hasRelevant) return;
-
-    this.reconcileTimer = setTimeout(() => {
-      this.reconcileTimer = null;
-      this.checkRoute();
-      if (this.active && this.enabled && !this.routeExcluded) {
-        this.reconcileMounts();
-      }
-    }, 20);
+    hudManagerHandleComposerTextMutations(this, mutations);
   }
 
   syncComposerTextObservers(composerToSlot) {
-    const canObserve =
-      typeof MutationObserver === 'function' && this.active && this.enabled && !this.routeExcluded;
-    const isMap = composerToSlot instanceof Map;
-    for (const [composer, obs] of this.composerTextObservers.entries()) {
-      if (!canObserve || !composerToSlot.has(composer)) {
-        try {
-          obs.disconnect();
-        } catch {}
-        this.composerTextObservers.delete(composer);
-      }
-    }
-    for (const [composer, entry] of this.composerContextRingObservers.entries()) {
-      if (!canObserve || !composerToSlot.has(composer)) {
-        try {
-          entry.obs.disconnect();
-        } catch {}
-        this.composerContextRingObservers.delete(composer);
-      } else if (isMap) {
-        entry.slotId = composerToSlot.get(composer) || entry.slotId;
-      }
-    }
-    if (!canObserve) return;
-
-    const entries = isMap
-      ? [...composerToSlot.entries()]
-      : [...composerToSlot].map((c) => [c, null]);
-    for (const [composer, slotId] of entries) {
-      if (!this.composerTextObservers.has(composer)) {
-        const obs = new MutationObserver((mutations) => this.handleComposerTextMutations(mutations));
-        try {
-          obs.observe(composer, { characterData: true, subtree: true });
-          this.composerTextObservers.set(composer, obs);
-        } catch {
-          try {
-            obs.disconnect();
-          } catch {}
-        }
-      }
-      if (slotId && !this.composerContextRingObservers.has(composer)) {
-        const entry = { obs: null, slotId };
-        const ringObs = new MutationObserver((mutations) =>
-          this.handleComposerContextRingMutations(mutations, entry.slotId)
-        );
-        entry.obs = ringObs;
-        try {
-          ringObs.observe(composer, {
-            attributes: true,
-            attributeFilter: ['stroke-dashoffset'],
-            subtree: true,
-          });
-          this.composerContextRingObservers.set(composer, entry);
-        } catch {
-          try {
-            ringObs.disconnect();
-          } catch {}
-        }
-      }
-    }
+    hudManagerSyncComposerObservers(this, composerToSlot);
   }
 
   /**
@@ -616,11 +308,26 @@ export class AntigravityHudManager {
       })
       .filter((p) => p.composer);
     const activeSlots = new Set(panes.map((p) => p.slotId));
+    let paneTopologyChanged = false;
     for (const [slot, instance] of this.instances) {
       if (!activeSlots.has(slot)) {
         instance.dispose();
         this.instances.delete(slot);
         this.lastContextWakeupAtBySlot.delete(slot);
+        paneTopologyChanged = true;
+      }
+    }
+    if (!paneTopologyChanged) {
+      for (const p of panes) {
+        if (!this.instances.has(p.slotId)) {
+          paneTopologyChanged = true;
+          break;
+        }
+      }
+    }
+    if (paneTopologyChanged) {
+      for (const instance of this.instances.values()) {
+        instance.markGeometryDirty?.();
       }
     }
     this.syncComposerTextObservers(new Map(panes.map((p) => [p.composer, p.slotId])));
@@ -648,23 +355,25 @@ export class AntigravityHudManager {
       const modelCapacity =
         this.resolveActiveModelCapacity(probeRoot, effectiveViewCount) ??
         (externalComposer ? this.resolveActiveModelCapacity(externalComposer, effectiveViewCount) : undefined);
-      const collectVisibleButtons = (root) => {
+      const visCache = isSubpane ? new WeakMap() : null;
+      const collectStopCandidateButtons = (root, excludeSubpaneTabs = false) => {
         if (!root || typeof root.querySelectorAll !== 'function') return [];
         const raw = root.querySelectorAll(ANTIGRAVITY_DOM_SELECTORS.activity.interactiveButtons);
         const list = raw ? (typeof raw[Symbol.iterator] === 'function' ? [...raw] : Array.from(raw)) : [];
-        return isSubpane ? list.filter((b) => this.isNodeVisibleInDom(b, view)) : list;
+        const matched = [];
+        for (const btn of list) {
+          if (!isPotentialSubagentStopButton(btn)) continue;
+          if (excludeSubpaneTabs && btn.closest?.(ps.subpaneTabBoundary)) continue;
+          if (isSubpane && !this.isNodeVisibleInDom(btn, view, visCache)) continue;
+          matched.push(btn);
+        }
+        return matched;
       };
-      const sharedButtons = collectVisibleButtons(probeRoot);
-      const composerButtons = externalComposer ? collectVisibleButtons(externalComposer) : [];
+      const sharedButtons = collectStopCandidateButtons(probeRoot);
+      const composerButtons = externalComposer ? collectStopCandidateButtons(externalComposer) : [];
       const headerButtons =
         isSubpane && paneKind === 'subagent' && probeRoot !== view && typeof view.querySelectorAll === 'function'
-          ? (() => {
-              const raw = view.querySelectorAll(ANTIGRAVITY_DOM_SELECTORS.activity.interactiveButtons);
-              const list = raw ? (typeof raw[Symbol.iterator] === 'function' ? [...raw] : Array.from(raw)) : [];
-              return list.filter(
-                (b) => !b.closest?.(ps.subpaneTabBoundary) && this.isNodeVisibleInDom(b, view)
-              );
-            })()
+          ? collectStopCandidateButtons(view, true)
           : [];
       const mergedButtons =
         composerButtons.length > 0 || headerButtons.length > 0
@@ -698,7 +407,7 @@ export class AntigravityHudManager {
         this.instances.set(slotId, instance);
         instance.mount(composer);
       } else {
-        instance.reconcile(composer, { skipThemeCheck: true });
+        instance.reconcile(composer, { skipThemeCheck: true, skipGeometryCheck: true });
       }
       instance.isSubpane = isSubpane;
       instance.paneKind = paneKind;
@@ -736,24 +445,12 @@ export class AntigravityHudManager {
     }
   }
 
-  isSubpaneVisible(subpane) {
-    return isSubpaneVisibleInDom(subpane);
-  }
-
-  isNodeVisibleInDom(el, stopAt = null) {
-    return isNodeVisibleInDom(el, stopAt);
+  isNodeVisibleInDom(el, stopAt = null, visibilityCache = null) {
+    return isNodeVisibleInDom(el, stopAt, visibilityCache);
   }
 
   findVisibleOrFirst(root, selector) {
     return findVisibleOrFirstInDom(root, selector);
-  }
-
-  isInsideNestedSubpane(view, node) {
-    return isInsideNestedSubpaneInDom(view, node);
-  }
-
-  isInsideFloatingComposer(node) {
-    return isInsideFloatingComposerInDom(node);
   }
 
   inferPaneContext(view, options = {}) {
@@ -768,10 +465,6 @@ export class AntigravityHudManager {
     return collectDomSubagentIdsFromDom(scopedView, mainPaneCount);
   }
 
-  pickComposerCandidate(view, selector) {
-    return pickComposerCandidateFromDom(view, selector);
-  }
-
   resolveComposerElement(view) {
     return resolveComposerElementFromDom(view);
   }
@@ -782,14 +475,6 @@ export class AntigravityHudManager {
 
   parseContextWindowTokens(raw) {
     return parseContextWindowTokensValue(raw);
-  }
-
-  findGlobalNonSubpaneModelTrigger() {
-    return findGlobalNonSubpaneModelTriggerInDom();
-  }
-
-  findModelSelectorTrigger(view, totalViews = 1) {
-    return findModelSelectorTriggerFromDom(view, totalViews);
   }
 
   resolveActiveModelCapacity(view, totalViews = 1) {
@@ -893,6 +578,10 @@ export class AntigravityHudManager {
       globalThis.__GRAVITYBOX_HUD_V1__.reconcileMounts?.();
       return;
     }
+    try {
+      globalThis.__GRAVITYBOX_HUD_V1__.dispose?.();
+    } catch {}
+  } else if (globalThis.__GRAVITYBOX_HUD_V1__) {
     try {
       globalThis.__GRAVITYBOX_HUD_V1__.dispose?.();
     } catch {}

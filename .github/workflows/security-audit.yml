@@ -1,0 +1,45 @@
+name: Weekly Security & Supply Chain Audit
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflow-and-deps:
+    name: Workflow & Dependency Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install & Verify Pinned External Security CLIs (actionlint / zizmor / cargo-deny)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="$RUNNER_TEMP/sec-bin"
+          node tools/gate/install-security-clis.mjs --dest "$BIN_DIR"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Audit GitHub Workflows
+        run: node tools/gate/workflow-audit.mjs --require-external
+
+      - name: Audit Node & Rust Dependencies & Security Allowlist
+        run: node tools/gate/dep-audit.mjs --online --strict --require-external
+
+      - name: Verify Privacy Gate
+        run: node tools/check-privacy.mjs

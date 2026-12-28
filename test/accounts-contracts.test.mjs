@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AccountsManager, projectAccountForIpc, computeAccountRevision } from "../dist/accounts.js";
-import { getGoogleClientId, getGoogleClientSecret } from "../dist/account-cloud.js";
+import { getGoogleClientId, getGoogleClientSecret } from "../dist/account-oauth.js";
 import { once } from "node:events";
 import { AccountSwitchService } from "../dist/account-switch.js";
 import { recoverFileSet, commitAccountAndIndex, recoverAccountCommit } from "../dist/files.js";
@@ -71,9 +71,7 @@ describeContractGroup("账号与事务 · audit-p2-accounts", { concurrency: fal
 process.env.GRAVITYBOX_PROBE_LS = 'false';
 
 async function sandbox(prefix = 'gb-p2-accounts-') {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  await mkdir(join(dir, '词典'), { recursive: true });
-  return dir;
+  return mkdtemp(join(tmpdir(), prefix));
 }
 
 async function accountFile(dir, id) {
@@ -325,7 +323,7 @@ test('P1-39 & P1-41: 损坏账号文件可正常删除且不写留档；decodeTo
   await assert.rejects(access(join(dir, 'accounts-removed')));
 
   // P1-41: decodeTopicRow 面对前置 wire type 0 / 1 / 5 / 2 (非 field 1) 字段仍能跳过并提取目标 sentinel
-  const { decodeTopicRow } = await import('../dist/account-state.js');
+  const { decodeTopicRow } = await import('../dist/upstream/state-vscdb-schema.js');
   const { ProtobufWriter } = await import('../dist/protobuf.js');
   const targetPayload = Buffer.from('forward-compat-payload', 'utf8');
   const rowMsg = ProtobufWriter.encodeString(1, targetPayload.toString('base64'));
@@ -872,7 +870,7 @@ test('P1-16 & P1-20: 落盘配额告警/错误跨语种动态重翻译并语义�
       bt('account_cloud.warn.carried', { name: 'Claude', iso: '2026-11-15T00:00:00.000Z' }),
       bt('account_cloud.warn.budget_timeout'),
       bt('account_cloud.warn.fallback_endpoint'),
-      bt('account_cloud.warn.argon_disabled'),
+      bt('account_quota.warn.argon_disabled'),
       `UNVERIFIED_CLOUD_SCOPE: ${bt('account_cloud.err.http_3501')}`,
       'UNVERIFIED_CLOUD_SCOPE: HTTP 403',
     ],
@@ -893,8 +891,39 @@ test('P1-16 & P1-20: 落盘配额告警/错误跨语种动态重翻译并语义�
   assert.ok(overview.quotaWarnings.some(w => w.startsWith('REFRESH_BUDGET_TIMEOUT: Quota refresh exceeded overall budget')));
   assert.ok(overview.quotaWarnings.some(w => w.startsWith('FALLBACK_ENDPOINT: Production endpoint failed')));
   assert.ok(!overview.quotaWarnings.some(w => /[\u4e00-\u9fff]/.test(w)), `切为英文后不得残留中文告警: ${JSON.stringify(overview.quotaWarnings)}`);
-  assert.ok(projected.quota.quota_warnings.some(w => w === 'UNVERIFIED_CLOUD_SCOPE: HTTP 403 (Official product license verification failed, error 3501; check this account in the official app)'));
+  assert.ok(projected.quota.quota_warnings.some(w => w === 'UNVERIFIED_CLOUD_SCOPE: Official product license verification failed; check this account in the official app'));
   assert.equal(cleanAndLocalizeRefreshError('历史双周期报错'), null);
+
+  // UX-4: localizeStoredQuotaError must match both legacy and polished copy for http_3501 and rpc_timeout
+  for (const legacyOrNew3501 of [
+    'HTTP 403 (Official product license verification failed, error 3501; check this account in the official app)',
+    'HTTP 403（官方产品许可校验未通过，错误码 3501；请在官方应用核对该账号状态）',
+    'Official product license verification failed; check this account in the official app',
+    '官方产品许可校验未通过，请在官方应用核对该账号状态',
+  ]) {
+    setActiveLocale('en');
+    assert.equal(
+      cleanAndLocalizeRefreshError(legacyOrNew3501),
+      'Official product license verification failed; check this account in the official app',
+    );
+    setActiveLocale('zh-Hans');
+    assert.equal(
+      cleanAndLocalizeRefreshError(legacyOrNew3501),
+      '官方产品许可校验未通过，请在官方应用核对该账号状态',
+    );
+  }
+  for (const legacyOrNewTimeout of [
+    'Local RPC timed out',
+    '本地 RPC 超时',
+    'Local quota check timed out',
+    '本地配额读取超时',
+  ]) {
+    setActiveLocale('en');
+    assert.equal(cleanAndLocalizeRefreshError(legacyOrNewTimeout), 'Local quota check timed out');
+    setActiveLocale('zh-Hans');
+    assert.equal(cleanAndLocalizeRefreshError(legacyOrNewTimeout), '本地配额读取超时');
+  }
+  setActiveLocale('en');
 
   await mgr.loadIndex();
   const extra = {
@@ -1203,7 +1232,7 @@ test('删号同步静默清理命中的切号恢复快照，并保护未完成�
   assert.equal((await service.recoveryInfo()).available, false);
 
   // 5) 真实 state.vscdb 双层 Base64 + Protobuf userStatus 行（不依赖 accounts.json id 命中）
-  const { replaceTopicRow } = await import('../dist/account-state.js');
+  const { replaceTopicRow } = await import('../dist/upstream/state-vscdb-schema.js');
   const { encodeKeychainOauthPayload } = await import('../dist/account-keychain.js');
   const { ProtobufWriter } = await import('../dist/protobuf.js');
   const realUserStatus = replaceTopicRow(
@@ -1445,14 +1474,8 @@ test('D6-6: account-session-reader / account-backup / usage-events-query 保持�
 
 test('D6-7: state-vscdb-schema 防腐层编解码闭环、单向依赖边界与业务层零键名硬编码', async () => {
   const schema = await import('../dist/upstream/state-vscdb-schema.js');
-  const legacyState = await import('../dist/account-state.js');
 
-  // 1. 兼容转发：account-state.ts 与 upstream/state-vscdb-schema.ts 导出同一实现
-  assert.equal(legacyState.replaceTopicRow, schema.replaceTopicRow);
-  assert.equal(legacyState.removeTopicRow, schema.removeTopicRow);
-  assert.equal(legacyState.decodeTopicRow, schema.decodeTopicRow);
-
-  // 2. OAuth / UserStatus / EnterpriseProject Topic 编解码往返闭环
+  // 1. OAuth / UserStatus / EnterpriseProject Topic 编解码往返闭环
   const oauthPayload = schema.encodeOauthTokenTopicPayload({
     accessToken: 'acc-tok-d7',
     refreshToken: 'ref-tok-d7',

@@ -1,11 +1,85 @@
 import Cocoa
+import Darwin
 
 extension Assistant {
-    private static let uiBootstrapCacheSchemaVersion = 2
+    static let uiBootstrapCacheSchemaVersion = 2
+
+    private func insightsInvalidationDefaultsPrefix() -> String {
+        let canonicalPath = state.standardizedFileURL.resolvingSymlinksInPath().path
+        var hash: UInt64 = 14695981039346656037
+        for byte in canonicalPath.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return String(format: "gb.uiBootstrap.insights.%016llx.", hash)
+    }
+
+    private func readPersistedInsightsInvalidation() -> (pendingClear: Bool, minValidEpoch: Int) {
+        let defaults = UserDefaults.standard
+        let prefix = insightsInvalidationDefaultsPrefix()
+        return (
+            pendingClear: defaults.bool(forKey: prefix + "pendingClear"),
+            minValidEpoch: max(0, defaults.integer(forKey: prefix + "minValidEpoch"))
+        )
+    }
+
+    private func persistInsightsInvalidation(pendingClear: Bool, minValidEpoch: Int) {
+        let defaults = UserDefaults.standard
+        let prefix = insightsInvalidationDefaultsPrefix()
+        defaults.set(pendingClear, forKey: prefix + "pendingClear")
+        defaults.set(max(0, minValidEpoch), forKey: prefix + "minValidEpoch")
+    }
+
+    private enum DiskAccountContextState {
+        case verifiedActive(String)
+        case confirmedAnonymous
+        case missing
+        case unreadableOrCorrupt
+    }
+
+    private func readPersistedAccountContextFromDisk() -> DiskAccountContextState {
+        let indexURL = state.appendingPathComponent("accounts.json")
+        guard FileManager.default.fileExists(atPath: indexURL.path) else {
+            return .missing
+        }
+        guard let data = try? Data(contentsOf: indexURL),
+              let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return .unreadableOrCorrupt
+        }
+        if let currentId = raw["current_account_id"] as? String {
+            let trimmed = currentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return .verifiedActive(trimmed)
+            }
+            return .confirmedAnonymous
+        }
+        if raw["current_account_id"] == nil || raw["current_account_id"] is NSNull {
+            return .confirmedAnonymous
+        }
+        return .unreadableOrCorrupt
+    }
+
+    private func resolveInsightsCacheAccountContext(accountsPayload: [String: Any]?) -> String {
+        let memActive = activeAccountId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !memActive.isEmpty { return memActive }
+        if case .verifiedActive(let diskActive) = readPersistedAccountContextFromDisk() {
+            return diskActive
+        }
+        if let payloadActive = (accountsPayload?["activeId"] as? String ?? accountsPayload?["currentAccountId"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !payloadActive.isEmpty {
+            return payloadActive
+        }
+        return ""
+    }
 
     func loadUIBootstrapSnapshot() {
         #if !NATIVE_UI_TEST
         let url = state.appendingPathComponent("ui-bootstrap-cache-v1.json")
+        let persistedInvalidation = readPersistedInsightsInvalidation()
+        if persistedInvalidation.pendingClear {
+            pendingClearInsightsOnDisk = true
+        }
         guard let data = try? Data(contentsOf: url),
               let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               (raw["schema"] as? Int) == Self.uiBootstrapCacheSchemaVersion else { return }
@@ -40,9 +114,56 @@ extension Assistant {
                 bootstrappedUsagePeriods.insert(p)
             }
         }
-        if let insightsByKey = raw["insightsByKey"] as? [String: [String: Any]] {
-            for (k, report) in insightsByKey where report["cards"] is [String: Any] {
-                cachedInsightsBootstrapReports[k] = report
+        if let insightsByKey = raw["insightsByKey"] as? [String: [String: Any]], !insightsByKey.isEmpty {
+            let diskEpoch = raw["insightsEpoch"] as? Int
+            let diskAccountId = (raw["insightsAccountId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let diskAccountState = readPersistedAccountContextFromDisk()
+            let epochValid: Bool = {
+                if persistedInvalidation.pendingClear { return false }
+                if persistedInvalidation.minValidEpoch > 0 {
+                    guard let diskEpoch else { return false }
+                    return diskEpoch >= persistedInvalidation.minValidEpoch
+                }
+                return true
+            }()
+            // Verify cached insights exclusively against independent disk account state (accounts.json);
+            // never allow an old bootstrap snapshot's own accountsPayload/activeAccountId to self-certify.
+            let accountContextValid: Bool
+            let shouldScrubStaleDiskCache: Bool
+            if !diskAccountId.isEmpty {
+                switch diskAccountState {
+                case .verifiedActive(let liveId):
+                    accountContextValid = (liveId == diskAccountId)
+                    shouldScrubStaleDiskCache = !accountContextValid
+                case .confirmedAnonymous:
+                    accountContextValid = false
+                    shouldScrubStaleDiskCache = true
+                case .missing, .unreadableOrCorrupt:
+                    accountContextValid = false
+                    shouldScrubStaleDiskCache = false
+                }
+            } else {
+                switch diskAccountState {
+                case .confirmedAnonymous, .missing:
+                    accountContextValid = true
+                    shouldScrubStaleDiskCache = false
+                case .verifiedActive:
+                    accountContextValid = false
+                    shouldScrubStaleDiskCache = true
+                case .unreadableOrCorrupt:
+                    accountContextValid = false
+                    shouldScrubStaleDiskCache = false
+                }
+            }
+            if epochValid && accountContextValid {
+                for (k, report) in insightsByKey where report["cards"] is [String: Any] {
+                    cachedInsightsBootstrapReports[k] = report
+                }
+            } else if !epochValid || shouldScrubStaleDiskCache {
+                // Disk snapshot predates a failed clear or is confirmed mismatched with accounts.json;
+                // withhold stale insights on startup and schedule a deferred disk scrub.
+                pendingClearInsightsOnDisk = true
+                scheduleUIBootstrapSave(clearInsightsOnDisk: false)
             }
         }
         #endif
@@ -55,6 +176,58 @@ extension Assistant {
         locale: String = L10n.shared.currentLocale
     ) -> String {
         "\(range)|acc=\(accountId)|env=\(environmentId)|loc=\(locale)"
+    }
+
+    func defaultInsightsBootstrapCacheKey(locale: String = L10n.shared.currentLocale) -> String {
+        insightsBootstrapCacheKey(range: "90d", accountId: "all", environmentId: "all", locale: locale)
+    }
+
+    func activeInsightsBootstrapCacheKey(locale: String = L10n.shared.currentLocale) -> String {
+        let rangeIdx = max(0, min(InsightsPage.ranges.count - 1, insightsSelectedRangeIndex))
+        let range = InsightsPage.ranges[rangeIdx]
+        let accountId = insightsSelectedAccount.isEmpty ? "all" : insightsSelectedAccount
+        let trimmedEnv = insightsSelectedEnvironment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envId = (trimmedEnv.isEmpty || trimmedEnv == "ssh") ? "all" : trimmedEnv
+        return insightsBootstrapCacheKey(range: range, accountId: accountId, environmentId: envId, locale: locale)
+    }
+
+    static func mergeInsightsBootstrapEntriesForSave(
+        memory: [String: [String: Any]],
+        disk: [String: [String: Any]]?,
+        activeKey: String,
+        defaultKey: String,
+        locale: String,
+        clearDisk: Bool,
+        limit: Int = 4
+    ) -> [String: Any] {
+        let activeLocaleTag = "|loc=\(locale)"
+        let activeLocaleAllSuffix = "|acc=all|env=all|loc=\(locale)"
+        var merged: [String: [String: Any]] = [:]
+        if !clearDisk, let disk {
+            for (k, v) in disk where k.hasSuffix(activeLocaleTag) && v["cards"] is [String: Any] && JSONSerialization.isValidJSONObject(v) {
+                merged[k] = v
+            }
+        }
+        for (k, v) in memory where k.hasSuffix(activeLocaleTag) && JSONSerialization.isValidJSONObject(v) {
+            merged[k] = v
+        }
+        let prioritizedKeys = merged.keys.sorted { lhs, rhs in
+            if lhs == activeKey { return true }
+            if rhs == activeKey { return false }
+            if lhs == defaultKey { return true }
+            if rhs == defaultKey { return false }
+            let lAll = lhs.hasSuffix(activeLocaleAllSuffix)
+            let rAll = rhs.hasSuffix(activeLocaleAllSuffix)
+            if lAll != rAll { return lAll }
+            return lhs < rhs
+        }
+        var result: [String: Any] = [:]
+        for k in prioritizedKeys.prefix(max(0, limit)) {
+            if let v = merged[k] {
+                result[k] = v
+            }
+        }
+        return result
     }
 
     func cachedInsightsBootstrapReport(
@@ -77,9 +250,11 @@ extension Assistant {
         let key = insightsBootstrapCacheKey(range: range, accountId: accountId, environmentId: environmentId, locale: locale)
         cachedInsightsBootstrapReports[key] = report
         if cachedInsightsBootstrapReports.count > 8 {
+            let activeKey = activeInsightsBootstrapCacheKey(locale: locale)
+            let defaultKey = defaultInsightsBootstrapCacheKey(locale: locale)
             let preferredSuffix = "|acc=all|env=all|loc=\(locale)"
             let removable = cachedInsightsBootstrapReports.keys
-                .filter { $0 != key }
+                .filter { $0 != key && $0 != activeKey && $0 != defaultKey }
                 .sorted { lhs, rhs in
                     let lKeep = lhs.hasSuffix(preferredSuffix)
                     let rKeep = rhs.hasSuffix(preferredSuffix)
@@ -90,23 +265,88 @@ extension Assistant {
                 cachedInsightsBootstrapReports.removeValue(forKey: k)
             }
         }
-        if accountId == "all" && environmentId == "all" && ["30d", "90d", "365d", "all"].contains(range) {
+        if ["30d", "90d", "365d", "all"].contains(range) {
             scheduleUIBootstrapSave()
         }
     }
 
-    func scheduleUIBootstrapSave() {
+    /// 使用 0o600 独占临时文件（O_CREAT|O_EXCL|O_NOFOLLOW）写入并 POSIX rename 原子替换，消除先落盘再 chmod 的权限窗口。
+    static func writePrivateFileAtomically(_ bytes: Data, to targetURL: URL) throws {
+        let dirURL = targetURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let tmpURL = dirURL.appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)")
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var closed = false
+        func closeIfNeeded() {
+            if !closed {
+                _ = close(fd)
+                closed = true
+            }
+        }
+        do {
+            try bytes.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var written = 0
+                while written < bytes.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), bytes.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    written += n
+                }
+            }
+            if fchmod(fd, mode_t(0o600)) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            closeIfNeeded()
+            if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch {
+            closeIfNeeded()
+            _ = unlink(tmpURL.path)
+            throw error
+        }
+    }
+
+    func scheduleUIBootstrapSave(clearInsightsOnDisk: Bool = false) {
+        let currentPersisted = readPersistedInsightsInvalidation()
+        var targetInsightsEpoch = currentPersisted.minValidEpoch
+        if clearInsightsOnDisk {
+            pendingClearInsightsOnDisk = true
+            insightsDiskClearGeneration &+= 1
+            insightsDiskClearRetryCount = 0
+            targetInsightsEpoch = currentPersisted.minValidEpoch + 1
+            persistInsightsInvalidation(pendingClear: true, minValidEpoch: targetInsightsEpoch)
+        } else if currentPersisted.pendingClear {
+            pendingClearInsightsOnDisk = true
+        }
         #if !NATIVE_UI_TEST
         uiBootstrapSaveWorkItem?.cancel()
+        let shouldClearInsightsOnDisk = pendingClearInsightsOnDisk
+        let clearGeneration = insightsDiskClearGeneration
+        let writeInsightsEpoch = targetInsightsEpoch
         let dashSnap = cachedDashboardBootstrapSummary
         let accSnap = cachedAccountsBootstrapPayload
         let usageSnap = cachedUsageReportsByPeriod
         let insightsSnap = cachedInsightsBootstrapReports
-        let activeLocaleSuffix = "|acc=all|env=all|loc=\(L10n.shared.currentLocale)"
+        let insightsAccountContext = resolveInsightsCacheAccountContext(accountsPayload: accSnap)
+        let activeLocale = L10n.shared.currentLocale
+        let activeInsightsKey = activeInsightsBootstrapCacheKey(locale: activeLocale)
+        let defaultInsightsKey = defaultInsightsBootstrapCacheKey(locale: activeLocale)
         let targetURL = state.appendingPathComponent("ui-bootstrap-cache-v1.json")
         let work = DispatchWorkItem { [weak self] in
             guard self != nil else { return }
-            var doc: [String: Any] = ["schema": Self.uiBootstrapCacheSchemaVersion, "savedAt": Date().timeIntervalSince1970]
+            var doc: [String: Any] = [
+                "schema": Self.uiBootstrapCacheSchemaVersion,
+                "savedAt": Date().timeIntervalSince1970,
+                "insightsEpoch": writeInsightsEpoch,
+                "insightsAccountId": insightsAccountContext,
+            ]
             if let dashSnap, JSONSerialization.isValidJSONObject(dashSnap) {
                 doc["dashboardSummary"] = dashSnap
             }
@@ -120,17 +360,61 @@ extension Assistant {
             if !validUsage.isEmpty {
                 doc["usageByPeriod"] = validUsage
             }
-            var validInsights: [String: Any] = [:]
-            for (k, v) in insightsSnap where k.hasSuffix(activeLocaleSuffix) && JSONSerialization.isValidJSONObject(v) {
-                validInsights[k] = v
+            var existingDiskInsights: [String: [String: Any]]?
+            if !shouldClearInsightsOnDisk,
+               let existingData = try? Data(contentsOf: targetURL),
+               let existingRaw = (try? JSONSerialization.jsonObject(with: existingData)) as? [String: Any],
+               (existingRaw["schema"] as? Int) == Self.uiBootstrapCacheSchemaVersion {
+                let existingEpoch = existingRaw["insightsEpoch"] as? Int ?? 0
+                let existingAccId = (existingRaw["insightsAccountId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let accountMatches = insightsAccountContext.isEmpty || existingAccId.isEmpty || existingAccId == insightsAccountContext
+                if existingEpoch >= writeInsightsEpoch && accountMatches {
+                    existingDiskInsights = existingRaw["insightsByKey"] as? [String: [String: Any]]
+                }
             }
+            let validInsights = Self.mergeInsightsBootstrapEntriesForSave(
+                memory: insightsSnap,
+                disk: existingDiskInsights,
+                activeKey: activeInsightsKey,
+                defaultKey: defaultInsightsKey,
+                locale: activeLocale,
+                clearDisk: shouldClearInsightsOnDisk,
+                limit: 4
+            )
             if !validInsights.isEmpty {
                 doc["insightsByKey"] = validInsights
             }
             guard JSONSerialization.isValidJSONObject(doc),
                   let bytes = try? JSONSerialization.data(withJSONObject: doc) else { return }
-            try? bytes.write(to: targetURL, options: .atomic)
-            chmod(targetURL.path, 0o600)
+            do {
+                try Self.writePrivateFileAtomically(bytes, to: targetURL)
+                if shouldClearInsightsOnDisk {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.insightsDiskClearGeneration == clearGeneration else { return }
+                        self.pendingClearInsightsOnDisk = false
+                        self.insightsDiskClearRetryCount = 0
+                        let latestPersisted = self.readPersistedInsightsInvalidation()
+                        if latestPersisted.minValidEpoch <= writeInsightsEpoch {
+                            self.persistInsightsInvalidation(pendingClear: false, minValidEpoch: writeInsightsEpoch)
+                        }
+                    }
+                }
+            } catch {
+                // Keep pendingClearInsightsOnDisk latched until a clear write actually succeeds,
+                // and schedule bounded backoff retries without looping forever on read-only state dirs.
+                if shouldClearInsightsOnDisk {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.pendingClearInsightsOnDisk, self.insightsDiskClearGeneration == clearGeneration else { return }
+                        guard self.insightsDiskClearRetryCount < 3 else { return }
+                        self.insightsDiskClearRetryCount += 1
+                        let delay = pow(2.0, Double(self.insightsDiskClearRetryCount - 1))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                            guard let self, self.pendingClearInsightsOnDisk, self.insightsDiskClearGeneration == clearGeneration else { return }
+                            self.scheduleUIBootstrapSave(clearInsightsOnDisk: false)
+                        }
+                    }
+                }
+            }
         }
         uiBootstrapSaveWorkItem = work
         uiBootstrapQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
@@ -401,470 +685,5 @@ extension Assistant {
             ])
         }
         scheduleUIBootstrapSave()
-    }
-
-    /// @testonly 保留供 test/native-ui.swift 验证菜单切号状态机，生产环境已统一由 MenuPanelController 承载。
-    func buildAccountSwitchMenu() -> NSMenu {
-        let switchSubmenu = NSMenu(title: L10n.t("assistant_account.switch_submenu"))
-        switchSubmenu.showsStateColumn = true
-        if cachedAccounts.isEmpty {
-            let emptyItem = NSMenuItem(title: L10n.t("assistant_account.no_snapshots"), action: nil, keyEquivalent: "")
-            emptyItem.isEnabled = false
-            switchSubmenu.addItem(emptyItem)
-        } else {
-            let ordered = cachedAccounts.enumerated().sorted { lhs, rhs in
-                let l = lhs.element["id"] as? String == activeAccountId
-                let r = rhs.element["id"] as? String == activeAccountId
-                return l == r ? lhs.offset < rhs.offset : l
-            }.map(\.element)
-            let masked = privacyMaskAccounts
-            for acc in ordered {
-                let id = acc["id"] as? String ?? ""
-                let rawEmail = acc["email"] as? String ?? ""
-                let accEmail = rawEmail.isEmpty
-                    ? L10n.t("assistant_account.unknown_account")
-                    : AccountIdentity.displayEmail(rawEmail, masked: masked)
-                let label = (acc["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let shownLabel = masked ? AccountIdentity.maskDisplayName(label) : label
-                let displayName = (!shownLabel.isEmpty && label.caseInsensitiveCompare(rawEmail) != .orderedSame)
-                    ? "\(shownLabel) · \(accEmail)"
-                    : accEmail
-                let accTier = AccountIdentity.normalizeTier(acc["subscription_tier"] as? String)
-                let title = [displayName, accTier, QuotaPresentation.menuQuotaText(acc)].filter { !$0.isEmpty }.joined(separator: " · ")
-                let accItem = NSMenuItem(title: title, action: #selector(switchAccountFromMenu(_:)), keyEquivalent: "")
-                accItem.target = self
-                accItem.representedObject = id
-                let isBlocked = acc["disabled"] as? Bool == true || acc["validation_blocked"] as? Bool == true
-                let isCurrent = id == activeAccountId || (activeAccountId.isEmpty && rawEmail == statusValue.activeAccountEmail)
-                accItem.isEnabled = !isBlocked && !isCurrent
-                if isCurrent { accItem.state = .on }
-                switchSubmenu.addItem(accItem)
-            }
-        }
-        switchSubmenu.addItem(.separator())
-        let manageItem = NSMenuItem(title: L10n.t("assistant_account.manage_accounts"), action: #selector(showAccountsFromMenuCard), keyEquivalent: "")
-        manageItem.target = self
-        switchSubmenu.addItem(manageItem)
-        return switchSubmenu
-    }
-    @objc func showAccountsFromMenuCard() {
-        closeMenuPopover()
-        showAccounts()
-    }
-    func switchAccountByIdFromMenu(_ id: String) {
-        guard !id.isEmpty, id != activeAccountId else { return }
-        closeMenuPopover()
-        let targetAccount = cachedAccounts.first(where: { ($0["id"] as? String) == id })
-        let email = targetAccount?["email"] as? String ?? ""
-        let name = targetAccount?["name"] as? String ?? ""
-        requestInteractiveAccountSwitch(id: id, email: email, name: name)
-    }
-
-    func invalidateUsageReportCache() {
-        cachedUsageReportsByPeriod.removeAll()
-        usageLastFetchTimeByPeriod.removeAll()
-        usageLastSuccessAtByPeriod.removeAll()
-        usageNextRetryAtByPeriod.removeAll()
-        usageRemoteSyncRevisionByPeriod.removeAll()
-        usageFetchErrorsByPeriod.removeAll()
-        bootstrappedUsagePeriods.removeAll()
-        cachedInsightsBootstrapReports.removeAll()
-        scheduleUIBootstrapSave()
-        overview?.metricsKey = ""
-        usagePage?.metricsKey = ""
-        if contentVisible && currentPage == 2 {
-            usagePage?.fetch()
-        } else if contentVisible && currentPage == 3 {
-            insightsPage?.fetch(force: true)
-        }
-        if menuTracking || isMenuPanelShown {
-            let periodKey = menuPanelController.map { MenuPanelController.periods[$0.selectedPeriod] } ?? "today"
-            let envId = menuPanelController?.selectedEnvironmentId ?? usageFilterScope.rawEnvironmentId
-            fetchUsageSummary(period: periodKey, environmentId: envId, force: true, allowCached: false)
-            menuPanelController?.syncFromAssistant()
-        }
-    }
-
-    /// @testonly 保留供 test/native-ui.swift 验证菜单切号状态机，生产环境已统一由 MenuPanelController 承载。
-    @objc func switchAccountFromMenu(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        switchAccountByIdFromMenu(id)
-    }
-    func requestInteractiveAccountSwitch(id: String, email: String, name: String, completion: (() -> Void)? = nil) {
-        guard !id.isEmpty, !accountSwitchInFlight, reachable else { return }
-        setAccountSwitchInFlight(true)
-        bridge.send(["command": "account_switch_preflight", "id": id]) { [weak self] result in
-            guard let self else { return }
-            guard case .success(let payload) = result else {
-                self.setAccountSwitchInFlight(false)
-                if case .failure(let error) = result {
-                    self.showMessage(L10n.t("assistant_account.preflight_failed", ["error": error.localizedDescription]), error: true)
-                }
-                return
-            }
-            let appRunning = payload["appRunning"] as? Bool == true
-            let insidersRunning = payload["insidersRunning"] as? Bool == true
-            let stableRunning = (payload["stableRunning"] as? Bool) ?? (appRunning && !insidersRunning)
-            let uiRunning = (payload["uiRunning"] as? Bool) ?? stableRunning
-            let detachedDaemonCount = payload["detachedDaemonCount"] as? Int ?? 0
-            let detachedDaemonKinds = payload["detachedDaemonKinds"] as? [String] ?? []
-            let shouldQuitUi = !insidersRunning && (uiRunning || Self.isAntigravityRunning())
-            let shouldCleanDetachedDaemons = !insidersRunning && !shouldQuitUi && detachedDaemonCount > 0
-            let shouldRelaunchAfterSwitch = shouldQuitUi
-            let hasRunningTask = (payload["hasRunningTask"] as? Bool == true) || (payload["safe"] as? Bool == false)
-            let preflightToken = payload["preflightToken"] as? String
-            let masked = privacyMaskAccounts
-            let targetDisplay = AccountIdentity.displayTarget(name: name, email: email, masked: masked, isEnglish: L10n.shared.isEnglish)
-            let display = targetDisplay.isEmpty ? L10n.t("assistant_account.target_fallback") : targetDisplay
-            if insidersRunning {
-                self.setAccountSwitchInFlight(false)
-                self.showMessage(L10n.t("assistant_account.insiders_running"), error: true)
-                return
-            }
-            let performSwitch = { [weak self] in
-                guard let self else { return }
-                self.suppressLifecycleAutoQuit(seconds: 75.0)
-                var switchReq: [String: Any] = ["command": "account_switch", "id": id, "target": "all", "autoRefreshToken": true]
-                if let preflightToken, !preflightToken.isEmpty {
-                    switchReq["preflightToken"] = preflightToken
-                }
-                self.bridge.send(switchReq) { [weak self] response in
-                    guard let self else { return }; self.setAccountSwitchInFlight(false)
-                    switch response {
-                    case .failure(let error):
-                        if shouldRelaunchAfterSwitch { self.relaunchAntigravityAfterSwitch() }
-                        self.showMessage(L10n.t("assistant_account.switch_failed", ["error": error.localizedDescription]), error: true)
-                    case .success(let value):
-                        self.singleAccountRefreshNotices[id] = nil
-                        self.singleAccountRefreshErrors[id] = nil
-                        let maskedNow = self.privacyMaskAccounts
-                        let shownEmail = AccountIdentity.displayEmail(email, masked: maskedNow)
-                        let rawMsg = value["message"] as? String
-                        let finalMsg = maskedNow
-                            ? (rawMsg.map { AccountIdentity.maskEmailsInText($0, knownEmails: [email], masked: true) } ?? L10n.t("assistant_account.switched_to", ["email": shownEmail]))
-                            : (rawMsg ?? L10n.t("assistant_account.switched_to", ["email": email]))
-                        self.showMessage(finalMsg)
-                        if shouldRelaunchAfterSwitch { self.relaunchAntigravityAfterSwitch() }
-                        self.invalidateUsageReportCache()
-                        self.refresh(); self.accountsPage?.fetch(); self.overview?.fetch(); completion?()
-                    }
-                }
-            }
-            let handleQuitResult: (QuitAntigravityResult) -> Void = { [weak self] quitResult in
-                guard let self else { return }
-                switch quitResult {
-                case .exited:
-                    performSwitch()
-                case .uiStillRunning:
-                    self.setAccountSwitchInFlight(false)
-                    self.showMessage(L10n.t("assistant_account.quit_first"), error: true)
-                case .detachedDaemonsRemaining(let kinds, let pids):
-                    self.setAccountSwitchInFlight(false)
-                    self.showMessage(
-                        L10n.t("assistant_account.detached_daemons_remaining", [
-                            "kinds": Self.formatDetachedDaemonKinds(kinds),
-                            "pids": Self.formatDetachedDaemonPids(pids)
-                        ]),
-                        error: true
-                    )
-                }
-            }
-            let execute: (Bool) -> Void = { [weak self] confirmed in
-                guard let self else { return }
-                guard confirmed else { self.setAccountSwitchInFlight(false); return }
-                #if NATIVE_UI_TEST
-                if self.confirmSwitchForTesting != nil {
-                    var testSwitchReq: [String: Any] = ["command": "account_switch", "id": id, "target": "all", "autoRefreshToken": true]
-                    if let preflightToken, !preflightToken.isEmpty {
-                        testSwitchReq["preflightToken"] = preflightToken
-                    }
-                    self.bridge.send(testSwitchReq) { [weak self] response in
-                        guard let self else { return }; self.setAccountSwitchInFlight(false)
-                        if case .success(let value) = response {
-                            self.singleAccountRefreshNotices[id] = nil
-                            self.singleAccountRefreshErrors[id] = nil
-                            let maskedNow = self.privacyMaskAccounts
-                            let shownEmail = AccountIdentity.displayEmail(email, masked: maskedNow)
-                            let rawMsg = value["message"] as? String
-                            let finalMsg = maskedNow
-                                ? (rawMsg.map { AccountIdentity.maskEmailsInText($0, knownEmails: [email], masked: true) } ?? L10n.t("assistant_account.switched_to", ["email": shownEmail]))
-                                : (rawMsg ?? L10n.t("assistant_account.switched_to", ["email": email]))
-                            self.showMessage(finalMsg)
-                            if shouldRelaunchAfterSwitch { self.relaunchAntigravityAfterSwitch() }
-                            self.invalidateUsageReportCache()
-                            self.refresh(); self.accountsPage?.fetch(); self.overview?.fetch(); completion?()
-                        }
-                    }
-                    return
-                }
-                #endif
-                if shouldQuitUi {
-                    self.quitAntigravityAndWaitDetailed(completion: handleQuitResult)
-                } else if shouldCleanDetachedDaemons {
-                    self.terminateDetachedDaemonsGracefully(completion: handleQuitResult)
-                } else {
-                    performSwitch()
-                }
-            }
-            let sshCount = payload["activeSshWindowsCount"] as? Int ?? 0
-            let sshHostsList = payload["activeSshHosts"] as? [String] ?? []
-            let sep = L10n.shared.isEnglish ? ", " : "、"
-            let sshHostsSummary = sshHostsList.isEmpty ? "SSH" : sshHostsList.joined(separator: sep)
-            var sshWarningSuffix = sshCount > 0
-                ? "\n\n" + L10n.t("ssh.preflight.active_windows_warning", ["count": sshCount, "hosts": sshHostsSummary])
-                : ""
-            let sharedRemoteHosts = SshEnvironmentResolver.matchingHosts(
-                forAccount: ["id": id, "email": email],
-                hosts: self.canonicalRemoteHosts()
-            ).filter { $0.state.isOnlineOrAuthExpired }
-            if !sharedRemoteHosts.isEmpty {
-                let sharedHostsSummary = sharedRemoteHosts.map(\.hostLabel).joined(separator: sep)
-                sshWarningSuffix += "\n\n" + L10n.t(
-                    "accounts.ssh.shared_switch_confirm_note",
-                    ["hosts": sharedHostsSummary],
-                    fallback: L10n.shared.isEnglish
-                        ? "Note: This account is also active on SSH host(s) (\(sharedHostsSummary)). Switching locally won't alter remote logins, though SSH windows will briefly disconnect during restart."
-                        : "提示：该账号当前也正在 SSH 主机（\(sharedHostsSummary)）上使用；切换本机账号不会修改远端登录态，但本机重启期间 SSH 窗口会暂时断连。"
-                )
-            }
-            if shouldCleanDetachedDaemons {
-                #if NATIVE_UI_TEST
-                if let confirm = self.confirmSwitchForTesting { confirm(display, execute); return }
-                #endif
-                let daemonAlert = NSAlert()
-                daemonAlert.alertStyle = hasRunningTask ? .warning : .informational
-                daemonAlert.messageText = L10n.t("assistant_account.switch_prompt_title", ["display": display])
-                let bodyKey = hasRunningTask
-                    ? "assistant_account.switch_detached_busy_body"
-                    : "assistant_account.switch_detached_body"
-                daemonAlert.informativeText = L10n.t(bodyKey, [
-                    "kinds": Self.formatDetachedDaemonKinds(detachedDaemonKinds),
-                    "count": detachedDaemonCount
-                ]) + sshWarningSuffix
-                daemonAlert.addButton(withTitle: L10n.t("assistant_account.switch_detached_confirm"))
-                daemonAlert.addButton(withTitle: L10n.t("common.cancel"))
-                self.presentSheetAlert(daemonAlert) { execute($0 == .alertFirstButtonReturn) }
-                return
-            }
-            if hasRunningTask {
-                #if NATIVE_UI_TEST
-                if self.confirmSwitchForTesting != nil {
-                    self.setAccountSwitchInFlight(false)
-                    return
-                }
-                #endif
-                let busyAlert = NSAlert()
-                busyAlert.alertStyle = .warning
-                busyAlert.messageText = L10n.t("assistant_account.switch_prompt_title", ["display": display])
-                busyAlert.informativeText = L10n.t("assistant_account.switch_busy_body") + sshWarningSuffix
-                busyAlert.addButton(withTitle: L10n.t("assistant_account.switch_busy_confirm"))
-                busyAlert.addButton(withTitle: L10n.t("common.cancel"))
-                self.presentSheetAlert(busyAlert) { execute($0 == .alertFirstButtonReturn) }
-                return
-            }
-            #if NATIVE_UI_TEST
-            if let confirm = self.confirmSwitchForTesting { confirm(display, execute); return }
-            #endif
-            let alert = NSAlert()
-            alert.alertStyle = .informational
-            alert.messageText = L10n.t("assistant_account.switch_prompt_title", ["display": display])
-            alert.informativeText = (shouldQuitUi
-                ? L10n.t("assistant_account.switch_ready_body")
-                : L10n.t("assistant_account.switch_stopped_body")) + sshWarningSuffix
-            alert.addButton(withTitle: L10n.t("assistant_account.switch_confirm"))
-            alert.addButton(withTitle: L10n.t("common.cancel"))
-            self.presentSheetAlert(alert) { execute($0 == .alertFirstButtonReturn) }
-        }
-    }
-    @objc func refreshAccountQuotas() {
-        guard !quotaRefreshing, pendingAccountTaskId == nil, reachable else { return }
-        quotaRefreshing = true; quotaRefreshStartedAt = Date(); quotaRefreshError = nil; updateQuotaRefreshControls()
-        let poll = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in self?.refresh(taskPollOnly: true) }
-        quotaRefreshPollTimer?.invalidate(); quotaRefreshPollTimer = poll
-        RunLoop.main.add(poll, forMode: .common); RunLoop.main.add(poll, forMode: .eventTracking)
-        bridge.send(["command": "quota_refresh_start"]) { [weak self] response in
-            guard let self else { return }
-            switch response {
-            case .failure(let error): self.finishQuotaRefresh(error: error.localizedDescription)
-            case .success(let value):
-                guard let id = value["taskId"] as? String, !id.isEmpty else { self.finishQuotaRefresh(error: L10n.t("assistant_account.refresh_task_missing")); return }
-                self.pendingAccountTaskId = id; self.refresh(taskPollOnly: true)
-            }
-        }
-    }
-    func finishQuotaRefresh(error: String?) {
-        quotaRefreshing = false; quotaRefreshStartedAt = nil; pendingAccountTaskId = nil; quotaRefreshError = error; quotaRefreshPollTimer?.invalidate(); quotaRefreshPollTimer = nil
-        let now = Date()
-        lastAutoQuotaRefreshTriggerAt = now
-        pendingAutoQuotaRefresh = false
-        if let minutes = configuration?.value.quotaRefreshMinutes, [5, 10, 15, 30, 60].contains(minutes) {
-            nextScheduledQuotaRefreshAt = now.addingTimeInterval(TimeInterval(minutes * 60))
-        }
-        if error == nil {
-            singleAccountRefreshErrors.removeAll()
-            singleAccountRefreshNotices.removeAll()
-        }
-        configureQuotaRefreshTimer(preserveSchedule: true)
-        updateQuotaRefreshControls(); fetchAccountList(notifyPage: true); overview?.update(force: true); menuPanelController?.syncFromAssistant(); refresh()
-    }
-    func updateQuotaRefreshControls() {
-        let available = reachable && (pendingAccountTaskId == nil || quotaRefreshing)
-        let overviewActiveId = ((overview?.lastSuccessfulSummary?["accounts"] as? [String: Any])?["currentAccountId"] as? String) ?? activeAccountId
-        func apply(_ view: NSView) {
-            if let control = view as? QuotaRefreshButton {
-                let cid = control.identifier?.rawValue ?? ""
-                let isOverviewHeroBtn = (control === overview?.refreshQuotaButton)
-                if isOverviewHeroBtn && selectedOverviewRemoteSession() != nil {
-                    control.applyGlobalRefreshState(globalBusy: remoteQuotaRefreshing, available: available, error: nil, cardBusy: remoteQuotaRefreshing)
-                } else {
-                    let targetId = isOverviewHeroBtn ? overviewActiveId : cid
-                    let isCardBusy = !targetId.isEmpty && refreshingAccountIds.contains(targetId)
-                    let resolvedErr = (isOverviewHeroBtn && !targetId.isEmpty ? singleAccountRefreshErrors[targetId] : nil) ?? quotaRefreshError
-                    control.applyGlobalRefreshState(globalBusy: quotaRefreshing, available: available, error: resolvedErr, cardBusy: isCardBusy)
-                }
-            }
-            for child in view.subviews { apply(child) }
-        }
-        if contentVisible {
-            apply(pageHost)
-            if currentPage == 0 {
-                overview?.syncLiveQuotaRefreshStatus()
-            }
-        }
-        updateStatusItemState()
-        if menuTracking || isMenuPanelShown {
-            menuPanelController?.syncFromAssistant()
-        }
-    }
-    func fetchAccountList(notifyPage: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
-        if accountListInFlight {
-            if let completion { accountListPendingWaiters.append(completion) }
-            if notifyPage { accountListPendingNotifyPage = true }
-            accountListPendingRefetch = true
-            return
-        }
-        if let completion { accountListActiveWaiters.append(completion) }
-        accountListActiveNotifyPage = notifyPage
-        accountListInFlight = true
-        accountListGeneration += 1
-        let generation = accountListGeneration
-        let requestRevision = statusValue.accountsRevision
-        let requestLiveEmail = statusValue.liveAccountEmail
-        accountListInFlightRevision = requestRevision
-        accountListInFlightLiveEmail = requestLiveEmail
-        lastAccountListFetchAt = Date()
-        bridge.send(["command": "account_list"]) { [weak self] res in
-            guard let self else { return }
-            let shouldPendingRefetch = self.accountListPendingRefetch
-            let pendingNotify = self.accountListPendingNotifyPage
-            let shouldNotifyPage = self.accountListActiveNotifyPage
-            self.accountListPendingRefetch = false
-            self.accountListActiveNotifyPage = false
-            self.accountListPendingNotifyPage = false
-            self.accountListInFlight = false
-            let waiters = self.accountListActiveWaiters
-            self.accountListActiveWaiters.removeAll()
-            if case .success(let val) = res, generation >= self.accountListGeneration, let list = val["accounts"] as? [[String: Any]] {
-                self.hasLoadedAccountsOnce = true
-                self.bootstrappedAccounts = false
-                if val["environments"] != nil || val["environmentsRevision"] != nil || val["focusedEnvironmentId"] != nil {
-                    self.syncEnvironmentsFromPayload(val, notifyUI: false)
-                }
-                self.cachedAccountsBootstrapPayload = val
-                if self.statusValue.accountsRevision == requestRevision {
-                    self.lastFetchedAccountsRevision = requestRevision
-                }
-                if self.statusValue.liveAccountEmail == requestLiveEmail {
-                    self.lastFetchedLiveEmail = requestLiveEmail
-                }
-                var resolvedActiveId = val["activeId"] as? String ?? (val["currentAccountId"] as? String ?? "")
-                if !self.statusValue.liveAccountEmail.isEmpty,
-                   let live = list.first(where: { ($0["email"] as? String ?? "").caseInsensitiveCompare(self.statusValue.liveAccountEmail) == .orderedSame }),
-                   let id = live["id"] as? String {
-                    resolvedActiveId = id
-                }
-                self.activeAccountId = resolvedActiveId
-                self.cachedAccounts = list.enumerated().sorted { lhs, rhs in
-                    let l = lhs.element["id"] as? String == resolvedActiveId
-                    let r = rhs.element["id"] as? String == resolvedActiveId
-                    return l == r ? lhs.offset < rhs.offset : l
-                }.map(\.element)
-                if let cachedRec = self.cachedRecommendedAccountId,
-                   cachedRec == resolvedActiveId || !self.cachedAccounts.contains(where: { ($0["id"] as? String) == cachedRec }) {
-                    self.cachedRecommendedAccountId = nil
-                }
-                if let globalErr = self.quotaRefreshError, InterfaceText.isMultiAccountSummary(globalErr) {
-                    let anyAccountHasIssue = self.cachedAccounts.contains { acc in
-                        if acc["disabled"] as? Bool == true { return false }
-                        let err = (acc["quota_refresh_error"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !err.isEmpty && !InterfaceText.isInternalDualWindowError(err) { return true }
-                        if let quota = acc["quota"] as? [String: Any],
-                           let stale = quota["stale_groups"] as? [[String: Any]], !stale.isEmpty {
-                            return true
-                        }
-                        return false
-                    }
-                    if !anyAccountHasIssue {
-                        self.quotaRefreshError = nil
-                    }
-                }
-                self.hasLoadedAccountsOnce = true
-                self.scheduleUIBootstrapSave()
-                self.updateQuotaRefreshControls()
-                self.menuPanelController?.syncFromAssistant()
-                if shouldNotifyPage { self.accountsPage?.fetch(val) }
-                self.refreshRecommendedAccountIfNeeded()
-                self.checkAndTriggerOverdueQuotaRefreshIfNeeded()
-            }
-            for waiter in waiters { waiter(res) }
-            if shouldPendingRefetch {
-                let queuedWaiters = self.accountListPendingWaiters
-                self.accountListPendingWaiters.removeAll()
-                self.accountListActiveWaiters.append(contentsOf: queuedWaiters)
-                self.fetchAccountList(notifyPage: pendingNotify)
-            }
-        }
-    }
-
-    func refreshRecommendedAccountIfNeeded(force: Bool = false) {
-        if cachedAccounts.count <= 1 {
-            if cachedRecommendedAccountId != nil {
-                cachedRecommendedAccountId = nil
-                accountsPage?.recommendedAccountId = nil
-                menuPanelController?.syncFromAssistant(updateSize: true)
-            }
-            return
-        }
-        guard reachable,
-              !(contentVisible && currentPage == 1),
-              (menuTracking || isMenuPanelShown),
-              !recommendationPreviewInFlight else { return }
-        let fingerprint = "\(lastFetchedAccountsRevision)|\(activeAccountId)|\(cachedAccounts.count)"
-        guard force || fingerprint != lastRecommendedAccountsFingerprint else { return }
-        recommendationPreviewInFlight = true
-        bridge.send(["command": "auto_switch_best", "preview": true]) { [weak self] res in
-            guard let self else { return }
-            self.recommendationPreviewInFlight = false
-            guard case .success(let value) = res else { return }
-            self.lastRecommendedAccountsFingerprint = fingerprint
-            let candidate = value["account"] as? [String: Any]
-            let candidateId = candidate?["id"] as? String
-            let shouldSwitch = value["shouldSwitch"] as? Bool ?? false
-            let nextId = (shouldSwitch && candidateId != nil && candidateId != self.activeAccountId) ? candidateId : nil
-            if self.cachedRecommendedAccountId != nextId {
-                self.cachedRecommendedAccountId = nextId
-                self.accountsPage?.recommendedAccountId = nextId
-                self.menuPanelController?.syncFromAssistant(updateSize: true)
-            }
-        }
-    }
-    func failPendingQuotaRefresh(_ message: String, cancelBackendTask: Bool = false) {
-        guard quotaRefreshing || pendingAccountTaskId != nil else { return }
-        let staleTaskId = pendingAccountTaskId
-        quotaRefreshing = false; pendingAccountTaskId = nil; quotaRefreshStartedAt = nil
-        quotaRefreshError = message; quotaRefreshPollTimer?.invalidate(); quotaRefreshPollTimer = nil
-        if cancelBackendTask, let staleTaskId, !staleTaskId.isEmpty, reachable {
-            bridge.send(["command": "task_cancel", "id": staleTaskId]) { _ in }
-        }
     }
 }

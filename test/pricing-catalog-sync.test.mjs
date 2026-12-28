@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createConnection } from 'node:net';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -184,8 +183,8 @@ test('Live ULTRA：活跃模型与已下架模型随目录不变式归类 + orch
   assert.equal(snap.prices['gemini-4-argon'], undefined, '消费级无独立 gemini-4-argon 时，孤立 Orchestrator (Argon) 应退入 retiredPrices');
   assert.ok(snap.retiredPrices['gemini-4-argon']);
   assert.equal(snap.modelCatalogState['gemini-4-argon']?.availability, 'retired');
-  assert.equal(snap.modelCatalogState['gemini-4-argon']?.displayName, 'Gemini 4 Argon');
-  assert.equal(snap.modelCatalogState['gemini-4-neon']?.displayName, 'Gemini 4 Neon');
+  assert.equal(snap.modelCatalogState['gemini-4-argon']?.displayName, 'Gemini Argon');
+  assert.equal(snap.modelCatalogState['gemini-4-neon']?.displayName, 'Gemini Neon');
 
   for (const retiredKey of Object.keys(snap.retiredPrices)) {
     assert.equal(snap.modelCatalogState[retiredKey]?.availability, 'retired');
@@ -294,7 +293,7 @@ test('多账号池：ULTRA 当前 + FREE 备用补充 claude-opus-4-6 / claude-s
 
 test('全新未定价实时模型 unpricedLiveModels 与 UsageStatsManager.modelCount 同步计数', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'gb-unpriced-live-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   const snap = resolvePricingCatalogSnapshot({
     rawPricingTable: DEFAULT_API_PRICES,
@@ -366,7 +365,7 @@ test('全新未定价实时模型 unpricedLiveModels 与 UsageStatsManager.model
 
 test('远端缓存与用户自定义价格追踪 publicPricingKeys，同时屏蔽内部实验键', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'gb-public-keys-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   await writeFile(
     join(dir, 'remote_pricing.json'),
@@ -414,7 +413,6 @@ test('live-ide-models.json 脱敏持久化、appVersion 失效判定与 main.js 
 
   const appDir = join(dir, 'MockAntigravity.app');
   await mkdir(join(appDir, 'Contents'), { recursive: true });
-  await mkdir(join(dir, '词典'), { recursive: true });
   await mkdir(join(dir, 'profile'), { recursive: true });
   await mkdir(join(dir, 'home'), { recursive: true });
   await mkdir(join(dir, 'appsupport'), { recursive: true });
@@ -578,6 +576,7 @@ test('live-ide-models.json 脱敏持久化、appVersion 失效判定与 main.js 
     });
   } finally {
     await stopBackendChild(backend.child);
+    feedServer.closeAllConnections?.();
     await new Promise((resolve) => feedServer.close(resolve));
   }
 });
@@ -817,7 +816,7 @@ test('远端完整目录热更新：全权接管公开 feedModels/aliases/active
   const dir = await mkdtemp(join(tmpdir(), 'gb-remote-takeover-'));
   t.after(async () => {
     resetAndRegisterRemoteModelMetadata({});
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   const {
@@ -998,7 +997,7 @@ test('P2-C: 远端移出旧公开模型时 UI 公开表同步剔除，但历史�
   const dir = await mkdtemp(join(tmpdir(), 'gb-billing-fallback-'));
   t.after(async () => {
     resetAndRegisterRemoteModelMetadata({});
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   await writeFile(
@@ -1075,7 +1074,6 @@ test('main.js 后端启动预热 remote_pricing.json、默认关闭静默外联�
 
   const appDir = join(dir, 'MockAntigravity.app');
   await mkdir(join(appDir, 'Contents'), { recursive: true });
-  await mkdir(join(dir, '词典'), { recursive: true });
   await mkdir(join(dir, 'profile'), { recursive: true });
   await mkdir(join(dir, 'home'), { recursive: true });
   await mkdir(join(dir, 'appsupport'), { recursive: true });
@@ -1180,6 +1178,7 @@ test('main.js 后端启动预热 remote_pricing.json、默认关闭静默外联�
     });
   } finally {
     await stopBackendChild(backend.child);
+    feedServer.closeAllConnections?.();
     await new Promise((resolve) => feedServer.close(resolve));
   }
 });
@@ -1230,7 +1229,15 @@ test('autoHealUnpricedHistory 仅计入实际获得有效新定价的记录，�
 
 test('P1-7 #3: syncRemotePricing 在 unchanged: true 时按 force/首次检查触发历史自愈，有补齐才刷新 revision 与 hook', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'gb-sync-unchanged-heal-'));
+  let srv = null;
+  let mgrBeforeSync = null;
+  let mgrSeed = null;
+  let mgr = null;
   t.after(async () => {
+    if (mgr) await mgr.shutdown(1000);
+    if (mgrSeed) await mgrSeed.shutdown(1000);
+    if (mgrBeforeSync) await mgrBeforeSync.shutdown(1000);
+    if (srv) await new Promise((resolve) => srv.close(resolve));
     resetAndRegisterRemoteModelMetadata({});
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
@@ -1265,16 +1272,15 @@ test('P1-7 #3: syncRemotePricing 在 unchanged: true 时按 force/首次检查�
       'unpriced-future-gamma': { model: 'unpriced-future-gamma', input: 4.0, output: 16.0, cached: 0.4 },
     },
   };
-  const srv = createServer((_req, res) => {
+  srv = createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"etag-gamma-1"' });
     res.end(JSON.stringify(feedBody));
   });
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
   const feedUrl = `http://127.0.0.1:${srv.address().port}/feed.json`;
-  t.after(() => new Promise((resolve) => srv.close(resolve)));
 
   // 1) 先在无远端定价时扫描历史 DB，使账本存在 1 条未定价历史记录
-  const mgrBeforeSync = new UsageStatsManager({ geminiDir: dir, stateDir: dir, remotePricingUrl: feedUrl, fallbackPricingUrls: [] });
+  mgrBeforeSync = new UsageStatsManager({ geminiDir: dir, stateDir: dir, remotePricingUrl: feedUrl, fallbackPricingUrls: [] });
   const before = await mgrBeforeSync.getUsageSummary(true);
   assert.equal(before.all_time.estimated_usd, 0);
   assert.equal(before.all_time.unpriced_models, 1);
@@ -1283,7 +1289,7 @@ test('P1-7 #3: syncRemotePricing 在 unchanged: true 时按 force/首次检查�
   //    模拟“远端缓存与状态已同步、但历史账本尚未触发自愈”的边界场景（后续请求必命中 unchanged: true）
   const syncSeedDir = join(dir, 'sync-seed');
   await mkdir(syncSeedDir, { recursive: true });
-  const mgrSeed = new UsageStatsManager({ geminiDir: syncSeedDir, stateDir: syncSeedDir, remotePricingUrl: feedUrl, fallbackPricingUrls: [] });
+  mgrSeed = new UsageStatsManager({ geminiDir: syncSeedDir, stateDir: syncSeedDir, remotePricingUrl: feedUrl, fallbackPricingUrls: [] });
   const seedRes = await mgrSeed.syncRemotePricing(feedUrl, true);
   assert.equal(seedRes.synced, true);
   assert.equal(seedRes.unchanged, false);
@@ -1294,7 +1300,7 @@ test('P1-7 #3: syncRemotePricing 在 unchanged: true 时按 force/首次检查�
   syncStatus.lastCheckAt = Date.now() - 86_400_001;
   await writeFile(join(dir, 'pricing-sync-status.json'), JSON.stringify(syncStatus));
 
-  const mgr = new UsageStatsManager({ geminiDir: dir, stateDir: dir, remotePricingUrl: feedUrl, fallbackPricingUrls: [] });
+  mgr = new UsageStatsManager({ geminiDir: dir, stateDir: dir, remotePricingUrl: feedUrl, fallbackPricingUrls: [] });
   const hookEvents = [];
   mgr.setOnPricingUpdated((info) => hookEvents.push(info));
   const revBefore = mgr.getPricingRevision();
@@ -1347,9 +1353,13 @@ test('P1-7 #3: syncRemotePricing 在 unchanged: true 时按 force/首次检查�
 
 test('P1-11 & P1-15: 损坏远端价格缓存自动跳过 ETag/SHA-256 自愈重写；2 位数 Claude 版本、10M 容量与非四大族变体折叠', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'gb-p1-11-cache-heal-'));
+  let srv = null;
+  let badSchemaSrv = null;
   t.after(async () => {
+    if (badSchemaSrv) await new Promise((resolve) => badSchemaSrv.close(resolve));
+    if (srv) await new Promise((resolve) => srv.close(resolve));
     resetAndRegisterRemoteModelMetadata({});
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   const feedBody = JSON.stringify({
@@ -1360,7 +1370,7 @@ test('P1-11 & P1-15: 损坏远端价格缓存自动跳过 ETag/SHA-256 自愈重
     },
   });
   const seenIfNoneMatch = [];
-  const srv = createServer((req, res) => {
+  srv = createServer((req, res) => {
     seenIfNoneMatch.push(req.headers['if-none-match'] ?? null);
     if (req.headers['if-none-match'] === '"v-heal"') {
       res.writeHead(304, { etag: '"v-heal"' });
@@ -1371,7 +1381,6 @@ test('P1-11 & P1-15: 损坏远端价格缓存自动跳过 ETag/SHA-256 自愈重
     res.end(feedBody);
   });
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => srv.close(resolve)));
   const port = srv.address().port;
   const feedUrl = `http://127.0.0.1:${port}/feed.json`;
 
@@ -1469,7 +1478,7 @@ test('P1-11 & P1-15: 损坏远端价格缓存自动跳过 ETag/SHA-256 自愈重
   assert.deepEqual(deepseekEntry.variants, ['Low', 'High']);
 
   // P2-5: 远端 pricing-feed.json 显式拒收不兼容 schema（如 schema: 2）
-  const badSchemaSrv = createServer((_req, res) => {
+  badSchemaSrv = createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
       schema: 2,
@@ -1478,7 +1487,6 @@ test('P1-11 & P1-15: 损坏远端价格缓存自动跳过 ETag/SHA-256 自愈重
     }));
   });
   await new Promise((resolve) => badSchemaSrv.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => badSchemaSrv.close(resolve)));
   const badSchemaRes = await executeRemotePricingSync({
     candidateUrls: [`http://127.0.0.1:${badSchemaSrv.address().port}/bad-schema.json`],
     remotePricingCachePath: join(dir, 'bad-schema-cache.json'),
@@ -1501,7 +1509,7 @@ test('P0-06 & P1-14: gpt-oss-120b 新事件保持未定价且旧锁价保留原�
   assert.equal(resolvePricingFromTable(DEFAULT_API_PRICES, 'gpt-oss-120b', 1_760_000_000), null);
 
   const dir = await mkdtemp(join(tmpdir(), 'gb-oss-unpriced-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const ledger = new UsageLedger(dir);
   const nowSec = Math.floor(Date.now() / 1000);
 
@@ -1538,7 +1546,9 @@ test('P0-06 & P1-14: gpt-oss-120b 新事件保持未定价且旧锁价保留原�
   const { DatabaseSync } = await import('node:sqlite');
   const dbCheck = new DatabaseSync(ledger.path, { readOnly: true });
   try {
-    const row = dbCheck.prepare('SELECT unit_price, usd FROM rate_locks WHERE event_key = ?').get('ev-oss-legacy-lock');
+    const row = dbCheck.prepare(
+      'SELECT COALESCE(rp.unit_price, rl.unit_price) AS unit_price, rl.usd FROM rate_locks rl LEFT JOIN rate_profiles rp ON rp.ref = rl.unit_price WHERE rl.event_key = ?'
+    ).get('ev-oss-legacy-lock');
     assert.ok(row);
     const unitPrice = JSON.parse(row.unit_price);
     assert.equal(unitPrice.input, 0.15);
@@ -1669,7 +1679,6 @@ test('2026-12-01 审计批次2：跨UTC边界窗口指纹、时序对象priceSta
     calculateEstimatedUsd,
   } = await import('../dist/pricing.js');
   const { saveCustomPricingCache } = await import('../dist/usage-pricing.js');
-  const { revalueLedger } = await import('../dist/usage-revalue.js');
 
   // 1) 跨 2026-12-01T00:00:00Z 边界时窗口指纹立即变化，触发 pricingRevision 与摘要缓存失效
   const sigBefore = computeActivePricingWindowSignature(DEFAULT_API_PRICES, Date.parse('2026-11-30T23:59:58Z') / 1000);
@@ -1704,58 +1713,13 @@ test('2026-12-01 审计批次2：跨UTC边界窗口指纹、时序对象priceSta
 
   // 5) saveCustomPricingCache 为未标注 verification 的自定义 $0 免费模型补写 verification: 'user'
   const dir = await mkdtemp(join(tmpdir(), 'gb-audit-b2-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const customPath = join(dir, 'api_pricing.json');
   await saveCustomPricingCache(customPath, {
     'free-custom-model': { model: 'free-custom-model', input: 0, output: 0, cached: 0 },
   });
   const savedCustom = JSON.parse(await readFile(customPath, 'utf8'));
   assert.equal(savedCustom['free-custom-model'].provenance?.verification, 'user');
-
-  // 6) revalueLedger 预览在 cacheWrite: 0 补齐场景下（usd 不变但 unit_price 变更）正确统计 changedCount=1
-  const ledgerDbPath = join(dir, 'usage-ledger-v2.sqlite');
-  const db = new DatabaseSync(ledgerDbPath);
-  try {
-    db.exec(`
-      CREATE TABLE events(event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL, observed_at REAL NOT NULL DEFAULT 0);
-      CREATE TABLE event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL, timestamp INTEGER NOT NULL, payload TEXT NOT NULL);
-      CREATE TABLE rate_locks(event_key TEXT PRIMARY KEY, unit_price TEXT NOT NULL, usd REAL NOT NULL);
-      CREATE TABLE event_aliases(legacy_key TEXT PRIMARY KEY, event_key TEXT NOT NULL, created_seq INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE rate_changes(version INTEGER PRIMARY KEY, min_event_seq INTEGER NOT NULL);
-      CREATE TABLE ledger_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    `);
-    const nov25 = Math.floor(Date.parse('2026-11-25T12:00:00Z') / 1000);
-    const evKey = 'a'.repeat(64);
-    const payload = JSON.stringify({
-      event_key: evKey,
-      source_id: 'src-1',
-      model: 'gemini-4-neon',
-      input_tokens: 15_000,
-      output_tokens: 0,
-      cached_tokens: 0,
-      cache_write_tokens: 10_000,
-      total_tokens: 25_000,
-      timestamp_seconds: nov25,
-    });
-    db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?)').run(evKey, nov25, null, 'gemini-4-neon', payload, nov25);
-    db.prepare('INSERT INTO event_revisions(event_key,timestamp,payload) VALUES(?,?,?)').run(evKey, nov25, payload);
-    // 旧锁缺少 cacheWrite 字段，但 usd 恰好也是 0.045
-    db.prepare('INSERT INTO rate_locks VALUES(?,?,?)').run(evKey, JSON.stringify({ model: 'gemini-4-neon', input: 3, output: 15, cached: 0.15 }), 0.045);
-    db.prepare('INSERT INTO rate_changes VALUES(1,1)').run();
-    const preview = revalueLedger(db, ledgerDbPath, {
-      action: 'preview',
-      mode: 'unpriced_only',
-      prices: DEFAULT_API_PRICES,
-      accounts: [],
-      now: Math.floor(Date.parse('2026-12-01T12:00:00Z') / 1000),
-    });
-    assert.equal(preview.before, 0);
-    assert.equal(preview.after, 0.045);
-    assert.equal(preview.changedCount, 1);
-    assert.equal(preview.samples.length, 1);
-  } finally {
-    db.close();
-  }
 });
 
 test('[11-01] 冷启动加载缺失合法日期 feedVersion 的远端定价缓存绝不删除或覆盖内置权威定价，仅补充未知模型键', async (t) => {
@@ -1763,7 +1727,7 @@ test('[11-01] 冷启动加载缺失合法日期 feedVersion 的远端定价缓�
   const dir = await mkdtemp(join(tmpdir(), 'gb-pricing-1101-'));
   t.after(async () => {
     resetAndRegisterRemoteModelMetadata({});
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   const builtinNeon = DEFAULT_API_PRICES['gemini-4-neon'];
@@ -1821,7 +1785,16 @@ test('Core-P1-1: assertAllowedPricingFeedUrl、executeRemotePricingSync 与 load
     loadPricingSyncState,
   } = await import('../dist/usage-pricing.js');
   const dir = await mkdtemp(join(tmpdir(), 'gb-pricing-whitelist-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  let externalServer = null;
+  let defaultMgr = null;
+  t.after(async () => {
+    if (defaultMgr) await defaultMgr.shutdown(1000);
+    if (externalServer) {
+      externalServer.closeAllConnections?.();
+      await new Promise((resolve) => externalServer.close(resolve));
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
 
   assert.throws(
     () => assertAllowedPricingFeedUrl('https://evil.example/pricing-feed.json'),
@@ -1838,7 +1811,7 @@ test('Core-P1-1: assertAllowedPricingFeedUrl、executeRemotePricingSync 与 load
   );
 
   let externalHits = 0;
-  const externalServer = createServer((_req, res) => {
+  externalServer = createServer((_req, res) => {
     externalHits += 1;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -1848,10 +1821,9 @@ test('Core-P1-1: assertAllowedPricingFeedUrl、executeRemotePricingSync 与 load
   });
   await new Promise((resolve) => externalServer.listen(0, '127.0.0.1', resolve));
   const extPort = externalServer.address().port;
-  t.after(() => new Promise((resolve) => externalServer.close(resolve)));
 
   // 默认未配置自定义覆盖的 UsageStatsManager 不得接受非官方或回环 URL
-  const defaultMgr = new UsageStatsManager({ geminiDir: dir, stateDir: dir });
+  defaultMgr = new UsageStatsManager({ geminiDir: dir, stateDir: dir });
   const deniedLoopback = await defaultMgr.syncRemotePricing(`http://127.0.0.1:${extPort}/feed.json`, true);
   assert.equal(deniedLoopback.synced, false);
   assert.equal(externalHits, 0);

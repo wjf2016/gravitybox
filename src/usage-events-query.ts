@@ -1,17 +1,22 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { bt } from './i18n.js';
-import { extractThinkingEffort, normalizeThinkingEffort } from './model-identity.js';
+import { getUsageModelDisplayName } from './model-catalog.js';
 import type { ApiPricing, ApiPricingEntry } from './pricing.js';
 import {
   collectConflictingEmailsFromEvents,
   createModelQueryMatcher,
   matchesUsageAccountFilter,
 } from './usage-aggregate.js';
+import {
+  derivePublicConversationId,
+  normalizePublicConversationIdFilter,
+} from './usage/conversation-id.js';
+import { loadConversationMetadataIndex } from './usage/conversation-metadata.js';
+import { resolveHydratedModelInfo } from './usage/model-hydration-cache.js';
 import type { LedgerEvent } from './usage-ledger.js';
 import { computeEventOutputTps, resolveLocalPeriodBounds, roundOutputTps } from './usage-speed.js';
 import {
   normalizeEventEnvironment,
-  resolveDatabaseModelFullName,
   type CustomDateRange,
   type GenerationEvent,
   type TokenUsageSummary,
@@ -34,6 +39,8 @@ export interface InMemoryUsageEventsQueryInput {
   environmentId?: string;
   customRange?: CustomDateRange;
   cursor?: string;
+  conversationId?: string;
+  summariesDbPath?: string;
   knownAccounts: readonly { id: string; email?: string }[];
   memoryCursorKey: Buffer;
   resolvePricing: (
@@ -55,6 +62,8 @@ export function queryInMemoryUsageEventsPage(input: InMemoryUsageEventsQueryInpu
     environmentId,
     customRange,
     cursor,
+    conversationId,
+    summariesDbPath,
     knownAccounts,
     memoryCursorKey,
     resolvePricing,
@@ -73,18 +82,22 @@ export function queryInMemoryUsageEventsPage(input: InMemoryUsageEventsQueryInpu
 
   const effectiveAccountId = accountId ?? snapshotAccountId;
   const effectiveEnvironmentId = environmentId ?? snapshotEnvId;
+  const effectiveCustomRange = period === 'custom' ? (customRange ?? summary.custom_range) : undefined;
+  if (period === 'custom' && !effectiveCustomRange) {
+    throw Error(bt('usage.err.custom_range_required', undefined, 'Custom date range is required'));
+  }
   const bounds = resolveLocalPeriodBounds(summary.generated_at * 1000);
   const start = period === '7d'
     ? bounds.sevenDaysDate
     : period === '30d'
       ? bounds.thirtyDaysDate
       : bounds.todayDate;
-  const cutoff = period === 'custom' && customRange
-    ? customRange.startSec
+  const cutoff = period === 'custom' && effectiveCustomRange
+    ? effectiveCustomRange.startSec
     : (period === 'all' ? 0 : start.getTime() / 1000);
   const end = bounds.tomorrowDate;
-  const upper = period === 'custom' && customRange
-    ? customRange.endExclusiveSec
+  const upper = period === 'custom' && effectiveCustomRange
+    ? effectiveCustomRange.endExclusiveSec
     : (end.getTime() / 1000);
 
   const matcher = createModelQueryMatcher(query);
@@ -100,26 +113,32 @@ export function queryInMemoryUsageEventsPage(input: InMemoryUsageEventsQueryInpu
     targetEmail = !effectiveIsEmailForm && rawEmail && conflictingEmails.has(rawEmail) ? '' : rawEmail;
   }
   const filterByEnv = Boolean(effectiveEnvironmentId && effectiveEnvironmentId !== 'all');
+  const effectiveConvId = normalizePublicConversationIdFilter(conversationId);
+  const hasInvalidConvId = typeof conversationId === 'string' && conversationId.trim().length > 0 && !effectiveConvId;
+  const convParentMap = effectiveConvId ? loadConversationMetadataIndex(summariesDbPath).parentMap : undefined;
   const events: GenerationEvent[] = [];
-  for (const e of snapshot.events) {
-    if (period !== 'all') {
-      if (period === 'custom' && e.timestamp_seconds <= 0) continue;
-      if (e.timestamp_seconds < cutoff || e.timestamp_seconds >= upper) continue;
+  if (!hasInvalidConvId) {
+    for (const e of snapshot.events) {
+      if (period !== 'all') {
+        if (period === 'custom' && e.timestamp_seconds <= 0) continue;
+        if (e.timestamp_seconds < cutoff || e.timestamp_seconds >= upper) continue;
+      }
+      if (
+        effectiveAccountId !== 'all' &&
+        !matchesUsageAccountFilter(
+          e.account_id,
+          typeof e.account_email === 'string' ? e.account_email.trim().toLowerCase() : '',
+          effectiveAccountId,
+          targetEmail,
+        )
+      ) {
+        continue;
+      }
+      if (filterByEnv && normalizeEventEnvironment(e).id !== effectiveEnvironmentId) continue;
+      if (effectiveConvId && derivePublicConversationId(e as LedgerEvent, convParentMap) !== effectiveConvId) continue;
+      if (!matcher(e.model, e.thinking_effort)) continue;
+      events.push(e);
     }
-    if (
-      effectiveAccountId !== 'all' &&
-      !matchesUsageAccountFilter(
-        e.account_id,
-        typeof e.account_email === 'string' ? e.account_email.trim().toLowerCase() : '',
-        effectiveAccountId,
-        targetEmail,
-      )
-    ) {
-      continue;
-    }
-    if (filterByEnv && normalizeEventEnvironment(e).id !== effectiveEnvironmentId) continue;
-    if (!matcher(e.model, e.thinking_effort)) continue;
-    events.push(e);
   }
 
   const scopeDigest = createHash('sha256').update(JSON.stringify([
@@ -132,6 +151,7 @@ export function queryInMemoryUsageEventsPage(input: InMemoryUsageEventsQueryInpu
     effectiveAccountId,
     targetEmail,
     effectiveEnvironmentId,
+    effectiveConvId ?? (hasInvalidConvId ? '__invalid__' : ''),
     events.length,
   ])).digest('base64url');
 
@@ -174,11 +194,7 @@ export function queryInMemoryUsageEventsPage(input: InMemoryUsageEventsQueryInpu
     pageSlice.push(events[i]!);
   }
   const rows = pageSlice.map((e) => {
-    const rawModel = e.model;
-    const thinkingEffort =
-      normalizeThinkingEffort(e.thinking_effort)
-      ?? (rawModel ? extractThinkingEffort(rawModel) : undefined);
-    const resolvedModel = resolveDatabaseModelFullName(rawModel, null);
+    const { resolved: resolvedModel, effort: thinkingEffort } = resolveHydratedModelInfo(e.model, e.thinking_effort);
     const price = resolvePricing(pricingSource, resolvedModel, e.timestamp_seconds);
     const cost = resolveCost(e, price);
     const env = normalizeEventEnvironment(e);
@@ -191,12 +207,15 @@ export function queryInMemoryUsageEventsPage(input: InMemoryUsageEventsQueryInpu
       db_file: _dbFile,
       trajectory_id: _traj,
       execution: _exec,
+      alias_environment_ids: _aliasEnvs,
       thinking_effort: _rawEffort,
       ...publicEvent
     } = e as LedgerEvent;
+    const displayName = getUsageModelDisplayName(resolvedModel);
     return {
       ...publicEvent,
       model: resolvedModel,
+      ...(displayName ? { displayName } : {}),
       ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
       ...(outputTps !== null ? { output_tps: outputTps } : {}),
       environment_kind: env.kind,
@@ -229,16 +248,25 @@ export function queryInMemoryUsageEventsPage(input: InMemoryUsageEventsQueryInpu
   };
 }
 
+const EVENTS_DIGEST_BATCH_SIZE = 64;
+
 export function computeUsageEventsDigest(
   events: readonly GenerationEvent[],
   rateLocks: Record<string, { usd: number; price: ApiPricing }>,
 ): string {
   const hash = createHash('sha256');
+  const lines: string[] = [];
   for (const ev of events) {
-    hash.update(
-      `${ev.model}|${ev.thinking_effort ?? ''}|${ev.timestamp_seconds}|${ev.input_tokens}|${ev.output_tokens}|${ev.cached_tokens}|${ev.cache_write_tokens ?? 0}|${ev.total_tokens}|${ev.streaming_duration_seconds ?? ''}|${ev.ttft_seconds ?? ''}\n`,
+    lines.push(
+      `${ev.model}|${ev.thinking_effort ?? ''}|${ev.timestamp_seconds}|${ev.input_tokens}|${ev.output_tokens}|${ev.cached_tokens}|${ev.cache_write_tokens ?? 0}|${ev.total_tokens}|${ev.streaming_duration_seconds ?? ''}|${ev.ttft_seconds ?? ''}\nlocked-cost:${ev.event_key ? rateLocks[ev.event_key]?.usd ?? 'unpriced' : 'unpriced'}\n`,
     );
-    hash.update(`locked-cost:${ev.event_key ? rateLocks[ev.event_key]?.usd ?? 'unpriced' : 'unpriced'}\n`);
+    if (lines.length >= EVENTS_DIGEST_BATCH_SIZE) {
+      hash.update(lines.join(''));
+      lines.length = 0;
+    }
+  }
+  if (lines.length > 0) {
+    hash.update(lines.join(''));
   }
   return hash.digest('hex');
 }

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { maskEmailsInText } from '../lib/format';
+import { maskDisplayName, maskEmailsInText } from '../lib/format';
 import { normalizeLanguageSetting, resolveLocale, translate, type ResolvedLocale } from '../lib/i18n';
 import {
+  backendRequest,
   broadcastPrivacyMask,
   closeAnnualReportWindow,
   listenEvent,
@@ -107,16 +108,27 @@ export function AnnualReportWindow() {
       'gb:annual-report-params',
       (payload) => {
         if (!alive || !payload) return;
-        setParams((prev) => ({
-          year: typeof payload.year === 'number' ? payload.year : prev.year,
-          availableYears: Array.isArray(payload.availableYears) ? payload.availableYears : prev.availableYears,
-          accountId: typeof payload.accountId === 'string' && payload.accountId ? payload.accountId : prev.accountId,
-          environmentId:
-            typeof payload.environmentId === 'string' && payload.environmentId
-              ? payload.environmentId
-              : prev.environmentId,
-          scopeLabel: typeof payload.scopeLabel === 'string' && payload.scopeLabel ? payload.scopeLabel : undefined,
-        }));
+        setParams((prev) => {
+          const nextYears = Array.isArray(payload.availableYears) ? payload.availableYears : prev.availableYears;
+          const sameYears =
+            nextYears.length === prev.availableYears.length &&
+            nextYears.every((yr, idx) => yr === prev.availableYears[idx]);
+          return {
+            year: typeof payload.year === 'number' ? payload.year : prev.year,
+            availableYears: sameYears ? prev.availableYears : nextYears,
+            accountId: typeof payload.accountId === 'string' && payload.accountId ? payload.accountId : prev.accountId,
+            environmentId:
+              typeof payload.environmentId === 'string' && payload.environmentId
+                ? payload.environmentId
+                : prev.environmentId,
+            scopeLabel:
+              'scopeLabel' in payload
+                ? typeof payload.scopeLabel === 'string' && payload.scopeLabel
+                  ? payload.scopeLabel
+                  : undefined
+                : prev.scopeLabel,
+          };
+        });
       },
     );
 
@@ -125,16 +137,26 @@ export function AnnualReportWindow() {
       applyUiConfig(payload);
     });
 
-    const unlistenPrivacyPromise = listenEvent<{ masked?: boolean }>('ui-privacy-mask-session', (payload) => {
-      if (!alive || !payload || typeof payload.masked !== 'boolean') return;
-      setPrivacyMasked(payload.masked);
-    });
+    const unlistenPrivacyPromise = listenEvent<{ privacyMaskAccounts?: boolean; masked?: boolean }>(
+      'ui-privacy-mask-session',
+      (payload) => {
+        if (!alive || !payload) return;
+        const nextMasked =
+          typeof payload.privacyMaskAccounts === 'boolean'
+            ? payload.privacyMaskAccounts
+            : typeof payload.masked === 'boolean'
+              ? payload.masked
+              : null;
+        if (nextMasked === null) return;
+        setPrivacyMasked(nextMasked);
+      },
+    );
 
     return () => {
       alive = false;
-      void unlistenParamsPromise.then((fn) => fn());
-      void unlistenConfigPromise.then((fn) => fn());
-      void unlistenPrivacyPromise.then((fn) => fn());
+      void unlistenParamsPromise.then((fn) => fn()).catch(() => {});
+      void unlistenConfigPromise.then((fn) => fn()).catch(() => {});
+      void unlistenPrivacyPromise.then((fn) => fn()).catch(() => {});
     };
   }, [applyUiConfig]);
 
@@ -152,17 +174,71 @@ export function AnnualReportWindow() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTextInput = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable),
+      );
+      if (isTextInput) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         const nextMasked = !privacyMasked;
-        setPrivacyMasked(nextMasked);
-        void broadcastPrivacyMask(nextMasked);
-        void saveUiConfig({ privacyMaskAccounts: nextMasked }).catch(() => {});
+        if (!nextMasked) {
+          void saveUiConfig({ privacyMaskAccounts: false })
+            .then(() => {
+              setPrivacyMasked(false);
+              void broadcastPrivacyMask(false);
+              void backendRequest({ command: 'privacy_mask_set', enabled: false }).catch(() => {});
+            })
+            .catch(() => {});
+        } else {
+          setPrivacyMasked(true);
+          void broadcastPrivacyMask(true);
+          void backendRequest({ command: 'privacy_mask_set', enabled: true }).catch(() => {});
+          void saveUiConfig({ privacyMaskAccounts: true }).catch(() => {});
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [privacyMasked]);
+
+  const maskScopeSegment = useCallback((seg: string): string => {
+    const clean = seg.trim();
+    if (!clean) return clean;
+    if (clean.includes('@')) return maskEmailsInText(clean, [], true);
+    const genericSegments = new Set([
+      '本机',
+      'Local',
+      '全部环境',
+      'All Environments',
+      '全部账号',
+      'All Accounts',
+      '未归属',
+      'Unattributed',
+      '30 天',
+      '90 天',
+      '1 年',
+      '365 天',
+      '全部',
+      '30d',
+      '90d',
+      '365d',
+      '30 Days',
+      '90 Days',
+      '1 Year',
+      'All Time',
+      'SSH',
+    ]);
+    if (genericSegments.has(clean)) return clean;
+    if (/^(?:\d+\s*(?:天|日|年|d|days?|years?)|SSH(?:\s*(?:环境|Host)\s*\d+|\s*\(\d+\)|\s*·\s*\*\*\*))$/i.test(clean)) {
+      return clean;
+    }
+    return maskDisplayName(clean);
+  }, []);
 
   const maskText = useCallback(
     (raw: string | undefined | null): string => {
@@ -177,7 +253,10 @@ export function AnnualReportWindow() {
 
   const displayScopeLabel = params.scopeLabel
     ? privacyMasked
-      ? maskEmailsInText(params.scopeLabel, [], true)
+      ? params.scopeLabel
+          .split(' · ')
+          .map((seg) => maskScopeSegment(seg))
+          .join(' · ')
       : params.scopeLabel
     : undefined;
 

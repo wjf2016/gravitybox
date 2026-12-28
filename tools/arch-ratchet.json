@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 2,
+  "maxFileLines": 800,
+  "maxCycles": 0,
+  "maxExplicitAny": 0,
+  "barrelDomains": [
+    "proxy",
+    "pricing",
+    "model-catalog"
+  ],
+  "checkRuntimeJs": true,
+  "checkCrossLayer": true,
+  "checkI18nParity": true,
+  "checkI18nUnusedKeys": true,
+  "i18nDynamicPrefixes": [
+    "annual_report.model_era.",
+    "annual_report.month.",
+    "insights.archetype.",
+    "insights.model_mix.affinity.",
+    "insights.model_mix.role.",
+    "insights.quota_value.window.",
+    "insights.session_depth.bucket.",
+    "insights.ui.info.",
+    "maintenance.catalog.",
+    "maintenance.protected.",
+    "menu_panel.period.",
+    "process.daemon_kind.",
+    "ssh.picker.state.",
+    "switch.daemon_kind.",
+    "usage.custom.common.",
+    "usage.custom.preset.",
+    "usage.custom.summary.preset_",
+    "usage.period.",
+    "usage.trend_title."
+  ],
+  "i18nPlatformSuffixes": [
+    ".win"
+  ],
+  "i18nAllowedKeys": [],
+  "fileLineLimits": {},
+  "explicitAnyLimits": {}
+}

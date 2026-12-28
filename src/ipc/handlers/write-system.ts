@@ -1,4 +1,4 @@
-import { bt } from '../../i18n.js';
+import { bt, resolveLocale } from '../../i18n.js';
 import {
   proxyUrlHasCredentials,
   redactProxyUrl,
@@ -6,12 +6,12 @@ import {
   setRuntimeProxyConfig,
 } from '../../proxy.js';
 import { extractWorkspacePrefsPatch } from '../../workspace-prefs.js';
-import type { IpcHandlerContext, IpcReplyFn } from '../context.js';
-import type { WriteCommandOutcome } from './write-accounts.js';
+import type { IpcHandlerContext, IpcReplyFn, WriteCommandOutcome } from '../context.js';
+import { optRecord, type IpcCommandPayload } from '../protocol.js';
 
 export async function handleSystemWriteCommand(
   command: string,
-  parsed: any,
+  parsed: IpcCommandPayload,
   reply: IpcReplyFn,
   ctx: IpcHandlerContext
 ): Promise<WriteCommandOutcome> {
@@ -21,9 +21,6 @@ export async function handleSystemWriteCommand(
       ...(parsed.manualUrl !== undefined ? { manualUrl: parsed.manualUrl } : {}),
     });
     const resolved = await resolveEffectiveProxy({ forceRefreshSystem: true });
-    if (ctx.dictionaryFeed.resetFailureCooldown() && ctx.dictionaryFeed.isAutoSyncEnabled()) {
-      ctx.maybeScheduleAutoDictionarySync('proxy_updated');
-    }
     if (ctx.usageManager.resetRemotePricingFailureCooldown() && ctx.usageManager.isAutoRemotePricingSyncEnabled()) {
       ctx.maybeScheduleAutoPricingSync('proxy_updated');
     }
@@ -38,6 +35,16 @@ export async function handleSystemWriteCommand(
       },
     });
     return 'replied';
+  }
+
+  if (command === 'language_set') {
+    const requested = typeof parsed.language === 'string' && parsed.language.trim() ? parsed.language.trim() : 'system';
+    const systemLocales = Array.isArray(parsed.systemLocales)
+      ? parsed.systemLocales.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+      : undefined;
+    const resolved = resolveLocale(requested, systemLocales?.length ? systemLocales : undefined);
+    await ctx.applyLocalePreference(requested, resolved);
+    return 'status';
   }
 
   if (command === 'hud_set') {
@@ -68,7 +75,7 @@ export async function handleSystemWriteCommand(
   }
 
   if (command === 'workspace_conversation_update') {
-    const annotationsRaw = parsed?.annotations && typeof parsed.annotations === 'object' ? parsed.annotations : {};
+    const annotationsRaw = optRecord(parsed.annotations) ?? {};
     const conversation = await ctx.controller.getWorkspaceService().updateConversation({
       conversationId: typeof parsed.conversationId === 'string' ? parsed.conversationId : '',
       annotations: {
@@ -90,8 +97,9 @@ export async function handleSystemWriteCommand(
   }
 
   if (command === 'maintenance_smart_clear') {
+    const cacheMaintenance = await ctx.getCacheMaintenance();
     reply(
-      await ctx.cacheMaintenance.smartClear({
+      await cacheMaintenance.smartClear({
         scopes: parsed.scopes,
         retentionDays: parsed.retentionDays,
         keepLocalSnapshots: parsed.keepLocalSnapshots,
@@ -101,18 +109,21 @@ export async function handleSystemWriteCommand(
   }
 
   if (command === 'maintenance_clear') {
-    reply(await ctx.cacheMaintenance.clear(parsed.token, parsed.selectedNames));
+    const cacheMaintenance = await ctx.getCacheMaintenance();
+    reply(await cacheMaintenance.clear(parsed.token, parsed.selectedNames));
     return 'replied';
   }
 
   if (command === 'maintenance_restore') {
-    reply(await ctx.cacheMaintenance.restore(parsed.snapshotId ?? parsed.id));
+    const cacheMaintenance = await ctx.getCacheMaintenance();
+    reply(await cacheMaintenance.restore(parsed.snapshotId ?? parsed.id));
     return 'replied';
   }
 
   if (command === 'maintenance_preflight') {
     if (ctx.tasks.list().some(t => t.state === 'running')) throw new Error(bt('main.preflight_task_running'));
-    if (await ctx.cacheMaintenance.hasRunningConversation()) throw new Error(bt('main.preflight_agent_running'));
+    const cacheMaintenance = await ctx.getCacheMaintenance();
+    if (await cacheMaintenance.hasRunningConversation()) throw new Error(bt('main.preflight_agent_running'));
     reply(await ctx.controller.maintenancePreflight());
     return 'replied';
   }

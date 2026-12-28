@@ -20,7 +20,7 @@ import {
   clearObservedIdeModelsForTest,
   registerObservedIdeModels,
 } from '../dist/model-catalog.js';
-import { runHudDbScanInWorker } from '../dist/sqlite-read.js';
+import { closeSqliteReadPool, runHudDbScanInWorker } from '../dist/sqlite-read.js';
 
 const { DatabaseSync } = await import('node:sqlite');
 
@@ -2327,7 +2327,7 @@ test('切换同模型 Extra 思考程度时折叠为同一基模型，不得将 
     modelId: 'Gemini 4 Hydrogen Extra',
   });
   assert.equal(newChatMetrics.context.modelId, 'gemini-4-hydrogen');
-  assert.equal(newChatMetrics.context.modelDisplayName, 'Gemini 4 Hydrogen');
+  assert.equal(newChatMetrics.context.modelDisplayName, 'Gemini Hydrogen');
   assert.equal(newChatMetrics.context.capacityTokens, 200_000);
   assert.equal(newChatMetrics.context.capacitySource, 'reference');
 });
@@ -3338,7 +3338,11 @@ test('P0-3 回归：主会话派发步 childConversationIds 混入主会话自�
   const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gb-hud-p03-'));
   const convDir = path.join(baseDir, 'antigravity', 'conversations');
   await fs.promises.mkdir(convDir, { recursive: true });
+  let mainDb = null;
+  let childDb = null;
   t.after(async () => {
+    try { mainDb?.close(); } catch {}
+    try { childDb?.close(); } catch {}
     await fs.promises.rm(baseDir, { recursive: true, force: true });
   });
 
@@ -3355,12 +3359,8 @@ test('P0-3 回归：主会话派发步 childConversationIds 混入主会话自�
     `);
   };
 
-  const mainDb = new DatabaseSync(path.join(convDir, `${mainId}.db`));
-  const childDb = new DatabaseSync(path.join(convDir, `${childId}.db`));
-  t.after(() => {
-    try { mainDb.close(); } catch {}
-    try { childDb.close(); } catch {}
-  });
+  mainDb = new DatabaseSync(path.join(convDir, `${mainId}.db`));
+  childDb = new DatabaseSync(path.join(convDir, `${childId}.db`));
   createSchema(mainDb);
   createSchema(childDb);
 
@@ -3406,15 +3406,14 @@ test('P1-5 回归：本机第 2 遍回填缺失内联 usage 的模型步时，�
   const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gb-hud-p15-'));
   const convDir = path.join(baseDir, 'antigravity', 'conversations');
   await fs.promises.mkdir(convDir, { recursive: true });
+  let db = null;
   t.after(async () => {
+    try { db?.close(); } catch {}
     await fs.promises.rm(baseDir, { recursive: true, force: true });
   });
 
   const mainId = 'f1111111-1111-4111-8111-111111111111';
-  const db = new DatabaseSync(path.join(convDir, `${mainId}.db`));
-  t.after(() => {
-    try { db.close(); } catch {}
-  });
+  db = new DatabaseSync(path.join(convDir, `${mainId}.db`));
   db.exec(`
     PRAGMA journal_mode = WAL;
     CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB);
@@ -3539,6 +3538,238 @@ test('P1-7 回归：超过 128 个终态历史子库时自动降级轻量缓存�
   assert.equal(engine.cache.has(mainPath), true);
   assert.equal(engine.terminalChildCache.size, childCount);
 });
+
+test('HUD 流式期 DB 未变化时复用静态缓存仅刷新走表，新 step 写入后立即失效重算', async (t) => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-hud-live-cache-'));
+  const convDir = path.join(baseDir, 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+
+  const convId = '11111111-2222-4333-8444-555555555555';
+  const dbPath = path.join(convDir, `${convId}.db`);
+  const db = new DatabaseSync(dbPath);
+  // t.after() 为 FIFO：必须在单个清理回调中先关 SQLite 句柄与只读 Worker 池，最后再删临时目录，防 Windows EBUSY。
+  t.after(async () => {
+    try { db.close(); } catch {}
+    await closeSqliteReadPool().catch(() => {});
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  db.exec(`
+    CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+    CREATE TABLE trajectory_meta (key TEXT PRIMARY KEY, value BLOB);
+  `);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const meta1 = Buffer.from([
+    ...seconds(1, nowSec - 10),
+    ...seconds(6, nowSec - 9),
+    ...seconds(7, nowSec - 6),
+    ...message(9, usageBytes({ rawInputTokens: 1000, cachedReadTokens: 2000, cacheWriteTokens: 0, outputTokens: 250, reasoningTokens: 0, candidateTokens: 250 })),
+  ]);
+  const metaRunning = Buffer.from([...seconds(1, nowSec - 3)]);
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 14, 3, ?)').run(Buffer.from(seconds(1, nowSec - 11)));
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 15, 3, ?)').run(meta1);
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (2, 15, 2, ?)').run(metaRunning);
+
+  const engine = new ConversationMetricsEngine({ geminiDir: baseDir });
+  const m1 = await engine.getConversationMetrics({
+    conversationId: convId,
+    paneSlotId: 'main',
+    sessionRevision: 1,
+    metricsSequence: 1,
+    modelId: 'gemini-3.8-flash',
+    isStreaming: true,
+    activityPhase: 'generating',
+  });
+  assert.equal(m1.isStreaming, true);
+  assert.equal(m1.tokens.outputTokens, 250);
+  assert.ok(m1.session.inFlightModelDurationSeconds > 0);
+
+  await new Promise((r) => setTimeout(r, 80));
+  const m2 = await engine.getConversationMetrics({
+    conversationId: convId,
+    paneSlotId: 'main',
+    sessionRevision: 1,
+    metricsSequence: 2,
+    modelId: 'gemini-3.8-flash',
+    isStreaming: true,
+    activityPhase: 'generating',
+  });
+  assert.equal(m2.metricsSequence, 2);
+  assert.equal(m2.tokens.totalTokens, m1.tokens.totalTokens);
+  assert.equal(m2.tokens.estimatedCostUsd, m1.tokens.estimatedCostUsd);
+  assert.equal(m2.context.usedTokens, m1.context.usedTokens);
+  assert.ok(
+    m2.session.inFlightModelDurationSeconds > m1.session.inFlightModelDurationSeconds,
+    '流式快路径必须继续推进在途模型计时'
+  );
+
+  // 写入新步骤后（同时推进 mtime 确保文件签名变更），缓存必须立即失效并反映新增输出 token
+  const meta2 = Buffer.from([
+    ...seconds(1, nowSec - 3),
+    ...seconds(6, nowSec - 2),
+    ...seconds(7, nowSec - 1),
+    ...message(9, usageBytes({ rawInputTokens: 500, cachedReadTokens: 3000, cacheWriteTokens: 0, outputTokens: 400, reasoningTokens: 0, candidateTokens: 400 })),
+  ]);
+  db.prepare('UPDATE steps SET status = 3, metadata = ? WHERE idx = 2').run(meta2);
+  const bump = new Date(Date.now() + 2000);
+  fs.utimesSync(dbPath, bump, bump);
+  const m3 = await engine.getConversationMetrics({
+    conversationId: convId,
+    paneSlotId: 'main',
+    sessionRevision: 1,
+    metricsSequence: 3,
+    modelId: 'gemini-3.8-flash',
+    isStreaming: false,
+    activityPhase: 'idle',
+  });
+  assert.equal(m3.tokens.outputTokens, 650);
+});
+
+test('buildCompactModelLabel / buildOrchestratorSlotKey / formatConciseStageModelName 对 Helium 与未来任意新模型输出完整整词缩写', async () => {
+  const { buildCompactModelLabel, buildOrchestratorSlotKey } = await import('../dist/hud/context-stage-classifier.js');
+  const { formatConciseStageModelName } = await import('../runtime/hud-format.js');
+
+  // 1. 无版本号 Gemini 代号模型（如 Helium / Xenon / Krypton）不再被硬截断为 "Gemini Hel"
+  assert.deepEqual(buildCompactModelLabel('gemini-helium', 'Gemini Helium High'), { shortLabel: 'Helium', compactLabel: 'H' });
+  assert.deepEqual(buildCompactModelLabel('gemini-helium-high', 'Gemini Helium (High)'), { shortLabel: 'Helium', compactLabel: 'H' });
+  assert.deepEqual(buildCompactModelLabel('models/gemini-helium', ''), { shortLabel: 'Helium', compactLabel: 'H' });
+  assert.deepEqual(buildCompactModelLabel('MODEL_PLACEHOLDER_M99', 'Gemini Helium High'), { shortLabel: 'Helium', compactLabel: 'H' });
+  assert.deepEqual(buildCompactModelLabel('gemini-xenon', 'Gemini Xenon'), { shortLabel: 'Xenon', compactLabel: 'X' });
+  assert.deepEqual(buildCompactModelLabel('gemini-5-krypton-preview', 'Gemini 5 Krypton'), { shortLabel: 'Krypton', compactLabel: 'K' });
+  assert.deepEqual(buildCompactModelLabel('unknown', 'Orchestrator (Gemini Borealis High)'), { shortLabel: 'Borealis', compactLabel: 'B' });
+
+  // 2. 既有已知模型保持 100% 兼容
+  assert.deepEqual(buildCompactModelLabel('gemini-4-neon', 'Gemini 4 Neon (High)'), { shortLabel: 'Neon', compactLabel: 'N' });
+  assert.deepEqual(buildCompactModelLabel('gemini-4-hydrogen', 'Gemini 4 Hydrogen'), { shortLabel: 'Hydrogen', compactLabel: 'H' });
+  assert.deepEqual(buildCompactModelLabel('gemini-3.8-flash', 'Gemini 3.8 Flash'), { shortLabel: 'Flash', compactLabel: 'F' });
+  assert.deepEqual(buildCompactModelLabel('gemini-3.1-pro', 'Gemini 3.1 Pro'), { shortLabel: 'Pro', compactLabel: 'P' });
+
+  // 3. Claude / GPT / OpenAI o 系列未来模型
+  assert.deepEqual(buildCompactModelLabel('claude-mythos-5', 'Claude Mythos 5 (High)'), { shortLabel: 'Mythos', compactLabel: 'M' });
+  assert.deepEqual(buildCompactModelLabel('claude-5-fable', 'Claude 5 Fable'), { shortLabel: 'Fable', compactLabel: 'F' });
+  assert.deepEqual(buildCompactModelLabel('MODEL_PLACEHOLDER_M88', 'Claude Fable 5 (High)'), { shortLabel: 'Fable', compactLabel: 'F' });
+  assert.deepEqual(buildCompactModelLabel('gpt-5.2', 'OpenAI GPT-5.2'), { shortLabel: 'GPT-5.2', compactLabel: 'G' });
+  assert.deepEqual(buildCompactModelLabel('gpt-oss-120b', 'GPT-OSS 120B'), { shortLabel: 'GPT-OSS', compactLabel: 'G' });
+  assert.deepEqual(buildCompactModelLabel('o3-mini', 'OpenAI o3-mini'), { shortLabel: 'o3-mini', compactLabel: 'O' });
+  assert.deepEqual(buildCompactModelLabel('o4-pro', 'OpenAI o4 Pro'), { shortLabel: 'o4-pro', compactLabel: 'O' });
+
+  // 4. 任意未知新厂商/新模型：去厂商/档位噪声并按整词裁剪，绝不半词腰斩
+  assert.deepEqual(buildCompactModelLabel('deepseek-r2', 'DeepSeek R2 (High)'), { shortLabel: 'DeepSeek R2', compactLabel: 'D' });
+  assert.deepEqual(buildCompactModelLabel('qwen-3-coder', 'Qwen 3 Coder'), { shortLabel: 'Qwen 3 Coder', compactLabel: 'Q' });
+  assert.deepEqual(buildCompactModelLabel('unknown-slug', 'Acme Quantum Hyperion High'), { shortLabel: 'Acme Quantum', compactLabel: 'A' });
+  assert.deepEqual(buildCompactModelLabel('', 'Supercalifragilisticexpialidocious'), { shortLabel: 'Supercalifragil…', compactLabel: 'S' });
+
+  // 5. Orchestrator 槽位归一与 HUD 阶段名简洁格式化
+  assert.equal(buildOrchestratorSlotKey('planner', 'gemini-helium-high'), 'orchestrator:helium');
+  assert.equal(buildOrchestratorSlotKey('planner', 'gemini-4-neon-high'), 'orchestrator:neon');
+  assert.equal(buildOrchestratorSlotKey('executor', 'gemini-3.8-flash'), 'orchestrator:flash');
+
+  assert.equal(formatConciseStageModelName('Gemini Helium (High)'), 'Helium (High)');
+  assert.equal(formatConciseStageModelName('Gemini 4 Neon (High)'), 'Neon (High)');
+  assert.equal(formatConciseStageModelName('Gemini 5 Krypton (High)'), 'Krypton (High)');
+  assert.equal(formatConciseStageModelName('Gemini 3.1 Pro'), '3.1 Pro');
+  assert.equal(formatConciseStageModelName('Claude Mythos 5 (High)'), 'Mythos 5 (High)');
+});
+
+test('原生中文模型选择器无括号思考档位（如 "Gemini Neon 高"）不得将当前同名模型误判为待切换模型', (t) => {
+  t.after(() => clearObservedIdeModelsForTest());
+
+  const neonStep = step({
+    idx: 1,
+    rawInputTokens: 3_110,
+    cachedReadTokens: 145_000,
+    cacheWriteTokens: 0,
+    outputTokens: 77,
+    generation: {
+      modelEnum: 1532,
+      responseModel: 'gemini-4-neon',
+      modelDisplayName: 'Gemini Neon (High)',
+      maxContextTokens: 512_000,
+    },
+  });
+
+  const sameModelDomVariants = [
+    'Gemini Neon 高',
+    'Gemini Neon 中',
+    'Gemini Neon 低',
+    'Gemini Neon 极高',
+    'Gemini Neon高',
+    '+ Gemini Neon 高 ⌄',
+    'Gemini Neon (High)',
+    'Gemini Neon',
+  ];
+
+  // 1. 离线/冷启动（未加载 live-ide-models.json）：目录展示名反向映射仍归一为 gemini-4-neon (512K)
+  clearObservedIdeModelsForTest();
+  assert.equal(resolveModelCapacity('Gemini Neon 高').modelId, 'gemini-4-neon');
+  assert.equal(resolveModelCapacity('Gemini Neon 高').capacityTokens, 512_000);
+  assert.equal(resolveModelCapacity('Gemini Carbon 高').modelId, 'gemini-4-carbon');
+  assert.equal(resolveModelCapacity('Gemini Hydrogen 低').modelId, 'gemini-4-hydrogen');
+  assert.equal(resolveModelCapacity('Gemini Argon 中').modelId, 'gemini-4-argon');
+
+  for (const domModel of sameModelDomVariants) {
+    const metrics = buildConversationHudMetrics({
+      conversationId: 'conv-neon-zh-offline',
+      steps: [neonStep],
+      modelId: domModel,
+    });
+    assert.equal(metrics.context.modelId, 'gemini-4-neon', `[offline] ${domModel} 应归一为 gemini-4-neon`);
+    assert.equal(metrics.context.isMultiModel, undefined, `[offline] ${domModel} 不应触发多模型态`);
+    assert.equal(metrics.context.modelStages, undefined, `[offline] ${domModel} 不应生成同名待切换模型`);
+  }
+
+  // 2. 在线观察目录已注册（复现真实 live-ide-models.json 场景）
+  registerObservedIdeModels([
+    { modelId: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)', modelOrAlias: 'MODEL_PLACEHOLDER_M532', inModelSelector: true },
+    { modelId: 'gemini-4-carbon-high', displayName: 'Gemini Carbon (High)', modelOrAlias: 'MODEL_PLACEHOLDER_M427', inModelSelector: true },
+  ]);
+
+  for (const domModel of sameModelDomVariants) {
+    const metrics = buildConversationHudMetrics({
+      conversationId: 'conv-neon-zh-observed',
+      steps: [neonStep],
+      modelId: domModel,
+    });
+    assert.equal(metrics.context.modelId, 'gemini-4-neon', `[observed] ${domModel} 应归一为 gemini-4-neon`);
+    assert.equal(metrics.context.isMultiModel, undefined, `[observed] ${domModel} 不应触发多模型态`);
+    assert.equal(metrics.context.modelStages, undefined, `[observed] ${domModel} 不应生成同名待切换模型`);
+  }
+
+  // 3. 真正切换到不同模型（中文档位）仍正常显示待切换模型，且模型 ID 规范归一
+  const switchedToCarbon = buildConversationHudMetrics({
+    conversationId: 'conv-neon-to-carbon-zh',
+    steps: [neonStep],
+    modelId: 'Gemini Carbon 高',
+  });
+  assert.equal(switchedToCarbon.context.isMultiModel, true);
+  assert.equal(switchedToCarbon.context.modelStages?.length, 2);
+  const pendingCarbon = switchedToCarbon.context.modelStages?.find((s) => !s.isActive);
+  assert.equal(pendingCarbon?.modelId, 'gemini-4-carbon');
+  assert.equal(pendingCarbon?.shortLabel, 'Carbon');
+  assert.equal(pendingCarbon?.hasUsageData, false);
+
+  // 4. 未来未入目录的新模型（后端带版本号、UI 省略版本号 + 中文无括号档位）同样折叠为同一模型
+  const futureStep = step({
+    idx: 1,
+    rawInputTokens: 2_000,
+    cachedReadTokens: 80_000,
+    cacheWriteTokens: 0,
+    outputTokens: 120,
+    generation: {
+      responseModel: 'gemini-5-quasar',
+      modelDisplayName: 'Gemini Quasar (High)',
+      maxContextTokens: 512_000,
+    },
+  });
+  const futureSame = buildConversationHudMetrics({
+    conversationId: 'conv-future-quasar-zh',
+    steps: [futureStep],
+    modelId: 'Gemini Quasar 高',
+  });
+  assert.equal(futureSame.context.modelId, 'gemini-5-quasar');
+  assert.equal(futureSame.context.isMultiModel, undefined);
+  assert.equal(futureSame.context.modelStages, undefined);
+});
+
 
 
 

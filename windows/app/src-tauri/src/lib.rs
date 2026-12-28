@@ -3,6 +3,7 @@ mod autostart;
 mod backend;
 mod commands;
 mod config;
+mod i18n;
 mod ipc_pipe;
 mod tray;
 mod updater;
@@ -45,15 +46,8 @@ fn read_personalize_dword(value_name: &str) -> Option<u32> {
         .chain(Some(0))
         .collect();
     let mut hkey: HKEY = null_mut();
-    let open_res = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    };
+    let open_res =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
     if open_res != ERROR_SUCCESS || hkey.is_null() {
         return None;
     }
@@ -85,10 +79,7 @@ fn is_transparency_enabled_from_reg(enable_transparency: Option<u32>) -> bool {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn resolve_initial_is_dark_with_system(
-    theme_mode: &str,
-    system_apps_use_light_theme: Option<u32>,
-) -> bool {
+fn resolve_initial_is_dark_with_system(theme_mode: &str, system_apps_use_light_theme: Option<u32>) -> bool {
     match theme_mode.trim().to_ascii_lowercase().as_str() {
         "dark" => true,
         "light" => false,
@@ -99,10 +90,10 @@ fn resolve_initial_is_dark_with_system(
 #[cfg_attr(not(windows), allow(dead_code))]
 fn solid_backdrop_rgba(is_tray: bool, is_dark: bool) -> (u8, u8, u8, u8) {
     match (is_tray, is_dark) {
-        (false, true) => (28, 31, 38, 255),    // #1c1f26 (--shell-bg dark)
-        (false, false) => (238, 242, 247, 255), // #eef2f7 (--shell-bg light)
-        (true, true) => (32, 32, 38, 255),     // #202026 (--tray-bg dark)
-        (true, false) => (238, 240, 245, 255), // #eef0f5 (--tray-bg light)
+        (false, true) => (29, 30, 34, 255),     // #1d1e22 (--shell-bg dark)
+        (false, false) => (243, 245, 249, 255), // #f3f5f9 (--shell-bg light)
+        (true, true) => (32, 32, 38, 255),      // #202026 (--tray-bg dark)
+        (true, false) => (238, 240, 245, 255),  // #eef0f5 (--tray-bg light)
     }
 }
 
@@ -116,10 +107,7 @@ fn resolve_initial_is_dark(theme_mode: &str) -> bool {
     match theme_mode.trim().to_ascii_lowercase().as_str() {
         "dark" => true,
         "light" => false,
-        _ => resolve_initial_is_dark_with_system(
-            theme_mode,
-            read_personalize_dword("AppsUseLightTheme"),
-        ),
+        _ => resolve_initial_is_dark_with_system(theme_mode, read_personalize_dword("AppsUseLightTheme")),
     }
 }
 
@@ -214,8 +202,7 @@ fn detect_windows_ui_locale() -> Option<String> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_MULTI_SZ,
-        REG_SZ,
+        RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_MULTI_SZ, REG_SZ,
     };
 
     fn read_first_wide_reg_string(
@@ -226,15 +213,8 @@ fn detect_windows_ui_locale() -> Option<String> {
     ) -> Option<String> {
         let subkey: Vec<u16> = OsStr::new(subkey_path).encode_wide().chain(Some(0)).collect();
         let mut hkey: HKEY = null_mut();
-        let open_res = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                0,
-                KEY_QUERY_VALUE,
-                &mut hkey,
-            )
-        };
+        let open_res =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
         if open_res != ERROR_SUCCESS || hkey.is_null() {
             return None;
         }
@@ -287,14 +267,7 @@ fn detect_windows_ui_locale() -> Option<String> {
         REG_MULTI_SZ,
         512,
     )
-    .or_else(|| {
-        read_first_wide_reg_string(
-            r"Control Panel\International",
-            "LocaleName",
-            REG_SZ,
-            256,
-        )
-    })
+    .or_else(|| read_first_wide_reg_string(r"Control Panel\International", "LocaleName", REG_SZ, 256))
 }
 
 #[cfg(not(windows))]
@@ -382,6 +355,7 @@ pub fn run() {
                 initial_cfg.app_language.as_deref(),
                 detect_windows_ui_locale().as_deref(),
             );
+            i18n::set_english(is_english);
 
             // Start Node 22 backend daemon in background so window appears instantaneously
             let backend_boot = Arc::clone(&backend);
@@ -391,8 +365,12 @@ pub fn run() {
                     Ok(()) => {
                         if !is_isolated {
                             let ipc_ok = backend_boot
-                                .request(serde_json::json!({ "command": "live_status" }))
-                                .map(|v| v.get("ok").and_then(|b| b.as_bool()) != Some(false))
+                                .request(serde_json::json!({
+                                    "command": "status",
+                                    "includeAccounts": false,
+                                    "includeTasks": false,
+                                }))
+                                .map(|v| v.get("ok").and_then(|b| b.as_bool()) == Some(true))
                                 .unwrap_or(false);
                             if ipc_ok {
                                 if let Some(committed) = updater::commit_post_update_after_backend_ready(
@@ -401,7 +379,11 @@ pub fn run() {
                                     env!("CARGO_PKG_VERSION"),
                                 ) {
                                     updater::store_post_update_notice(Some(committed.clone()));
-                                    let _ = tauri::Emitter::emit(&app_handle_boot, "post-update-notice", &committed);
+                                    let _ = tauri::Emitter::emit(
+                                        &app_handle_boot,
+                                        "post-update-notice",
+                                        &committed,
+                                    );
                                 }
                             } else {
                                 updater::mark_post_update_backend_failed(
@@ -459,6 +441,7 @@ pub fn run() {
                         api.prevent_close();
                         let _ = tauri::Emitter::emit_to(&handle, "main", "main-window-hidden", ());
                         commands::cleanup_all_export_streams();
+                        commands::cleanup_png_batches_for_window("main");
                         if let Some(w) = handle.get_webview_window("main") {
                             let _ = w.hide();
                         }
@@ -474,19 +457,17 @@ pub fn run() {
                 }
 
                 let handle = app.handle().clone();
-                tray_win.on_window_event(move |event| {
-                    match event {
-                        WindowEvent::CloseRequested { api, .. } => {
-                            api.prevent_close();
-                            hide_tray_window(&handle);
-                        }
-                        WindowEvent::Focused(false) => {
-                            if !is_within_tray_show_grace() && !is_tray_autohide_suppressed() {
-                                hide_tray_window(&handle);
-                            }
-                        }
-                        _ => {}
+                tray_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        hide_tray_window(&handle);
                     }
+                    WindowEvent::Focused(false)
+                        if !is_within_tray_show_grace() && !is_tray_autohide_suppressed() =>
+                    {
+                        hide_tray_window(&handle);
+                    }
+                    _ => {}
                 });
 
                 if start_tray {
@@ -531,6 +512,10 @@ pub fn run() {
             commands::save_json_file,
             commands::save_csv_file,
             commands::save_binary_file,
+            commands::png_batch::png_batch_open,
+            commands::png_batch::png_batch_write,
+            commands::png_batch::png_batch_commit,
+            commands::png_batch::png_batch_abort,
             commands::export_stream_open,
             commands::export_stream_write,
             commands::export_stream_commit,
@@ -545,6 +530,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             commands::cleanup_all_export_streams();
+            commands::cleanup_all_png_batches();
             if let Some(backend) = app_handle.try_state::<Arc<BackendManager>>() {
                 backend.graceful_stop();
             }
@@ -561,17 +547,35 @@ mod tests {
 
     #[test]
     fn explicit_language_overrides_system_locale() {
-        assert!(resolve_initial_tray_is_english_with_locale(Some("en"), Some("zh-CN")));
-        assert!(!resolve_initial_tray_is_english_with_locale(Some("zh-Hans"), Some("en-US")));
+        assert!(resolve_initial_tray_is_english_with_locale(
+            Some("en"),
+            Some("zh-CN")
+        ));
+        assert!(!resolve_initial_tray_is_english_with_locale(
+            Some("zh-Hans"),
+            Some("en-US")
+        ));
     }
 
     #[test]
     fn system_language_uses_windows_ui_locale() {
         assert!(resolve_initial_tray_is_english_with_locale(None, Some("en-US")));
-        assert!(resolve_initial_tray_is_english_with_locale(Some("system"), Some("en-GB")));
-        assert!(resolve_initial_tray_is_english_with_locale(Some("system"), Some("ja-JP")));
-        assert!(!resolve_initial_tray_is_english_with_locale(Some("system"), Some("zh-CN")));
-        assert!(!resolve_initial_tray_is_english_with_locale(Some("system"), Some("zh-TW")));
+        assert!(resolve_initial_tray_is_english_with_locale(
+            Some("system"),
+            Some("en-GB")
+        ));
+        assert!(resolve_initial_tray_is_english_with_locale(
+            Some("system"),
+            Some("ja-JP")
+        ));
+        assert!(!resolve_initial_tray_is_english_with_locale(
+            Some("system"),
+            Some("zh-CN")
+        ));
+        assert!(!resolve_initial_tray_is_english_with_locale(
+            Some("system"),
+            Some("zh-TW")
+        ));
         assert!(!resolve_initial_tray_is_english_with_locale(None, None));
     }
 
@@ -594,8 +598,8 @@ mod tests {
 
     #[test]
     fn solid_backdrop_matches_shell_and_tray_theme_tokens() {
-        assert_eq!(solid_backdrop_rgba(false, false), (238, 242, 247, 255));
-        assert_eq!(solid_backdrop_rgba(false, true), (28, 31, 38, 255));
+        assert_eq!(solid_backdrop_rgba(false, false), (243, 245, 249, 255));
+        assert_eq!(solid_backdrop_rgba(false, true), (29, 30, 34, 255));
         assert_eq!(solid_backdrop_rgba(true, false), (238, 240, 245, 255));
         assert_eq!(solid_backdrop_rgba(true, true), (32, 32, 38, 255));
     }

@@ -1,23 +1,20 @@
 import type { IpcHandlerContext, IpcReplyFn } from '../context.js';
+import type { IpcCommandPayload } from '../protocol.js';
 import { bt, normalizeLocale } from '../../i18n.js';
-import { INSIGHT_CARD_ORDER, type InsightCardId, type InsightsRangePreset } from '../../usage-insights.js';
-import { ANNUAL_SLIDE_ORDER, type AnnualReportPeriod, type AnnualSlideId } from '../../annual-report.js';
-import {
-  renderAnnualLongPosterSvg,
-  renderAnnualPdfPageSvgs,
-  renderAnnualSlidePosterSvg,
-  renderAnnualSummaryPosterSvg,
-  renderInsightCardPosterSvg,
-  type PosterAspect,
-  type PosterKind,
-  type PosterRenderOptions,
-  type PosterTheme,
+import { INSIGHT_CARD_ORDER } from '../../insights/constants.js';
+import type { InsightCardId, InsightsRangePreset } from '../../insights/types.js';
+import { ANNUAL_SLIDE_ORDER, type AnnualReportPeriod, type AnnualSlideId } from '../../insights/annual-types.js';
+import type {
+  PosterAspect,
+  PosterKind,
+  PosterRenderOptions,
+  PosterTheme,
 } from '../../insights-poster.js';
 
 const VALID_INSIGHTS_RANGES = new Set<InsightsRangePreset>(['30d', '90d', '365d', 'all']);
 const VALID_CARD_IDS = new Set<InsightCardId>(INSIGHT_CARD_ORDER);
 const VALID_ANNUAL_SLIDE_IDS = new Set<AnnualSlideId>(ANNUAL_SLIDE_ORDER);
-const VALID_POSTER_KINDS = new Set<PosterKind>(['card', 'annual_slide', 'annual_summary', 'annual_long', 'annual_pdf_pages']);
+const VALID_POSTER_KINDS = new Set<PosterKind>(['card', 'annual_slide', 'annual_summary', 'annual_long', 'annual_pages']);
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const STRICT_YEAR_STRING_RE = /^\d{4}$/;
 
@@ -117,7 +114,7 @@ function parsePosterAspect(raw: unknown): PosterAspect | undefined {
 
 export async function handleInsightsReadCommand(
   command: string,
-  parsed: any,
+  parsed: IpcCommandPayload,
   reply: IpcReplyFn,
   ctx: IpcHandlerContext,
 ): Promise<boolean> {
@@ -220,19 +217,21 @@ export async function handleInsightsReadCommand(
 
     const theme: PosterTheme = parsed?.theme === 'light' ? 'light' : 'dark';
     const showQrCode = parsed?.showQrCode !== false;
-    const qrOnAllPages = typeof parsed?.qrOnAllPages === 'boolean' ? parsed.qrOnAllPages : undefined;
     const hideProgressDots = parsed?.hideProgressDots === true;
     if (parsed?.hideEquivalentCost !== undefined && typeof parsed.hideEquivalentCost !== 'boolean') {
       reply({ ok: false, error: 'INVALID_HIDE_EQUIVALENT_COST: hideEquivalentCost must be a boolean' });
       return true;
     }
     const hideEquivalentCost = parsed?.hideEquivalentCost === true;
-    if (parsed?.forPdf !== undefined && typeof parsed.forPdf !== 'boolean') {
-      reply({ ok: false, error: 'INVALID_FOR_PDF: forPdf must be a boolean' });
+    if (parsed?.nickname !== undefined && parsed?.nickname !== null && typeof parsed.nickname !== 'string') {
+      reply({ ok: false, error: 'INVALID_NICKNAME: nickname must be a string' });
       return true;
     }
-    const forPdf = parsed?.forPdf === true;
     const nickname = typeof parsed?.nickname === 'string' ? parsed.nickname : '';
+    if (nickname.length > 128) {
+      reply({ ok: false, error: 'INVALID_NICKNAME: nickname must not exceed 128 characters' });
+      return true;
+    }
     const targetAccountId = accRes.value;
     const targetEnvironmentId = envRes.value;
     const snapshotId = snapRes.value;
@@ -255,13 +254,14 @@ export async function handleInsightsReadCommand(
 
       const range = rangeRes.value;
       const hasExplicitSubMode = parsed?.subMode !== undefined && parsed?.subMode !== null;
+      let subMode = 0;
       if (hasExplicitSubMode) {
         if (typeof parsed.subMode !== 'number' || !Number.isSafeInteger(parsed.subMode) || parsed.subMode < 0) {
           reply({ ok: false, error: 'INVALID_SUB_MODE: subMode must be a non-negative integer' });
           return true;
         }
+        subMode = parsed.subMode;
       }
-      const subMode = hasExplicitSubMode ? parsed.subMode : 0;
       const seriesId = seriesRes.value;
 
       let report;
@@ -282,13 +282,16 @@ export async function handleInsightsReadCommand(
         }
         report = resolved;
       } else {
+        if (ctx.signal?.aborted) { reply({ ok: false, error: 'aborted' }); return true; }
         report = await ctx.usageManager.getInsightsSummary({
           range,
           accountId: targetAccountId,
           environmentId: targetEnvironmentId,
           ...(locale ? { locale } : {}),
           force: false,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
         });
+        if (ctx.signal?.aborted) { reply({ ok: false, error: 'aborted' }); return true; }
       }
 
       if (cardId === 'quota_value') {
@@ -306,6 +309,7 @@ export async function handleInsightsReadCommand(
         }
       }
 
+      const { renderInsightCardPosterSvg } = await import('../../insights-poster.js');
       const poster = renderInsightCardPosterSvg(report, cardId, {
         theme,
         showQrCode,
@@ -339,13 +343,16 @@ export async function handleInsightsReadCommand(
       }
       annual = resolved;
     } else {
+      if (ctx.signal?.aborted) { reply({ ok: false, error: 'aborted' }); return true; }
       annual = await ctx.usageManager.getAnnualReport({
         year,
         accountId: targetAccountId,
         environmentId: targetEnvironmentId,
         ...(locale ? { locale } : {}),
         force: false,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
+      if (ctx.signal?.aborted) { reply({ ok: false, error: 'aborted' }); return true; }
     }
 
     if (kind === 'annual_slide') {
@@ -357,15 +364,14 @@ export async function handleInsightsReadCommand(
         }
         slideId = parsed.slideId.trim() as AnnualSlideId;
       }
+      const { renderAnnualSlidePosterSvg } = await import('../../insights-poster.js');
       const poster = renderAnnualSlidePosterSvg(annual, slideId, {
         theme,
         showQrCode,
         nickname,
         aspect: requestedAspect ?? '3:4',
-        ...(qrOnAllPages !== undefined ? { qrOnAllPages } : {}),
         ...(hideProgressDots ? { hideProgressDots: true } : {}),
         ...(hideEquivalentCost ? { hideEquivalentCost: true } : {}),
-        ...(forPdf ? { forPdf: true } : {}),
       });
       reply({ ok: true, ...poster });
       return true;
@@ -375,15 +381,18 @@ export async function handleInsightsReadCommand(
       showQrCode,
       nickname,
       aspect: requestedAspect ?? '3:4',
-      ...(qrOnAllPages !== undefined ? { qrOnAllPages } : {}),
       ...(hideProgressDots ? { hideProgressDots: true } : {}),
       ...(hideEquivalentCost ? { hideEquivalentCost: true } : {}),
-      ...(forPdf ? { forPdf: true } : {}),
     };
+    const {
+      renderAnnualLongPosterSvg,
+      renderAnnualPageSvgs,
+      renderAnnualSummaryPosterSvg,
+    } = await import('../../insights-poster.js');
     const poster = kind === 'annual_long'
       ? renderAnnualLongPosterSvg(annual, baseAnnualOptions)
-      : kind === 'annual_pdf_pages'
-        ? renderAnnualPdfPageSvgs(annual, baseAnnualOptions)
+      : kind === 'annual_pages'
+        ? renderAnnualPageSvgs(annual, baseAnnualOptions)
         : renderAnnualSummaryPosterSvg(annual, baseAnnualOptions);
     reply({ ok: true, ...poster });
     return true;

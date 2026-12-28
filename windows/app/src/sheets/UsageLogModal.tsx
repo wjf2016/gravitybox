@@ -1,77 +1,37 @@
-import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { UsageLogConversationList } from './usage-log/UsageLogConversationList';
+import { UsageLogEventList } from './usage-log/UsageLogEventList';
+import { UsageLogToolbar } from './usage-log/UsageLogToolbar';
+import { useCallback, useEffect, useRef, useState, } from 'react';
 import { createUsageExportMask } from '../lib/csv';
-import { Copy, Download, Info, RotateCw, Search } from 'lucide-react';
 import { Modal } from '../components/Modal';
-import { BrandIcons } from '../components/ModelIcon';
 import { useApp } from '../context/AppContext';
-import {
-  formatAccountOptionLabel,
-  formatCompactTokens,
-  formatFullDateTime,
-  formatInteger,
-  formatOutputTps,
-  formatUsd,
-  localizedModelLabel,
-  maskEmail,
-  thinkingEffortDisplayLabel,
-} from '../lib/format';
+import { formatInteger } from '../lib/format';
 import {
   abortExportStream,
   backendRequest,
   commitExportStream,
+  listenEvent,
   openExportStream,
   pickSaveCsvPath,
   pickSaveJsonPath,
   writeExportStream,
 } from '../lib/tauri';
 import { USAGE_EXPORT_PAGE_SIZE, exportUsageEventsStream } from '../lib/usage-log-export';
-import { displaySshHostLabel, normalizeSshEnvironment } from '../lib/ssh';
+import { normalizeSshEnvironment } from '../lib/ssh';
 import type {
   AvailableAccountUsageOption,
   FixedUsagePeriodKey,
+  UsageConversationRow,
+  UsageConversationSortBy,
+  UsageConversationsReply,
   UsageEventRow,
   UsageEventsReply,
   UsagePeriodKey,
 } from '../lib/types';
 
-const PERIODS: FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
-const PAGE_SIZE = 200;
+const EVENT_PAGE_SIZE = 200;
+const CONV_PAGE_SIZE = 100;
 const EXPORT_PAGE_SIZE = USAGE_EXPORT_PAGE_SIZE;
-
-function renderHighlightedText(text: string, query: string): ReactNode {
-  const needle = query.trim();
-  if (!needle) return text;
-  const lowerText = text.toLowerCase();
-  const lowerNeedle = needle.toLowerCase();
-  const parts: ReactNode[] = [];
-  let cursor = 0;
-  let matchIndex = lowerText.indexOf(lowerNeedle, cursor);
-  let keyIdx = 0;
-  while (matchIndex !== -1) {
-    if (matchIndex > cursor) {
-      parts.push(text.slice(cursor, matchIndex));
-    }
-    parts.push(
-      <mark
-        key={`hl-${keyIdx++}`}
-        style={{
-          background: 'var(--blue-soft)',
-          color: 'var(--text)',
-          borderRadius: 3,
-          padding: '0 2px',
-        }}
-      >
-        {text.slice(matchIndex, matchIndex + needle.length)}
-      </mark>,
-    );
-    cursor = matchIndex + needle.length;
-    matchIndex = lowerText.indexOf(lowerNeedle, cursor);
-  }
-  if (parts.length === 0) return text;
-  if (cursor < text.length) parts.push(text.slice(cursor));
-  return parts;
-}
 
 export function UsageLogModal({
   open,
@@ -114,8 +74,19 @@ export function UsageLogModal({
   const [environmentId, setEnvironmentId] = useState<string>(initialEnvironmentId);
   const [accountId, setAccountId] = useState<string>(safeInitialAccountId);
   const [query, setQuery] = useState('');
+  const [viewMode, setViewMode] = useState<'events' | 'conversations'>('events');
+  const [sortBy, setSortBy] = useState<UsageConversationSortBy>('cost');
+  const [drillConversation, setDrillConversation] = useState<{
+    id: string;
+    code: string;
+    title?: string;
+    workspaceName?: string;
+  } | null>(null);
+  const savedConvOffsetRef = useRef<number>(0);
+  const savedConvQueryRef = useRef<string>('');
   const [offset, setOffset] = useState(0);
   const [rows, setRows] = useState<UsageEventRow[]>([]);
+  const [convRows, setConvRows] = useState<UsageConversationRow[]>([]);
   const [total, setTotal] = useState(0);
   const [scope, setScope] = useState('');
   const [loading, setLoading] = useState(false);
@@ -137,13 +108,19 @@ export function UsageLogModal({
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setExportMenuOpen(false);
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setExportMenuOpen(false);
+        const trigger = exportMenuRef.current?.querySelector<HTMLButtonElement>('button');
+        trigger?.focus();
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [exportMenuOpen]);
   const openRef = useRef<boolean>(open);
@@ -156,6 +133,13 @@ export function UsageLogModal({
   const accountOptions = availableAccounts.filter(
     (opt) => opt.id && opt.id !== 'all' && opt.id !== 'unattributed',
   );
+
+  const cancelPendingDebounce = useCallback(() => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+  }, []);
 
   const releaseSnapshot = useCallback(() => {
     const id = snapshotIdRef.current;
@@ -173,7 +157,7 @@ export function UsageLogModal({
 
   useEffect(() => {
     let active = true;
-    const unlisten = listen('main-window-hidden', () => {
+    const unlisten = listenEvent('main-window-hidden', () => {
       if (active) exportAbortRef.current?.abort();
     }).catch(() => undefined);
     return () => {
@@ -184,11 +168,11 @@ export function UsageLogModal({
 
   useEffect(() => {
     return () => {
-      if (debounceRef.current) window.clearTimeout(debounceRef.current);
+      cancelPendingDebounce();
       exportAbortRef.current?.abort();
       releaseSnapshot();
     };
-  }, [releaseSnapshot]);
+  }, [cancelPendingDebounce, releaseSnapshot]);
 
   const fetchRows = useCallback(
     async (opts: {
@@ -201,19 +185,30 @@ export function UsageLogModal({
       accountId: string;
       query: string;
       offset: number;
+      mode?: 'events' | 'conversations';
+      sortBy?: UsageConversationSortBy;
+      conversationId?: string;
       force?: boolean;
     }) => {
+      cancelPendingDebounce();
       const seq = ++reqSeqRef.current;
+      const mode = opts.mode ?? 'events';
+      const pageSize = mode === 'conversations' ? CONV_PAGE_SIZE : EVENT_PAGE_SIZE;
       setLoading(true);
       setError('');
       try {
         const payload: Record<string, unknown> = {
-          command: 'usage_events',
+          command: mode === 'conversations' ? 'usage_conversations' : 'usage_events',
           period: opts.period,
           query: opts.query,
           offset: opts.offset,
-          limit: PAGE_SIZE,
+          limit: pageSize,
         };
+        if (mode === 'conversations') {
+          payload.sortBy = opts.sortBy ?? 'cost';
+        } else if (opts.conversationId) {
+          payload.conversationId = opts.conversationId;
+        }
         if (opts.period === 'custom') {
           if (
             typeof opts.startSec === 'number' &&
@@ -241,21 +236,37 @@ export function UsageLogModal({
         } else {
           payload.pinSnapshot = true;
         }
-        const res = await backendRequest<UsageEventsReply>(payload);
-        if (!openRef.current || reqSeqRef.current !== seq) {
-          if (res.snapshot_id && res.snapshot_id !== snapshotIdRef.current) {
-            void backendRequest({ command: 'usage_snapshot_release', snapshotId: res.snapshot_id }).catch(() => {});
+        if (mode === 'conversations') {
+          const res = await backendRequest<UsageConversationsReply>(payload);
+          if (!openRef.current || reqSeqRef.current !== seq) {
+            if (res.snapshot_id && res.snapshot_id !== snapshotIdRef.current) {
+              void backendRequest({ command: 'usage_snapshot_release', snapshotId: res.snapshot_id }).catch(() => {});
+            }
+            return;
           }
-          return;
+          if (res.snapshot_id) snapshotIdRef.current = res.snapshot_id;
+          setConvRows(res.rows ?? []);
+          setTotal(res.total ?? 0);
+          setScope(res.scope || t('usage_log.scope.default'));
+          setPageInput(String(Math.floor(opts.offset / pageSize) + 1));
+        } else {
+          const res = await backendRequest<UsageEventsReply>(payload);
+          if (!openRef.current || reqSeqRef.current !== seq) {
+            if (res.snapshot_id && res.snapshot_id !== snapshotIdRef.current) {
+              void backendRequest({ command: 'usage_snapshot_release', snapshotId: res.snapshot_id }).catch(() => {});
+            }
+            return;
+          }
+          if (res.snapshot_id) snapshotIdRef.current = res.snapshot_id;
+          setRows(res.rows ?? []);
+          setTotal(res.total ?? 0);
+          setScope(res.scope || t('usage_log.scope.default'));
+          setPageInput(String(Math.floor(opts.offset / pageSize) + 1));
         }
-        if (res.snapshot_id) snapshotIdRef.current = res.snapshot_id;
-        setRows(res.rows ?? []);
-        setTotal(res.total ?? 0);
-        setScope(res.scope || t('usage_log.scope.default'));
-        setPageInput(String(Math.floor(opts.offset / PAGE_SIZE) + 1));
       } catch (err) {
         if (!openRef.current || reqSeqRef.current !== seq) return;
-        setRows([]);
+        if (mode === 'conversations') setConvRows([]);
+        else setRows([]);
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         if (openRef.current && reqSeqRef.current === seq) {
@@ -263,7 +274,7 @@ export function UsageLogModal({
         }
       }
     },
-    [t],
+    [cancelPendingDebounce, t],
   );
 
   useEffect(() => {
@@ -296,6 +307,9 @@ export function UsageLogModal({
       setEnvironmentId(initialEnvironmentId);
       setAccountId(safeInitialAccountId);
       setQuery('');
+      setViewMode('events');
+      setSortBy('cost');
+      setDrillConversation(null);
       setOffset(0);
       void fetchRows({
         period: hasCustom ? 'custom' : initialPeriod === 'custom' ? 'today' : initialPeriod,
@@ -307,14 +321,16 @@ export function UsageLogModal({
         accountId: safeInitialAccountId,
         query: '',
         offset: 0,
+        mode: 'events',
         force: false,
       });
     } else {
+      cancelPendingDebounce();
       reqSeqRef.current += 1;
       releaseSnapshot();
     }
     return () => {
-      if (debounceRef.current) window.clearTimeout(debounceRef.current);
+      cancelPendingDebounce();
     };
   }, [
     open,
@@ -326,6 +342,7 @@ export function UsageLogModal({
     initialCustomRangeLabel,
     initialEnvironmentId,
     safeInitialAccountId,
+    cancelPendingDebounce,
     fetchRows,
     releaseSnapshot,
   ]);
@@ -339,39 +356,95 @@ export function UsageLogModal({
     startSec: activeCustomRange?.startSec,
     endExclusiveSec: activeCustomRange?.endExclusiveSec,
   });
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const isConversationList = viewMode === 'conversations' && drillConversation === null;
+  const activePageSize = isConversationList ? CONV_PAGE_SIZE : EVENT_PAGE_SIZE;
+  const totalPages = Math.max(1, Math.ceil(total / activePageSize));
+  const currentPage = Math.floor(offset / activePageSize) + 1;
   const hasSearchQuery = Boolean(query.trim());
-  const hasScopeFilter = environmentId !== 'all' || accountId !== 'all';
+  const hasEnvOrAccountFilter = environmentId !== 'all' || accountId !== 'all';
+  const hasScopeFilter = hasEnvOrAccountFilter || (drillConversation !== null && !hasSearchQuery);
   const hasActiveFilters = hasSearchQuery || hasScopeFilter;
+  const modeParams = {
+    mode: (isConversationList ? 'conversations' : 'events') as 'events' | 'conversations',
+    sortBy,
+    conversationId: !isConversationList ? drillConversation?.id : undefined,
+  };
+
+  const handleClearDrilldown = () => {
+    if (exporting) return;
+    cancelPendingDebounce();
+    const prevOffset = savedConvOffsetRef.current;
+    const prevQuery = savedConvQueryRef.current;
+    savedConvOffsetRef.current = 0;
+    savedConvQueryRef.current = '';
+    setDrillConversation(null);
+    setQuery(prevQuery);
+    setViewMode('conversations');
+    setOffset(prevOffset);
+    void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query: prevQuery, offset: prevOffset, mode: 'conversations', sortBy });
+  };
+  const handleViewModeChange = (nextMode: 'events' | 'conversations') => {
+    if (exporting) return;
+    if (nextMode === 'conversations' && viewMode === 'conversations' && drillConversation !== null) {
+      handleClearDrilldown();
+      return;
+    }
+    if (nextMode === viewMode && drillConversation === null) return;
+    cancelPendingDebounce();
+    setDrillConversation(null);
+    savedConvOffsetRef.current = 0;
+    savedConvQueryRef.current = '';
+    setViewMode(nextMode);
+    setOffset(0);
+    void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query, offset: 0, mode: nextMode, sortBy });
+  };
+  const handleSortByChange = (nextSort: UsageConversationSortBy) => {
+    cancelPendingDebounce();
+    setSortBy(nextSort);
+    setOffset(0);
+    if (isConversationList) {
+      void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query, offset: 0, mode: 'conversations', sortBy: nextSort });
+    }
+  };
+  const handleSelectConversation = (convId: string, code: string, title?: string, workspaceName?: string) => {
+    if (exporting) return;
+    cancelPendingDebounce();
+    savedConvOffsetRef.current = offset;
+    savedConvQueryRef.current = query;
+    setQuery('');
+    setDrillConversation({
+      id: convId,
+      code,
+      ...(title ? { title } : {}),
+      ...(workspaceName ? { workspaceName } : {}),
+    });
+    setViewMode('conversations');
+    setOffset(0);
+    void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query: '', offset: 0, mode: 'events', conversationId: convId });
+  };
 
   const handleQueryChange = (val: string) => {
     setQuery(val);
-    if (debounceRef.current) window.clearTimeout(debounceRef.current);
+    cancelPendingDebounce();
     debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
       setOffset(0);
-      void fetchRows({
-        ...buildActiveRangeParams(),
-        environmentId,
-        accountId,
-        query: val,
-        offset: 0,
-      });
+      void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query: val, offset: 0, ...modeParams });
     }, 180);
   };
 
   const handlePeriodChange = (next: FixedUsagePeriodKey) => {
+    cancelPendingDebounce();
     releaseSnapshot();
-    if (usingCustomRange) {
-      setUsingCustomRange(false);
-    }
+    if (usingCustomRange) setUsingCustomRange(false);
     setPeriod(next);
     setOffset(0);
-    void fetchRows({ period: next, environmentId, accountId, query, offset: 0 });
+    void fetchRows({ period: next, environmentId, accountId, query, offset: 0, ...modeParams });
   };
 
   const handleReturnToCustomRange = () => {
     if (!customRange || usingCustomRange) return;
+    cancelPendingDebounce();
     releaseSnapshot();
     setUsingCustomRange(true);
     setOffset(0);
@@ -385,75 +458,45 @@ export function UsageLogModal({
       accountId,
       query,
       offset: 0,
+      ...modeParams,
     });
   };
 
   const handleEnvironmentChange = (nextEnv: string) => {
+    cancelPendingDebounce();
     releaseSnapshot();
     setEnvironmentId(nextEnv);
     setOffset(0);
-    void fetchRows({
-      ...buildActiveRangeParams(),
-      environmentId: nextEnv,
-      accountId,
-      query,
-      offset: 0,
-      force: false,
-    });
+    void fetchRows({ ...buildActiveRangeParams(), environmentId: nextEnv, accountId, query, offset: 0, ...modeParams, force: false });
   };
 
   const handleAccountChange = (nextAcc: string) => {
+    cancelPendingDebounce();
     releaseSnapshot();
     const safeAcc = nextAcc === 'unattributed' ? 'all' : nextAcc;
     setAccountId(safeAcc);
     setOffset(0);
-    void fetchRows({
-      ...buildActiveRangeParams(),
-      environmentId,
-      accountId: safeAcc,
-      query,
-      offset: 0,
-      force: false,
-    });
+    void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId: safeAcc, query, offset: 0, ...modeParams, force: false });
   };
 
   const handleClearSearchOnly = () => {
-    if (debounceRef.current) {
-      window.clearTimeout(debounceRef.current);
-      debounceRef.current = null;
-    }
+    cancelPendingDebounce();
     setQuery('');
     setOffset(0);
-    void fetchRows({
-      ...buildActiveRangeParams(),
-      environmentId,
-      accountId,
-      query: '',
-      offset: 0,
-      force: false,
-    });
+    void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query: '', offset: 0, ...modeParams, force: false });
   };
 
   const handleClearAllFilters = () => {
-    if (debounceRef.current) {
-      window.clearTimeout(debounceRef.current);
-      debounceRef.current = null;
-    }
-    if (environmentId !== 'all' || accountId !== 'all') {
-      releaseSnapshot();
-    }
+    cancelPendingDebounce();
+    if (environmentId !== 'all' || accountId !== 'all') releaseSnapshot();
+    savedConvOffsetRef.current = 0;
+    savedConvQueryRef.current = '';
     setQuery('');
     setEnvironmentId('all');
     setAccountId('all');
+    setDrillConversation(null);
     setOffset(0);
-    void fetchRows({
-      ...buildActiveRangeParams(),
-      environmentId: 'all',
-      accountId: 'all',
-      query: '',
-      offset: 0,
-      force: false,
-    });
+    void fetchRows({ ...buildActiveRangeParams(), environmentId: 'all', accountId: 'all', query: '', offset: 0, mode: viewMode, sortBy, force: false });
   };
 
   const handleCopyModelId = async (rawModelId: string) => {
@@ -473,15 +516,18 @@ export function UsageLogModal({
       setPageInput(String(currentPage));
       return;
     }
-    const nextOffset = (n - 1) * PAGE_SIZE;
+    const nextOffset = (n - 1) * activePageSize;
+    if (nextOffset === offset) {
+      setPageInput(String(n));
+      return;
+    }
+    cancelPendingDebounce();
     setOffset(nextOffset);
-    void fetchRows({
-      ...buildActiveRangeParams(),
-      environmentId,
-      accountId,
-      query,
-      offset: nextOffset,
-    });
+    void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query, offset: nextOffset, ...modeParams });
+  };
+
+  const handleCancelExport = () => {
+    exportAbortRef.current?.abort();
   };
 
   const handleExport = async (format: 'json' | 'csv') => {
@@ -510,6 +556,7 @@ export function UsageLogModal({
         environmentId,
         accountId,
         query,
+        conversationId: drillConversation?.id,
         initialSnapshotId: snapshotIdRef.current,
         defaultScope: scope || t('usage_log.scope.default'),
         maskAccountText: config.privacyMaskAccounts
@@ -558,476 +605,121 @@ export function UsageLogModal({
       ariaLabelledBy="gb-usage-log-title"
     >
       <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12, height: '82vh', maxHeight: 620 }}>
-        {/* Header */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-          <h3 id="gb-usage-log-title" style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
-            {t('usage_log.title')}
-          </h3>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={loading || exporting}
-              onClick={() => {
-                releaseSnapshot();
-                setOffset(0);
-                void fetchRows({
-                  ...buildActiveRangeParams(),
-                  environmentId,
-                  accountId,
-                  query,
-                  offset: 0,
-                  force: true,
-                });
-              }}
-            >
-              <RotateCw size={12} className={loading ? 'gb-spin' : undefined} />
-              <span>{t('common.refresh')}</span>
-            </button>
-            <div ref={exportMenuRef} style={{ position: 'relative' }}>
-              <button
-                type="button"
-                className="gb-btn gb-btn-sm"
-                disabled={loading || exporting || rows.length === 0}
-                aria-haspopup="menu"
-                aria-expanded={exportMenuOpen}
-                onClick={() => setExportMenuOpen((prev) => !prev)}
-              >
-                <Download size={12} />
-                <span>{exporting ? t('usage_log.loading') : t('usage.export_btn')}</span>
-              </button>
-              {exportMenuOpen && !loading && !exporting && rows.length > 0 && (
-                <div
-                  role="menu"
-                  className="gb-dropdown"
-                  data-testid="win-usage-log-export-menu"
-                  style={{ minWidth: 152 }}
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="gb-dropdown-item"
-                    onClick={() => void handleExport('json')}
-                  >
-                    {t('usage.export.json')}
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="gb-dropdown-item"
-                    onClick={() => void handleExport('csv')}
-                  >
-                    {t('usage.export.csv')}
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Search + Environment + Account + Period filter */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ position: 'relative', flex: 1, minWidth: 160 }}>
-            <Search
-              size={13}
-              style={{
-                position: 'absolute',
-                left: 10,
-                top: '50%',
-                transform: 'translateY(-50%)',
-                color: 'var(--text-secondary)',
-                pointerEvents: 'none',
-              }}
-            />
-            <input
-              type="text"
-              className="gb-input"
-              style={{ width: '100%', paddingLeft: 30 }}
-              aria-label={t('usage_log.search_a11y')}
-              placeholder={t('usage_log.search_placeholder')}
-              value={query}
-              disabled={exporting}
-              onChange={(e) => handleQueryChange(e.target.value)}
-            />
-          </div>
-          {normalizedSshHosts.length > 0 && (
-            <select
-              className="gb-select"
-              style={{ height: 30, fontSize: 12, maxWidth: 160 }}
-              aria-label={t('usage_log.env.a11y')}
-              value={environmentId}
-              disabled={exporting}
-              onChange={(e) => handleEnvironmentChange(e.target.value)}
-            >
-              <option value="all">{t('usage_log.env.all')}</option>
-              <option value="local">{t('usage_log.env.local_label')}</option>
-              {normalizedSshHosts.map((host) => (
-                <option key={host.id || host.hostLabel} value={host.id}>
-                  {t('usage_log.env.ssh_label', { host: host.hostLabel })}
-                </option>
-              ))}
-            </select>
-          )}
-          {accountOptions.length > 0 && (
-            <select
-              className="gb-select"
-              style={{ height: 30, fontSize: 12, maxWidth: 170 }}
-              aria-label={t('usage_log.account.a11y')}
-              value={accountId}
-              disabled={exporting}
-              onChange={(e) => handleAccountChange(e.target.value)}
-            >
-              <option value="all">{t('usage_log.account.all')}</option>
-              {accountOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {formatAccountOptionLabel(opt, Boolean(config.privacyMaskAccounts))}
-                </option>
-              ))}
-            </select>
-          )}
-          {usingCustomRange && customRange && (
-            <span
-              className="gb-pill gb-pill-blue tabular"
-              style={{ height: 24, fontSize: 11, padding: '0 8px', flexShrink: 0 }}
-            >
-              {customRange.label || `${customRange.startDate} – ${customRange.endDate}`}
-            </span>
-          )}
-          <div className="gb-segmented">
-            {PERIODS.map((p) => (
-              <button
-                key={p}
-                type="button"
-                className={`gb-segmented-btn ${!usingCustomRange && period === p ? 'active' : ''}`}
-                disabled={exporting}
-                onClick={() => handlePeriodChange(p)}
-              >
-                {t(`usage.period.${p}`)}
-              </button>
-            ))}
-            {customRange && (
-              <button
-                type="button"
-                data-testid="win-usage-log-custom-period"
-                className={`gb-segmented-btn ${usingCustomRange ? 'active' : ''}`}
-                disabled={exporting}
-                onClick={handleReturnToCustomRange}
-              >
-                {t('usage.period.custom')}
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Event List */}
-        <div
-          style={{
-            flex: 1,
-            overflowY: 'auto',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-            paddingRight: 2,
+        <UsageLogToolbar
+          t={t}
+          viewMode={viewMode}
+          sortBy={sortBy}
+          drillConversation={drillConversation}
+          period={period}
+          usingCustomRange={usingCustomRange}
+          customRange={customRange}
+          environmentId={environmentId}
+          accountId={accountId}
+          query={query}
+          loading={loading}
+          exporting={exporting}
+          onCancelExport={handleCancelExport}
+          hasEventRows={rows.length > 0}
+          exportMenuOpen={exportMenuOpen}
+          exportMenuRef={exportMenuRef}
+          normalizedSshHosts={normalizedSshHosts}
+          accountOptions={accountOptions}
+          privacyMaskAccounts={Boolean(config.privacyMaskAccounts)}
+          onViewModeChange={handleViewModeChange}
+          onSortByChange={handleSortByChange}
+          onClearDrilldown={handleClearDrilldown}
+          onRefresh={() => {
+            cancelPendingDebounce();
+            releaseSnapshot();
+            setOffset(0);
+            void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query, offset: 0, ...modeParams, force: true });
           }}
-        >
-          {error ? (
-            <div style={{ textAlign: 'center', color: 'var(--danger)', padding: 40 }}>
-              {t('usage_log.status.read_failed', { error: maskText(error) })}
-            </div>
-          ) : loading && rows.length === 0 ? (
-            <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 40 }}>
-              {t('usage_log.loading_rows')}
-            </div>
-          ) : rows.length === 0 ? (
-            <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 40 }}>
-              <div>{hasActiveFilters ? t('usage_log.status.no_match') : t('usage_log.empty.none')}</div>
-              {hasActiveFilters && (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginTop: 10 }}>
-                  {hasSearchQuery && (
-                    <button
-                      type="button"
-                      className="gb-btn gb-btn-sm"
-                      data-testid="win-usage-log-clear-search"
-                      onClick={handleClearSearchOnly}
-                    >
-                      {t('usage_log.clear_search')}
-                    </button>
-                  )}
-                  {hasScopeFilter && (
-                    <button
-                      type="button"
-                      className="gb-btn gb-btn-sm"
-                      data-testid="win-usage-log-clear-all"
-                      onClick={handleClearAllFilters}
-                    >
-                      {t('usage_log.clear_all_filters')}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          ) : (
-            rows.map((row, idx) => {
-              const model = localizedModelLabel(row.model, locale);
-              const rawModelId = (row.modelId || row.model || '').trim();
-              const inp = Number(row.inputTokens ?? row.input_tokens ?? 0);
-              const out = Number(row.outputTokens ?? row.output_tokens ?? 0);
-              const cached = Number(row.cachedTokens ?? row.cached_tokens ?? 0);
-              const cacheWrite = Number(row.cacheWriteTokens ?? row.cache_write_tokens ?? 0);
-              const totalTok = Number(row.totalTokens ?? row.total_tokens ?? inp + out + cached + cacheWrite);
-              const usd = Number(row.estimatedUsd ?? row.estimated_usd ?? 0);
-              const rawTs =
-                typeof row.timestamp_seconds === 'number' &&
-                Number.isFinite(row.timestamp_seconds) &&
-                row.timestamp_seconds > 0
-                  ? row.timestamp_seconds * 1000
-                  : row.timestamp;
-              const ts = rawTs
-                ? typeof rawTs === 'number'
-                  ? formatFullDateTime(rawTs < 1e12 ? rawTs * 1000 : rawTs)
-                  : formatFullDateTime(new Date(rawTs))
-                : t('usage_event.time_unknown');
+          onToggleExportMenu={() => setExportMenuOpen((prev) => !prev)}
+          onExport={(fmt) => { void handleExport(fmt); }}
+          onQueryChange={handleQueryChange}
+          onEnvironmentChange={handleEnvironmentChange}
+          onAccountChange={handleAccountChange}
+          onPeriodChange={handlePeriodChange}
+          onReturnToCustomRange={handleReturnToCustomRange}
+        />
 
-              const effortLabel = thinkingEffortDisplayLabel(row.thinkingEffort ?? row.thinking_effort);
-              const tpsText = formatOutputTps(row.outputTps ?? row.output_tps);
-
-              const rowEnvId = row.environmentId || row.environment_id || '';
-              const rowEnvKind = row.environmentKind || row.environment_kind || '';
-              const isRemote = (rowEnvId && rowEnvId !== 'local') || rowEnvKind === 'ssh';
-              const remoteHostLabel = isRemote
-                ? displaySshHostLabel(
-                    row.hostLabel ||
-                      row.host_label ||
-                      row.environmentLabel ||
-                      row.environment_label ||
-                      rowEnvId,
-                    rowEnvId,
-                    masked,
-                    locale,
-                    t('ssh.remote_fallback'),
-                  )
-                : '';
-
-              const rawAccountEmail = (row.accountEmail ?? row.account_email ?? '').trim();
-              const accountBadgeText = rawAccountEmail
-                ? config.privacyMaskAccounts
-                  ? maskEmail(rawAccountEmail)
-                  : rawAccountEmail
-                : t('usage_event.env.unattributed_account');
-              const accountConfidence = (row.accountConfidence ?? row.account_confidence ?? '').trim().toLowerCase();
-              const isInferredAccount = accountConfidence === 'inferred';
-
-              return (
-                <div
-                  key={row.id ?? `${idx}-${ts}`}
-                  className="gb-card"
-                  style={{
-                    padding: '10px 13px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 4,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
-                      <BrandIcons modelId={rawModelId} fallbackName={model} size={14} isDark={isDark} />
-                      <span
-                        style={{
-                          fontSize: 12.5,
-                          fontWeight: 600,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          maxWidth: 260,
-                        }}
-                        title={rawModelId || model}
-                      >
-                        {renderHighlightedText(model, query)}
-                      </span>
-                      {rawModelId && (
-                        <button
-                          type="button"
-                          className="gb-btn-ghost"
-                          style={{
-                            border: 'none',
-                            padding: 2,
-                            borderRadius: 4,
-                            cursor: 'pointer',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            color: 'var(--text-secondary)',
-                            flexShrink: 0,
-                          }}
-                          title={t('overview.copy_model_id')}
-                          aria-label={t('overview.copy_model_id')}
-                          onClick={() => void handleCopyModelId(rawModelId)}
-                        >
-                          <Copy size={11} />
-                        </button>
-                      )}
-                      {effortLabel && (
-                        <span
-                          className="gb-pill gb-pill-blue"
-                          style={{ height: 17, fontSize: 10, padding: '0 6px', flexShrink: 0 }}
-                        >
-                          {effortLabel}
-                        </span>
-                      )}
-                      {isRemote ? (
-                        <span
-                          className="gb-pill gb-pill-neutral"
-                          style={{ flexShrink: 0 }}
-                          title={masked ? remoteHostLabel : t('usage_log.env.ssh_label', { host: remoteHostLabel })}
-                          aria-label={masked ? remoteHostLabel : t('usage_log.env.ssh_label', { host: remoteHostLabel })}
-                        >
-                          {masked ? remoteHostLabel : t('usage_log.env.ssh_label', { host: remoteHostLabel })}
-                        </span>
-                      ) : normalizedSshHosts.length > 0 ? (
-                        <span className="gb-pill gb-pill-neutral" style={{ flexShrink: 0 }}>
-                          {t('usage_event.env.local')}
-                        </span>
-                      ) : null}
-                      {(rawAccountEmail || accountOptions.length > 0) && (
-                        <span
-                          className="gb-pill gb-pill-neutral gb-pill-truncate"
-                          style={{
-                            maxWidth: 175,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            flexShrink: 0,
-                          }}
-                          title={
-                            isInferredAccount
-                              ? `${accountBadgeText} · ${t('usage_event.env.inferred_account_tooltip')}`
-                              : accountBadgeText
-                          }
-                        >
-                          <span className="gb-ellipsis-text">{accountBadgeText}</span>
-                          {isInferredAccount && (
-                            <Info
-                              size={10}
-                              style={{ color: 'var(--warning)', flexShrink: 0 }}
-                              aria-label={t('usage_event.env.inferred_account_tooltip')}
-                            />
-                          )}
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-                      <span className="tabular" style={{ fontSize: 12, fontWeight: 600 }}>
-                        {formatCompactTokens(totalTok, locale, true)} Token
-                      </span>
-                      <span className="tabular" style={{ fontSize: 12, fontWeight: 600, color: 'var(--blue)' }}>
-                        {row.priced === false && usd === 0 ? t('menu_panel.usage.unpriced') : formatUsd(usd)}
-                      </span>
-                    </div>
-                  </div>
-                  <div
-                    className="tabular"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      fontSize: 11,
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    <span>
-                      {t('usage_event.input')} {formatCompactTokens(inp, locale, true)} ·{' '}
-                      {t('usage_event.cache_read')} {formatCompactTokens(cached, locale, true)}
-                      {cacheWrite > 0
-                        ? ` · ${t('usage_event.cache_write')} ${formatCompactTokens(cacheWrite, locale, true)}`
-                        : ''}{' '}
-                      · {t('usage_event.output')} {formatCompactTokens(out, locale, true)}
-                      {tpsText ? ` · ${tpsText}` : ''}
-                    </span>
-                    <span style={{ flexShrink: 0 }}>{ts}</span>
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-
-        {/* Status line */}
-        <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-          {rows.length > 0
-            ? t('usage_log.status.page', {
-                scope,
-                total: formatInteger(total, locale),
-                start: formatInteger(offset + 1, locale),
-                end: formatInteger(offset + rows.length, locale),
-              })
-            : t('usage_log.status.empty')}
-        </div>
-
-        {/* Pagination Footer */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={loading || exporting || offset <= 0}
-              onClick={() => {
-                const next = Math.max(0, offset - PAGE_SIZE);
-                setOffset(next);
-                void fetchRows({
-                  ...buildActiveRangeParams(),
-                  environmentId,
-                  accountId,
-                  query,
-                  offset: next,
-                });
-              }}
-            >
-              {t('usage_log.prev_page')}
-            </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={loading || exporting || offset + rows.length >= total}
-              onClick={() => {
-                const next = offset + PAGE_SIZE;
-                setOffset(next);
-                void fetchRows({
-                  ...buildActiveRangeParams(),
-                  environmentId,
-                  accountId,
-                  query,
-                  offset: next,
-                });
-              }}
-            >
-              {t('usage_log.next_page')}
-            </button>
-            <input
-              type="text"
-              className="gb-input tabular"
-              style={{ width: 46, height: 26, textAlign: 'center' }}
-              aria-label={t('usage_log.page_a11y')}
-              value={pageInput}
-              disabled={loading || exporting || total === 0}
-              onChange={(e) => setPageInput(e.target.value)}
-              onBlur={handleJumpPage}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleJumpPage();
-              }}
-            />
-            <span className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-              {t('usage_log.page_count', { pages: formatInteger(totalPages, locale) })}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="gb-btn gb-btn-primary"
-            disabled={exporting}
-            onClick={onClose}
-          >
-            {t('usage_log.done')}
-          </button>
-        </div>
+        {isConversationList ? (
+          <UsageLogConversationList
+            rows={convRows}
+            total={total}
+            offset={offset}
+            pageSize={CONV_PAGE_SIZE}
+            totalPages={totalPages}
+            pageInput={pageInput}
+            setPageInput={setPageInput}
+            scope={scope}
+            query={query}
+            loading={loading}
+            exporting={exporting}
+            error={error}
+            hasActiveFilters={hasActiveFilters}
+            hasSearchQuery={hasSearchQuery}
+            hasScopeFilter={hasScopeFilter}
+            masked={masked}
+            locale={locale}
+            t={t}
+            maskText={maskText}
+            handleClearSearchOnly={handleClearSearchOnly}
+            handleClearAllFilters={handleClearAllFilters}
+            handleSelectConversation={handleSelectConversation}
+            handlePageStep={(next) => {
+              cancelPendingDebounce();
+              setOffset(next);
+              void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query, offset: next, mode: 'conversations', sortBy });
+            }}
+            handleJumpPage={handleJumpPage}
+            onRetry={() => {
+              cancelPendingDebounce();
+              void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query, offset, mode: 'conversations', sortBy, force: true });
+            }}
+            onClose={onClose}
+          />
+        ) : (
+          <UsageLogEventList
+            rows={rows}
+            total={total}
+            offset={offset}
+            pageSize={EVENT_PAGE_SIZE}
+            totalPages={totalPages}
+            pageInput={pageInput}
+            setPageInput={setPageInput}
+            scope={scope}
+            query={query}
+            loading={loading}
+            exporting={exporting}
+            error={error}
+            hasActiveFilters={hasActiveFilters}
+            hasSearchQuery={hasSearchQuery}
+            hasScopeFilter={hasScopeFilter}
+            masked={masked}
+            privacyMaskAccounts={Boolean(config.privacyMaskAccounts)}
+            locale={locale}
+            isDark={isDark}
+            normalizedSshHostsCount={normalizedSshHosts.length}
+            accountOptionsCount={accountOptions.length}
+            t={t}
+            maskText={maskText}
+            handleClearSearchOnly={handleClearSearchOnly}
+            handleClearAllFilters={handleClearAllFilters}
+            handleCopyModelId={(rawModelId) => { void handleCopyModelId(rawModelId); }}
+            handlePageStep={(next) => {
+              cancelPendingDebounce();
+              setOffset(next);
+              void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query, offset: next, ...modeParams });
+            }}
+            handleJumpPage={handleJumpPage}
+            onRetry={() => {
+              cancelPendingDebounce();
+              void fetchRows({ ...buildActiveRangeParams(), environmentId, accountId, query, offset, ...modeParams, force: true });
+            }}
+            onClose={onClose}
+          />
+        )}
       </div>
     </Modal>
   );

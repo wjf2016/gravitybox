@@ -4,17 +4,6 @@ on:
   push:
     tags:
       - 'v*.*.*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: '已存在的版本标签（如 v1.3.0）；仅构建草稿，不公开发布'
-        required: true
-        type: string
-      inspect_only:
-        description: '只读检查现有草稿（从 main 运行，不构建、不上传、不公开）'
-        required: true
-        default: false
-        type: boolean
 
 env:
   CI: true
@@ -24,13 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  inspect-draft:
-    name: Inspect Existing Draft (Read Only)
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.inspect_only }}
+  preflight:
+    name: Preflight Tag & Draft Check
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # GitHub only lists drafts for identities with push access. This job performs GETs only.
@@ -38,32 +26,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      RELEASE_TAG: ${{ inputs.tag }}
-    steps:
-      - name: Require Main Controller
-        shell: bash
-        run: '[[ "$GITHUB_REF" == refs/heads/main ]] || { echo "请从 main 运行只读检查" >&2; exit 1; }'
-      - name: Checkout Controller & Tags
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-      - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-      - name: Inspect Uploaded Draft Metadata
-        run: node tools/release-control.mjs inspect --require-all-platforms
-
-  build-draft:
-    name: Verify & Prepare Draft DMG
-    if: ${{ github.event_name == 'push' || !inputs.inspect_only }}
-    runs-on: macos-15
-    timeout-minutes: 25
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - name: Validate Tag Format
         shell: bash
@@ -71,18 +34,47 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo '需要 vX.Y.Z 正式版本标签' >&2; exit 1; }
 
       - name: Checkout Tagged Code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          ref: refs/tags/${{ github.ref_name }}
+          persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: 'npm'
+          package-manager-cache: false
 
       - name: Check Version, Commit & Existing Release
         run: node tools/release-control.mjs preflight
+
+  build-draft:
+    name: Verify & Package macOS DMG
+    needs: [preflight]
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Validate Tag Format
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo '需要 vX.Y.Z 正式版本标签' >&2; exit 1; }
+
+      - name: Checkout Tagged Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ github.ref_name }}
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
 
       - name: Install Dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -90,11 +82,16 @@ jobs:
       - name: Check Development Environment
         run: npm run doctor
 
-      - name: Cache Pinned Test Browser
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: .cache/test-chrome-*
-          key: ${{ runner.os }}-${{ runner.arch }}-chrome-${{ hashFiles('tools/setup-test-browser.mjs') }}
+      - name: Install & Verify Pinned External Security CLIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="$RUNNER_TEMP/sec-bin"
+          node tools/gate/install-security-clis.mjs --dest "$BIN_DIR"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Run Strict External Security Gates
+        run: node tools/gate.mjs pr --only workflow-sec,dep-audit --no-cache --strict --require-external
 
       - name: Setup Pinned Test Browser
         run: node tools/setup-test-browser.mjs
@@ -103,30 +100,118 @@ jobs:
         env:
           GRAVITYBOX_CI_HEADLESS: '1'
         run: |
-          node tools/check-docs.mjs --source-only
-          node tools/verify.mjs --no-vendor
+          node tools/gate.mjs release --require-external
           node tools/package-mac.mjs
+          VER="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+          DIGEST="$(node --input-type=module -e "import { sourceDigest } from './tools/release-integrity.mjs'; console.log(await sourceDigest(process.cwd()));")"
+          node tools/gate/artifact-forensics.mjs build/dmg-stage/GravityBox.app --arch arm64 --version "$VER" --source-digest "$DIGEST"
           node tools/smoke-test-mac-package.mjs
           node tools/release-control.mjs manifest
 
-      - name: Create Draft Without Replacing Assets
-        shell: bash
-        run: |
-          node tools/release-control.mjs preflight
-          DMG="成品/GravityBox-${RELEASE_TAG#v}-arm64.dmg"
-          gh release create "$RELEASE_TAG" "$DMG" "$DMG.sha256" 成品/release-manifest.json \
-            --draft --verify-tag --title "GravityBox $RELEASE_TAG" --generate-notes
-          echo '草稿已生成。下载并验收此 DMG 后，通过 Publish Accepted Release 手动发布；不要重新构建。' >> "$GITHUB_STEP_SUMMARY"
-          cat "$DMG.sha256" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Verify Uploaded Draft Metadata
-        run: node tools/release-control.mjs inspect
+      - name: Upload macOS Release Assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gravitybox-macos-arm64
+          path: |
+            成品/GravityBox-*-arm64.dmg
+            成品/GravityBox-*-arm64.dmg.sha256
+            成品/release-manifest.json
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Preserve Verification Reports
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-verification-${{ github.run_id }}
-          path: 质检报告/
+          path: .cache/gate/reports/
           retention-days: 7
           if-no-files-found: ignore
+
+  build-windows:
+    name: Verify & Package Windows x64
+    needs: [preflight]
+    uses: ./.github/workflows/package-windows.yml
+    with:
+      ref: ${{ github.ref_name }}
+      include_installer: true
+      run_smoke_test: true
+      enable_cache: false
+
+  assemble-draft:
+    name: Assemble Dual-Platform Draft Release
+    needs: [build-draft, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout Tagged Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Download Dual-Platform Artifacts from Current Run
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/draft-assets"
+          mkdir -p "$STAGE/mac" "$STAGE/win"
+          gh run download "$GITHUB_RUN_ID" -n gravitybox-macos-arm64 -D "$STAGE/mac"
+          gh run download "$GITHUB_RUN_ID" -n gravitybox-windows-x64 -D "$STAGE/win"
+          echo "DRAFT_STAGE=$STAGE" >> "$GITHUB_ENV"
+
+      - name: Create Complete Dual-Platform Draft Without Replacing Assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tools/release-control.mjs preflight
+          VER="${RELEASE_TAG#v}"
+          MAC_DMG="$DRAFT_STAGE/mac/GravityBox-${VER}-arm64.dmg"
+          WIN_ZIP="$DRAFT_STAGE/win/GravityBox-${VER}-win-x64.zip"
+          WIN_EXE="$DRAFT_STAGE/win/GravityBox-${VER}-win-x64-setup.exe"
+          gh release create "$RELEASE_TAG" \
+            "$MAC_DMG" "$MAC_DMG.sha256" "$DRAFT_STAGE/mac/release-manifest.json" \
+            "$WIN_ZIP" "$WIN_ZIP.sha256" "$WIN_EXE" "$WIN_EXE.sha256" "$DRAFT_STAGE/win/release-manifest-win.json" \
+            --draft --verify-tag --title "GravityBox $RELEASE_TAG" --generate-notes
+          {
+            echo "## ✅ 双端 8 附件草稿已自动汇聚完成 ($RELEASE_TAG)"
+            echo ""
+            echo "下载并实机验收 DMG 与 Windows 安装器后，通过 **Publish Accepted Release** 手动公开；严禁重新构建。"
+            echo ""
+            echo '```text'
+            cat "$MAC_DMG.sha256"
+            cat "$WIN_ZIP.sha256"
+            cat "$WIN_EXE.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest SLSA Build Provenance for Dual-Platform Artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ env.DRAFT_STAGE }}/mac/GravityBox-*-arm64.dmg
+            ${{ env.DRAFT_STAGE }}/mac/GravityBox-*-arm64.dmg.sha256
+            ${{ env.DRAFT_STAGE }}/mac/release-manifest.json
+            ${{ env.DRAFT_STAGE }}/win/GravityBox-*-win-x64.zip
+            ${{ env.DRAFT_STAGE }}/win/GravityBox-*-win-x64.zip.sha256
+            ${{ env.DRAFT_STAGE }}/win/GravityBox-*-win-x64-setup.exe
+            ${{ env.DRAFT_STAGE }}/win/GravityBox-*-win-x64-setup.exe.sha256
+            ${{ env.DRAFT_STAGE }}/win/release-manifest-win.json
+
+      - name: Verify Uploaded Dual-Platform Draft Metadata
+        run: node tools/release-control.mjs inspect --require-all-platforms

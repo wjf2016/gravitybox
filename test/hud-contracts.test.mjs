@@ -2,11 +2,23 @@ import test from "node:test";
 import { describe as describeContractGroup } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import * as hudExports from "../dist/hud.js";
+import { CdpHudBridge } from "../dist/hud/hud-bridge.js";
 import { clearObservedIdeModelsForTest, registerObservedIdeModels } from "../dist/model-catalog.js";
 import { AntigravityHudManager } from "../runtime/hud-manager.js";
+import { applyPopoverGeometry } from "../runtime/hud-popover.js";
+import { HudInstance } from "../runtime/hud-instance.js";
+import { pickComposerCandidateFromDom, resolveActiveModelFromDom, resolveComposerElementFromDom } from "../runtime/hud-dom-probe.js";
+import { renderUnavailableOrRemoteFallback } from "../runtime/hud-templates.js";
+import { hudText } from "../runtime/hud-i18n.js";
+import * as contextStages from '../dist/hud/context-stages.js';
+import * as metricsBuilder from '../dist/hud/metrics-builder.js';
+import * as metricsEngine from '../dist/hud/metrics-engine.js';
+import * as stepParser from '../dist/hud/step-parser.js';
 const { computeTps, parseProtobufTimestamp, parseStepMetadataBlob, parseLatestGenMetadataBlob, ConversationMetricsEngine, buildConversationHudMetrics, resolveModelCapacity } = hudExports;
 
 // Fixture state and hooks are scoped to this group; child cases run serially.
@@ -2126,3 +2138,272 @@ describeContractGroup("HUD 前端探针 · resolveSubagentState 等待/阻塞态
   });
 });
 
+describeContractGroup("HUD 契约 · popover-geometry & privacy-mask & composer-probe", { concurrency: false }, () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+
+  test('5-01: HUD 上下文卡片在窄分栏二次定位后保持受限宽度，不溢出回退到标准宽度', () => {
+    const popover = {
+      style: { width: '', maxHeight: '', left: '', top: '', bottom: '', setProperty() {} },
+      classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, contains(c) { return this.set.has(c); } },
+      scrollHeight: 180,
+      offsetParent: null,
+    };
+    const arrow = { style: { left: '' } };
+    const capsule = {
+      getBoundingClientRect: () => ({ left: 20, right: 160, top: 300, bottom: 328, width: 140, height: 28 }),
+      closest: () => ({ getBoundingClientRect: () => ({ left: 0, right: 210, top: 0, bottom: 600, width: 210, height: 600 }) }),
+    };
+
+    const instance = Object.create(HudInstance.prototype);
+    instance.activePopoverId = 'context';
+    instance.contextPopoverNeedsWideLayout = true;
+    instance.shadow = {};
+    instance.getShadowEl = (sel) => {
+      if (sel.includes('.capsule')) return capsule;
+      if (sel.includes('.hud-popover-inner')) return { scrollHeight: 180 };
+      if (sel.includes('#hud-popover-context')) return popover;
+      if (sel.includes('#arrow-context')) return arrow;
+      return null;
+    };
+
+    const origWindow = globalThis.window;
+    globalThis.window = { innerWidth: 1200, innerHeight: 800, getComputedStyle: () => ({ transform: 'none', contain: 'none', filter: 'none', perspective: 'none', willChange: 'auto', backdropFilter: 'none' }) };
+    try {
+      instance.repositionActivePopover(true);
+      const firstWidth = parseInt(popover.style.width, 10);
+      assert.ok(firstWidth <= 210 - 16, `首次定位宽度应受分栏 210px 约束，实际 ${firstWidth}px`);
+
+      instance.repositionActivePopover(false);
+      const secondWidth = parseInt(popover.style.width, 10);
+      assert.equal(secondWidth, firstWidth, `二次定位后宽度不得溢出至标准宽度 344px，实际 ${secondWidth}px`);
+    } finally {
+      globalThis.window = origWindow;
+    }
+
+    popover.style.width = '344px';
+    applyPopoverGeometry(popover, arrow, { width: 186, maxHeight: 300, left: 12, bottom: 120, direction: 'up', arrowPixelOffset: 80 }, { force: false });
+    assert.equal(popover.style.width, '186px', 'DOM 宽度与缓存不符时必须重新写回受限宽度');
+  });
+
+  test('B06-02: 隐私遮挡开启时 HUD 桥接与模板绝不泄露邮箱型 SSH 标签，双端统一使用稳定匿名标签', async () => {
+    const sensitiveHost = 'alice.smith@example.invalid';
+    const bridge = new CdpHudBridge({ privacyMaskAccounts: true });
+    try {
+      const metrics = bridge.buildRemoteUnbridgedMetrics(
+        {
+          paneKey: 't1::slot-1',
+          targetId: 't1',
+          paneSlotId: 'slot-1',
+          conversationId: 'conv-1',
+          sessionRevision: 1,
+          metricsSequence: 0,
+          lastMetricsKey: '',
+          foregroundStreaming: false,
+          activityPhase: 'idle',
+          isSubagentRunning: false,
+          runningSubagentCount: 0,
+          childConversationIds: [],
+          lastActivityAt: 0,
+          modelId: '',
+        },
+        {
+          targetId: 't1',
+          sourceKind: 'remote',
+          remoteKey: `ssh:${sensitiveHost}`,
+          hostLabel: sensitiveHost,
+        },
+        1,
+      );
+      assert.equal(metrics.privacyMaskAccounts, true);
+      assert.equal(metrics.remoteHostLabel, undefined);
+      assert.equal(metrics.remoteHostMaskIndex, 1);
+
+      const renderedText = new Map();
+      const attrs = new Map();
+      const makeEl = (sel) => ({
+        textContent: '',
+        setAttribute(name, val) {
+          attrs.set(`${sel}:${name}`, val);
+        },
+        removeAttribute() {},
+        classList: { remove() {}, add() {} },
+      });
+      const fakeEls = new Map([
+        ['#cap-session', makeEl('#cap-session')],
+        ['#cap-tokens', makeEl('#cap-tokens')],
+        ['#cap-context', makeEl('#cap-context')],
+      ]);
+      const inst = {
+        t: (key, params) => hudText('zh-Hans', key, params),
+        formatBareCompactDuration: (sec) => `${sec}s`,
+        setTurnDurationText: () => {},
+        renderModelStagesList: () => {},
+      };
+      const setTxt = (sel, val) => {
+        renderedText.set(sel, val);
+      };
+      const q = (sel) => fakeEls.get(sel) ?? null;
+
+      renderUnavailableOrRemoteFallback({
+        inst,
+        q,
+        setTxt,
+        setElText: () => {},
+        metrics,
+        unavailable: false,
+        isRemoteUnbridged: true,
+        isWorkingNow: false,
+        liveElapsedSec: 0,
+        locale: 'zh-Hans',
+        isDark: true,
+        capSession: fakeEls.get('#cap-session'),
+        capTokens: fakeEls.get('#cap-tokens'),
+        capContext: fakeEls.get('#cap-context'),
+      });
+
+      const visibleTurns = renderedText.get('#hud-txt-session .hud-turns') || '';
+      const sessionAria = attrs.get('#cap-session:aria-label') || '';
+      assert.ok(!visibleTurns.includes(sensitiveHost), `visible HUD leaked raw host: ${visibleTurns}`);
+      assert.ok(!sessionAria.includes(sensitiveHost), `aria-label leaked raw host: ${sessionAria}`);
+      assert.ok(visibleTurns.includes('SSH 环境 1'), `expected masked host label, got: ${visibleTurns}`);
+      assert.ok(sessionAria.includes('SSH 环境 1'), `expected masked aria-label, got: ${sessionAria}`);
+    } finally {
+      bridge.dispose();
+    }
+
+    const swiftSshSrc =
+      (await readFile(path.join(rootDir, 'native/SshEnvironment.swift'), 'utf8')) +
+      '\n' +
+      (await readFile(path.join(rootDir, 'native/Ssh/SshEnvironmentResolverOps.swift'), 'utf8'));
+    assert.match(swiftSshSrc, /static func displayHostLabel\(/);
+    const swiftUsageCardSrc = await readFile(path.join(rootDir, 'native/UsageEventCard.swift'), 'utf8');
+    assert.match(swiftUsageCardSrc, /SshEnvironmentResolver\.displayHostLabel\(/);
+    const winUsageLogSrc =
+      (await readFile(path.join(rootDir, 'windows/app/src/sheets/UsageLogModal.tsx'), 'utf8')) +
+      '\n' +
+      (await readFile(path.join(rootDir, 'windows/app/src/sheets/usage-log/UsageLogEventList.tsx'), 'utf8'));
+    assert.match(winUsageLogSrc, /displaySshHostLabel\(/);
+  });
+
+  test('B06-06: 主分栏 composer 选择器跳过隐藏与已断开的旧节点，优先绑定可见新节点', () => {
+    const hiddenOld = {
+      id: 'old-hidden',
+      isConnected: true,
+      style: { display: 'none', visibility: 'visible' },
+      hasAttribute: () => false,
+      closest: () => null,
+      parentElement: null,
+    };
+    const detachedOld = {
+      id: 'old-detached',
+      isConnected: false,
+      style: { display: 'block', visibility: 'visible' },
+      hasAttribute: () => false,
+      closest: () => null,
+      parentElement: null,
+    };
+    const visibleNew = {
+      id: 'new-visible',
+      isConnected: true,
+      style: { display: 'flex', visibility: 'visible' },
+      hasAttribute: () => false,
+      closest: () => null,
+      parentElement: null,
+    };
+
+    const mainViewWithBoth = {
+      getAttribute: (name) => (name === 'data-testid' ? 'conversation-view' : null),
+      querySelector: () => hiddenOld,
+      querySelectorAll: () => [hiddenOld, detachedOld, visibleNew],
+    };
+    assert.equal(pickComposerCandidateFromDom(mainViewWithBoth, '[data-testid="composer"]'), visibleNew);
+    assert.equal(resolveComposerElementFromDom(mainViewWithBoth), visibleNew);
+
+    const mainViewOnlyHidden = {
+      getAttribute: (name) => (name === 'data-testid' ? 'conversation-view' : null),
+      querySelector: () => hiddenOld,
+      querySelectorAll: () => [hiddenOld, detachedOld],
+    };
+    assert.equal(pickComposerCandidateFromDom(mainViewOnlyHidden, '[data-testid="composer"]'), null);
+    assert.equal(resolveComposerElementFromDom(mainViewOnlyHidden), null);
+  });
+
+  test('2.43.1 原生中文 DOM 模型选择器：优先读取 model-selector-trigger-label 并剥离流式期 aria-label 尾句', () => {
+    const makeTrigger = ({ ariaLabel, labelText, textContent }) => ({
+      getAttribute: (name) => (name === 'aria-label' ? ariaLabel : null),
+      querySelector: (sel) =>
+        sel === '[data-testid="model-selector-trigger-label"]' && labelText
+          ? { textContent: labelText }
+          : null,
+      textContent,
+      closest: () => null,
+    });
+    const wrapView = (trigger) => ({
+      getAttribute: (name) => (name === 'data-testid' ? 'conversation-view' : null),
+      querySelector: (sel) => (sel === '[data-testid="model-selector-trigger"]' ? trigger : null),
+      querySelectorAll: (sel) => (sel === '[data-testid="model-selector-trigger"]' ? [trigger] : []),
+    });
+
+    // 1. 存在专用 label 子节点时直接返回干净模型名
+    const withLabel = makeTrigger({
+      ariaLabel: '选择模型，当前：Gemini Neon 高. 适用于 /btw 和此轮次之后发送的消息',
+      labelText: 'Gemini Neon 高',
+      textContent: 'Gemini Neon 高',
+    });
+    assert.equal(resolveActiveModelFromDom(wrapView(withLabel), 1), 'Gemini Neon 高');
+
+    // 2. 退回 aria-label 时必须截断流式期尾句（中文 & 英文），同时保留版本号小数点（如 5.5）
+    const zhAriaOnly = makeTrigger({
+      ariaLabel: '选择模型，当前：Gemini Neon 高. 适用于 /btw 和此轮次之后发送的消息',
+      labelText: '',
+      textContent: '',
+    });
+    assert.equal(resolveActiveModelFromDom(wrapView(zhAriaOnly), 1), 'Gemini Neon 高');
+
+    const enAriaOnly = makeTrigger({
+      ariaLabel: 'Select model, current: Claude Opus 5.5 (High). Applies to /btw and messages sent after this turn',
+      labelText: '',
+      textContent: '',
+    });
+    assert.equal(resolveActiveModelFromDom(wrapView(enAriaOnly), 1), 'Claude Opus 5.5 (High)');
+
+    // 3. 串联 resolveModelCapacity 确认最终归一为规范模型 ID
+    assert.equal(resolveModelCapacity(resolveActiveModelFromDom(wrapView(zhAriaOnly), 1)).modelId, 'gemini-4-neon');
+    assert.equal(resolveModelCapacity(resolveActiveModelFromDom(wrapView(enAriaOnly), 1)).modelId, 'claude-opus-5-5');
+  });
+});
+
+test('v1.3.1: HUD metrics-engine 模块拆分保持全量导出兼容与单向子模块可用', () => {
+  const expectedExports = [
+    'formatTurnDurationCompact',
+    'parseProtobufTimestamp',
+    'parseModelUsageStatsField9',
+    'parseStepMetadataBlob',
+    'parseLatestGenMetadataBlob',
+    'parseExecutorMetadataBlob',
+    'mergeExecutorMetadataHistory',
+    'computeTps',
+    'formatCompactTokenNumber',
+    'formatThousandsTokens',
+    'formatDurationSeconds',
+    'formatTurnDurationCard',
+    'formatHudUsd',
+    'buildConversationHudMetrics',
+    'ConversationMetricsEngine',
+  ];
+  for (const name of expectedExports) {
+    assert.equal(typeof metricsEngine[name], 'function', `metrics-engine 必须保持导出 ${name}`);
+  }
+  assert.equal(typeof stepParser.parseStepMetadataBlob, 'function');
+  assert.equal(typeof contextStages.resolveContextStagesAndActiveSlot, 'function');
+  assert.equal(typeof metricsBuilder.buildConversationHudMetrics, 'function');
+  assert.equal(metricsEngine.buildConversationHudMetrics, metricsBuilder.buildConversationHudMetrics);
+  assert.equal(metricsEngine.parseStepMetadataBlob, stepParser.parseStepMetadataBlob);
+});
+
+test('v1.3.1: test/browser.mjs 缺少测试浏览器时提前给出 setup-test-browser.mjs 友好指引', async () => {
+  const browserSrc = await readFile(new URL('./browser.mjs', import.meta.url), 'utf8');
+  assert.match(browserSrc, /if\s*\(\s*!existsSync\(chromeBin\)\s*\)/);
+  assert.match(browserSrc, /node tools\/setup-test-browser\.mjs/);
+  assert.match(browserSrc, /CHROME_BIN/);
+});

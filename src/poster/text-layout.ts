@@ -1,6 +1,6 @@
 import { translate } from '../i18n.js';
 import type { AnnualReport } from '../annual-report.js';
-import { getTrustedPublicModelDisplayName, isTrustedPublicDisplayValue } from '../model-catalog.js';
+import { getCanonicalTrustedPublicDisplayValue, getTrustedPublicModelDisplayName } from '../model-catalog.js';
 import { containsUnsafePublicPii } from '../usage-insights.js';
 
 export function escapeXml(raw: unknown): string {
@@ -38,26 +38,33 @@ const ANONYMOUS_CUSTOM_MODEL_RE = /^(?:Custom Model(?:\s+\d+)?|AI)$/;
 export function sanitizePosterPublicModelLabel(raw: unknown, fallback = 'Custom Model'): string {
   const s = String(raw ?? '').trim();
   if (!s || containsUnsafePublicPii(s)) return fallback;
-  if (ANONYMOUS_CUSTOM_MODEL_RE.test(s) || isTrustedPublicDisplayValue(s)) return s;
+  if (ANONYMOUS_CUSTOM_MODEL_RE.test(s)) return s;
   const trusted = getTrustedPublicModelDisplayName(s);
   if (trusted && !containsUnsafePublicPii(trusted)) return trusted;
+  const canonicalDisplay = getCanonicalTrustedPublicDisplayValue(s);
+  if (canonicalDisplay && !containsUnsafePublicPii(canonicalDisplay)) return canonicalDisplay;
   return fallback;
 }
 
+export const MAX_POSTER_NICKNAME_CHARS = 128;
+
 /**
- * 清洗用户可选手填署名：去除控制字符、按子串拦截任意邮箱（含无点号内网邮箱）与本机路径，并限制视觉宽度 ≤ 20 units（约 10 汉字或 20 英文字母）。
+ * 清洗用户可选手填署名：去除控制字符、限制输入长度 ≤ 128、拦截任意邮箱与本机路径/私网地址、
+ * 统一剥离前导 `@`（消除 `@@alice`），并限制视觉宽度 ≤ 20 units（约 10 汉字或 20 英文字母）。
  */
 export function sanitizePosterNickname(raw: string | null | undefined): string {
   if (typeof raw !== 'string') return '';
+  if (raw.length > MAX_POSTER_NICKNAME_CHARS) return '';
   const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim();
-  if (!cleaned) return '';
+  if (!cleaned || cleaned.length > MAX_POSTER_NICKNAME_CHARS) return '';
   if (containsUnsafePublicPii(cleaned)) return '';
-  if (/[^\s@]+@[^\s@]+/.test(cleaned)) return '';
-  if (/[/\\]/.test(cleaned) || /^~(?=$|[\s/\\])/.test(cleaned)) return '';
+  if (cleaned.includes('/') || cleaned.includes('\\') || /^~(?=$|[\s/\\])/.test(cleaned)) return '';
+  const stripped = cleaned.replace(/^@+/, '').trim();
+  if (!stripped) return '';
 
   let units = 0;
   let out = '';
-  for (const ch of cleaned) {
+  for (const ch of stripped) {
     const u = charVisualUnits(ch);
     if (units + u > 20) break;
     units += u;
@@ -325,7 +332,7 @@ export function wrapVisualLines(text: string, maxUnitsPerLine: number, maxLines 
 
 /**
  * 将 SVG 中的 rgba(r,g,b,a) 拆分为十六进制色值 + 标准 *-opacity 属性，
- * 确保 Chromium/WebKit、macOS CoreSVG / QuickLook / PDF 100% 保真渲染透明度。
+ * 确保 Chromium/WebKit 与 macOS CoreSVG / QuickLook 100% 保真渲染透明度。
  */
 export function normalizeSvgRgbaAttributes(svg: string): string {
   const toHex2 = (v: number): string => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0').toUpperCase();
@@ -360,26 +367,6 @@ export function normalizeSvgRgbaAttributes(svg: string): string {
   });
 }
 
-export function annualHasSshFootprint(annual: AnnualReport): boolean {
-  const fromRhythm = annual.slides.find(s => s.id === 'rhythm_and_depth')?.data as Record<string, unknown> | undefined;
-  const fromProfile = annual.slides.find(s => s.id === 'dev_profile')?.data as Record<string, unknown> | undefined;
-  const env = (fromRhythm?.environment_share ?? fromProfile?.environment_share) as
-    | { has_ssh?: boolean; ssh_share_pct?: number }
-    | undefined;
-  if (env) {
-    return Boolean(env.has_ssh && (typeof env.ssh_share_pct !== 'number' || env.ssh_share_pct > 0.05));
-  }
-  return annual.milestones.some(m => m.category === 'ssh');
-}
-
-export function buildPassportMrzCode(annual: AnnualReport, verbose = false): string {
-  const yrCode = annual.year ? String(annual.year).slice(-2) : (annual.is_rolling_365 ? '365D' : 'ALL');
-  const archetypeCode = String(annual.profile.archetype_id || 'BUILDER').toUpperCase().replace(/[^A-Z0-9]+/g, '-');
-  const envTag = annualHasSshFootprint(annual) ? 'HYBRID-SSH' : 'LOCAL-WS';
-  const daysTag = verbose ? `${annual.coverage.active_days}D ACTIVE` : `${annual.coverage.active_days}D`;
-  return `GBX-${yrCode} // ${archetypeCode} // ${daysTag} // ${annual.totals.overall_cache_hit_pct}% CACHE // ${envTag} // ZERO-UPLOAD`;
-}
-
 export function formatCompactTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return '0';
   if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(2)}B`;
@@ -398,15 +385,6 @@ export function formatUsd(usd: number, compact = false): string {
   }
   if (abs >= 100) return `${sign}$${Math.round(abs).toLocaleString('en-US')}`;
   return `${sign}$${abs.toFixed(2)}`;
-}
-
-export function formatDurationHuman(seconds: number, isEn: boolean): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return isEn ? '0m' : '0 分钟';
-  const totalMins = Math.round(seconds / 60);
-  const h = Math.floor(totalMins / 60);
-  const m = totalMins % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  return isEn ? `${Math.max(1, m)}m` : `${Math.max(1, m)} 分钟`;
 }
 
 export function formatShortMonthLabel(yyyyMm: string, isEn: boolean, compactLetter = false): string {
@@ -443,20 +421,6 @@ export function buildReplayTag(annual: AnnualReport, isEn = true): string {
   return isEn ? 'ANTIGRAVITY ALL-TIME' : '全历史算力档案';
 }
 
-export function buildYearStamp(annual: AnnualReport): string {
-  if (annual.year) return `’${String(annual.year).slice(-2)}`;
-  if (annual.is_rolling_365) return '365D';
-  return 'ALL';
-}
-
-export function formatCompactTokensParts(tokens: number): { value: string; unit: string } {
-  if (!Number.isFinite(tokens) || tokens <= 0) return { value: '0', unit: '' };
-  if (tokens >= 1_000_000_000) return { value: (tokens / 1_000_000_000).toFixed(2), unit: 'B' };
-  if (tokens >= 1_000_000) return { value: (tokens / 1_000_000).toFixed(2), unit: 'M' };
-  if (tokens >= 1_000) return { value: (tokens / 1_000).toFixed(1), unit: 'K' };
-  return { value: String(Math.round(tokens)), unit: '' };
-}
-
 export function formatShortDateLabel(isoDate: string | null | undefined, isEn: boolean, includeYear = false): string {
   const s = String(isoDate || '').trim();
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
@@ -471,26 +435,6 @@ export function formatShortDateLabel(isoDate: string | null | undefined, isEn: b
   }
   const base = `${mon} 月 ${day} 日`;
   return includeYear ? `${yr} 年 ${base}` : base;
-}
-
-export function formatDotDateRange(
-  startIso: string | null | undefined,
-  endIso: string | null | undefined,
-  isEn: boolean,
-): string {
-  const s = String(startIso || '').trim();
-  const e = String(endIso || '').trim();
-  if (!s || !e) return '';
-  if (isEn) {
-    const sm = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
-    const em = /^(\d{4})-(\d{2})-(\d{2})/.exec(e);
-    if (!sm || !em) return `${s} — ${e}`;
-    const names = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-    const sLabel = `${names[Number(sm[2]) - 1] ?? sm[2]} ${Number(sm[3])}`;
-    const eLabel = `${names[Number(em[2]) - 1] ?? em[2]} ${Number(em[3])}`;
-    return sm[1] === em[1] ? `${sLabel} — ${eLabel}, ${em[1]}` : `${sLabel}, ${sm[1]} — ${eLabel}, ${em[1]}`;
-  }
-  return `${s.replace(/-/g, '.')} — ${e.replace(/-/g, '.')}`;
 }
 
 /**

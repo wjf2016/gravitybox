@@ -7,12 +7,12 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { cliFlagValue, SHA256_HEX_RE } from './lib/common.mjs';
 import { sourceDigest, verifySha256Sidecar } from './release-integrity.mjs';
 import { releaseDmgName } from './native-target.mjs';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const FATAL_LOG_RE = /ERR_MODULE_NOT_FOUND|SyntaxError|ReferenceError|UnhandledPromiseRejection|TypeError:/;
 
 export const REQUIRED_MAC_BUNDLE_FILES = [
@@ -22,7 +22,6 @@ export const REQUIRED_MAC_BUNDLE_FILES = [
   'Contents/Resources/runtime/LICENSE',
   'Contents/Resources/core/dist/main.js',
   'Contents/Resources/core/package.json',
-  'Contents/Resources/core/dict/base.json',
   'Contents/Resources/model-catalog.json',
   'Contents/Resources/i18n/zh-Hans.json',
   'Contents/Resources/i18n/en.json',
@@ -67,7 +66,7 @@ export function validateMacBuildInfo(buildInfo, { expectedVersion, expectedSourc
 /** Render a concise Markdown summary table for GitHub Step Summary. */
 export function renderMacSmokeSummaryMarkdown(report) {
   const steps = Array.isArray(report?.steps) ? report.steps : [];
-  const escapeCell = value => String(value ?? '').replace(/\|/g, '\\|');
+  const escapeCell = value => String(value ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
   const lines = [
     `## ${report?.ok ? '✅' : '❌'} macOS 打包产物实运行冒烟测试 (v${report?.version ?? 'unknown'})`,
     '',
@@ -77,23 +76,6 @@ export function renderMacSmokeSummaryMarkdown(report) {
     '',
   ];
   return lines.join('\n');
-}
-
-function cliFlagValue(args, flag) {
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === flag) {
-      const next = args[i + 1];
-      if (!next || next.startsWith('--')) throw new Error(`${flag} 缺少有效值`);
-      return next;
-    }
-    if (arg.startsWith(`${flag}=`)) {
-      const val = arg.slice(flag.length + 1);
-      if (!val) throw new Error(`${flag} 缺少有效值`);
-      return val;
-    }
-  }
-  return null;
 }
 
 function sendNdjsonUnixRequest(sockPath, payload, timeoutMs = 10_000) {
@@ -142,7 +124,7 @@ async function main() {
   const explicitAppFlag = cliFlagValue(argv, '--app');
   let appDir = resolve(explicitAppFlag ?? join(root, 'build', 'dmg-stage', 'GravityBox.app'));
   const dmgPath = resolve(cliFlagValue(argv, '--dmg') ?? join(root, '成品', releaseDmgName(version)));
-  const reportDir = join(root, '质检报告', `${version}-改造验收`);
+  const reportDir = join(root, '.cache', 'gate', 'reports', version);
   await mkdir(reportDir, { recursive: true });
 
   const smokeTag = `gb-mac-smoke-${randomBytes(4).toString('hex')}`;
@@ -222,7 +204,15 @@ async function main() {
       const nodeVerRes = await run(bundledNode, ['-v'], { timeout: 10_000 });
       const nodeVer = nodeVerRes.stdout.trim();
       if (!nodeVer.startsWith('v22.')) throw new Error(`内置 Node 版本异常：${nodeVer}`);
-      return `codesign=ok, node=${nodeVer}, files=${REQUIRED_MAC_BUNDLE_FILES.length}`;
+
+      // 实际启动被 strip -x 与 codesign 处理后的 Swift 主程序做无 GUI 版本探针，验证 dyld 装载与运行态正常。
+      const macMainBin = join(appDir, 'Contents', 'MacOS', 'GravityBox');
+      const mainProbeRes = await run(macMainBin, ['--print-version'], { timeout: 10_000 });
+      const mainProbeOut = mainProbeRes.stdout.trim();
+      if (mainProbeOut !== `GravityBox ${version}`) {
+        throw new Error(`Swift 主程序探针输出异常：期望 "GravityBox ${version}"，实际 "${mainProbeOut}"`);
+      }
+      return `codesign=ok, swift=${mainProbeOut}, node=${nodeVer}, files=${REQUIRED_MAC_BUNDLE_FILES.length}`;
     });
 
     await runStage('内置 Node 22 启动与 Unix Socket IPC 闭环', async () => {
@@ -247,7 +237,6 @@ async function main() {
             ...process.env,
             HOME: fakeHome,
             GRAVITYBOX_DISABLE_AUTO_PRICING_NETWORK: '1',
-            GRAVITYBOX_DISABLE_AUTO_DICTIONARY_NETWORK: '1',
             GRAVITYBOX_DISABLE_AUTO_QUOTA_REFRESH: '1',
           },
           stdio: ['ignore', 'pipe', 'pipe'],

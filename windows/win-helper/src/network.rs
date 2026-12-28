@@ -7,20 +7,19 @@ use std::ptr;
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 use crate::error::HelperError;
 use crate::process::{
-    ZeroizingString, open_process_for_inspect, query_pid_exe_path, query_process_exe_path,
-    read_peb_cmdline_and_csrf, redact_sensitive_cmd_line, resolve_descendant_csrf_token,
-    snapshot_processes,
+    open_process_for_inspect, query_pid_exe_path, query_process_exe_path, read_peb_cmdline_and_csrf,
+    redact_sensitive_cmd_line, resolve_descendant_csrf_token, snapshot_processes, ZeroizingString,
 };
 use crate::util::{
-    TokenUserBuffer, exe_matches_filter, path_file_name_lower, process_has_same_user_sid,
-    query_process_creation_time, zeroize_bytes,
+    exe_matches_filter, path_file_name_lower, process_has_same_user_sid, query_process_creation_time,
+    zeroize_bytes, TokenUserBuffer,
 };
 
 #[derive(Serialize)]
@@ -58,6 +57,7 @@ pub struct PortOwnerEntry {
     pub exe_path: String,
     pub local_address: String,
     pub port: u16,
+    pub same_user_sid: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -71,7 +71,6 @@ pub struct PortOwnerResponse {
 struct TcpListenRow {
     pid: u32,
     local_address: String,
-    is_loopback: bool,
     port: u16,
 }
 
@@ -80,16 +79,8 @@ const MAX_TCP_TABLE_BYTES: usize = 32 * 1024 * 1024;
 
 fn query_extended_tcp_table_raw(af: u32) -> Result<(Vec<u32>, usize), HelperError> {
     let mut size: u32 = 0;
-    let first = unsafe {
-        GetExtendedTcpTable(
-            ptr::null_mut(),
-            &mut size,
-            0,
-            af,
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        )
-    };
+    let first =
+        unsafe { GetExtendedTcpTable(ptr::null_mut(), &mut size, 0, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
     if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
         return Err(HelperError::win32("GetExtendedTcpTable(size)", first));
     }
@@ -148,10 +139,12 @@ fn query_extended_tcp_table_raw(af: u32) -> Result<(Vec<u32>, usize), HelperErro
     ))
 }
 
+#[cfg(test)]
 fn is_ipv4_loopback(addr: Ipv4Addr) -> bool {
     addr.is_loopback()
 }
 
+#[cfg(test)]
 fn is_ipv6_loopback(addr: Ipv6Addr) -> bool {
     addr.is_loopback() || addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
 }
@@ -172,8 +165,7 @@ fn query_ipv4_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
     let mut rows = Vec::with_capacity(count);
     for i in 0..count {
         let row_ptr = unsafe {
-            base_ptr.add(table_offset + i * size_of::<MIB_TCPROW_OWNER_PID>())
-                as *const MIB_TCPROW_OWNER_PID
+            base_ptr.add(table_offset + i * size_of::<MIB_TCPROW_OWNER_PID>()) as *const MIB_TCPROW_OWNER_PID
         };
         let row = unsafe { ptr::read_unaligned(row_ptr) };
         if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
@@ -187,7 +179,6 @@ fn query_ipv4_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
         rows.push(TcpListenRow {
             pid: row.dwOwningPid,
             local_address: addr.to_string(),
-            is_loopback: is_ipv4_loopback(addr),
             port,
         });
     }
@@ -225,7 +216,6 @@ fn query_ipv6_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
         rows.push(TcpListenRow {
             pid: row.dwOwningPid,
             local_address: addr.to_string(),
-            is_loopback: is_ipv6_loopback(addr),
             port,
         });
     }
@@ -254,15 +244,17 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
     if let Ok(v6_rows) = query_ipv6_listeners() {
         tcp_rows.extend(v6_rows);
     }
-    // P1-18: Only accept exclusive exact-127.0.0.1 (or IPv4-mapped ::ffff:127.0.0.1) listeners;
-    // reject ports shared across multiple PIDs or also exposed on wildcard/non-127.0.0.1 addresses.
+    // P1-18 + R-04: Only accept exclusive exact-127.0.0.1 (or IPv4-mapped ::ffff:127.0.0.1) listeners;
+    // allow same-PID dual-stack loopback (`127.0.0.1` + `::1`) matching macOS discovery, while still
+    // rejecting ports shared across multiple PIDs or exposed on wildcard/non-loopback addresses.
     let mut pids_by_port: HashMap<u16, std::collections::HashSet<u32>> = HashMap::new();
     let mut unsafe_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
     for row in &tcp_rows {
         pids_by_port.entry(row.port).or_default().insert(row.pid);
         let exact_v4_loopback =
             row.local_address == "127.0.0.1" || row.local_address.eq_ignore_ascii_case("::ffff:127.0.0.1");
-        if !exact_v4_loopback {
+        let is_loopback = exact_v4_loopback || row.local_address == "::1";
+        if !is_loopback {
             unsafe_ports.insert(row.port);
         }
     }
@@ -270,9 +262,7 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
     for row in tcp_rows {
         let exact_v4_loopback =
             row.local_address == "127.0.0.1" || row.local_address.eq_ignore_ascii_case("::ffff:127.0.0.1");
-        let unique_pid = pids_by_port
-            .get(&row.port)
-            .is_some_and(|set| set.len() == 1);
+        let unique_pid = pids_by_port.get(&row.port).is_some_and(|set| set.len() == 1);
         if exact_v4_loopback && unique_pid && !unsafe_ports.contains(&row.port) {
             loopback_ports_by_pid.entry(row.pid).or_default().push(row.port);
         }
@@ -324,13 +314,7 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
         drop(raw_cmd_line);
         if csrf_token.is_none() {
             let ls_creation_time = query_process_creation_time(handle.as_raw());
-            csrf_token = resolve_descendant_csrf_token(
-                pid,
-                &ports,
-                &entries,
-                self_sid,
-                ls_creation_time,
-            );
+            csrf_token = resolve_descendant_csrf_token(pid, &ports, &entries, self_sid, ls_creation_time);
         }
 
         processes.push(LanguageServerProcess {
@@ -343,10 +327,7 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
     }
 
     processes.sort_by_key(|p| p.pid);
-    Ok(LsInspectResponse {
-        ok: true,
-        processes,
-    })
+    Ok(LsInspectResponse { ok: true, processes })
 }
 
 pub fn port_owner(port: u16) -> Result<PortOwnerResponse, HelperError> {
@@ -360,14 +341,25 @@ pub fn port_owner(port: u16) -> Result<PortOwnerResponse, HelperError> {
         rows.extend(v6);
     }
 
+    let self_user = TokenUserBuffer::from_current_process()
+        .map_err(|err| HelperError::win32("GetTokenInformation(self)", err))?;
+    let self_sid = self_user
+        .sid_ptr()
+        .ok_or_else(|| HelperError::new("WIN32_ERROR", "failed to resolve current user SID"))?;
     let mut snap_names: Option<HashMap<u32, String>> = None;
     let mut exe_cache: HashMap<u32, String> = HashMap::new();
+    let mut sid_cache: HashMap<u32, bool> = HashMap::new();
     let mut dedup: BTreeSet<PortOwnerEntry> = BTreeSet::new();
 
     for row in rows {
         if row.port != port {
             continue;
         }
+        let same_user_sid = *sid_cache.entry(row.pid).or_insert_with(|| {
+            open_process_for_inspect(row.pid)
+                .map(|(handle, _)| process_has_same_user_sid(handle.as_raw(), self_sid))
+                .unwrap_or(false)
+        });
         let exe_path = exe_cache
             .entry(row.pid)
             .or_insert_with(|| {
@@ -391,6 +383,7 @@ pub fn port_owner(port: u16) -> Result<PortOwnerResponse, HelperError> {
             exe_path,
             local_address: row.local_address,
             port: row.port,
+            same_user_sid,
         });
     }
 
@@ -433,9 +426,10 @@ mod tests {
         assert!(res.ok);
         let self_pid = std::process::id();
         assert!(
-            res.owners
-                .iter()
-                .any(|o| o.pid == self_pid && o.port == port && o.local_address == "127.0.0.1"),
+            res.owners.iter().any(|o| o.pid == self_pid
+                && o.port == port
+                && o.local_address == "127.0.0.1"
+                && o.same_user_sid),
             "expected current test pid {self_pid} owning 127.0.0.1:{port}, got {:?}",
             res.owners
         );
@@ -466,9 +460,15 @@ mod tests {
     #[test]
     fn default_language_server_exe_name_covers_windows_arch_variants() {
         assert!(is_default_language_server_exe_name("language_server.exe"));
-        assert!(is_default_language_server_exe_name("language_server_windows_x64.exe"));
-        assert!(is_default_language_server_exe_name("LANGUAGE_SERVER_WINDOWS_ARM64.EXE"));
-        assert!(!is_default_language_server_exe_name("language_server_windows_.exe"));
+        assert!(is_default_language_server_exe_name(
+            "language_server_windows_x64.exe"
+        ));
+        assert!(is_default_language_server_exe_name(
+            "LANGUAGE_SERVER_WINDOWS_ARM64.EXE"
+        ));
+        assert!(!is_default_language_server_exe_name(
+            "language_server_windows_.exe"
+        ));
         assert!(!is_default_language_server_exe_name("antigravity.exe"));
     }
 }

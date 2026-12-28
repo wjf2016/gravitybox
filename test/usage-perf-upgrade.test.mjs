@@ -9,8 +9,8 @@ import { UsageLedger } from '../dist/usage-ledger.js';
 import { UsageStatsManager } from '../dist/usage.js';
 import {
   aggregateLedger,
-  ensureEventIndexSynced,
   invalidateAggregateIndexCache,
+  isEventIndexCurrent,
   ledgerEventPage,
 } from '../dist/usage-aggregate.js';
 import { parseLocalDateRange } from '../dist/usage-speed.js';
@@ -23,6 +23,13 @@ function shaKey(seed) {
 function fmtLocalDay(sec) {
   const d = new Date(sec * 1000);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function localCalendarSec(anchor, dayOffset, hour, minute = 0, second = 0) {
+  return Math.floor(
+    new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() - dayOffset, hour, minute, second, 0).getTime() /
+      1000,
+  );
 }
 
 async function createSandbox(t, prefix = 'gb-usage-perf-') {
@@ -48,16 +55,11 @@ test('Stage1B+2A: customRange 二分切片快路径与全量聚合 100% 数值�
   const ledger = new UsageLedger(dir);
   sandbox.defer(() => ledger.close());
 
-  const now = Math.floor(Date.now() / 1000);
-  const todayMidnight = (() => {
-    const d = new Date(now * 1000);
-    d.setHours(0, 0, 0, 0);
-    return Math.floor(d.getTime() / 1000);
-  })();
+  const anchorNoon = new Date(2026, 5, 15, 12, 0, 0, 0);
+  const now = Math.floor(anchorNoon.getTime() / 1000);
 
   const events = [];
   for (let dayOffset = 0; dayOffset < 45; dayOffset++) {
-    const dayStart = todayMidnight - dayOffset * 86400;
     for (let i = 0; i < 4; i++) {
       const isSsh = i % 2 === 1;
       const isAccB = (dayOffset + i) % 3 === 0;
@@ -76,7 +78,7 @@ test('Stage1B+2A: customRange 二分切片快路径与全量聚合 100% 数值�
         output_tokens: output,
         cached_tokens: cached,
         total_tokens: input + output + cached,
-        timestamp_seconds: dayStart + 3600 * (i + 2) + 123,
+        timestamp_seconds: localCalendarSec(anchorNoon, dayOffset, 6 + i, 2, 3),
         streaming_duration_seconds: 2.0 + i * 0.5,
         ttft_seconds: 0.4,
         account_id: isAccB ? 'acc-b' : 'acc-a',
@@ -99,18 +101,18 @@ test('Stage1B+2A: customRange 二分切片快路径与全量聚合 100% 数值�
   sandbox.defer(() => db.close());
 
   const rev = Number(db.prepare('SELECT MAX(seq) AS n FROM event_revisions').get().n);
-  assert.equal(ensureEventIndexSynced(db, rev), true, 'event_index 应成功构建并同步');
-  const idxCount = Number(db.prepare('SELECT COUNT(*) AS n FROM event_index').get().n);
-  assert.equal(idxCount, events.length, 'event_index 行数必须与活跃事件完全一致');
+  assert.equal(isEventIndexCurrent(db, rev), true, 'v3 单表结构应直接就绪');
+  const idxCount = Number(db.prepare('SELECT COUNT(*) AS n FROM events WHERE is_superseded = 0').get().n);
+  assert.equal(idxCount, events.length, 'events 活跃行数必须与写入事件完全一致');
 
   const accounts = [
     { id: 'acc-a', email: 'a@example.invalid', name: 'A' },
     { id: 'acc-b', email: 'b@example.invalid', name: 'B' },
   ];
   const ranges = [
-    parseLocalDateRange(fmtLocalDay(todayMidnight - 10 * 86400), fmtLocalDay(todayMidnight - 5 * 86400)),
-    parseLocalDateRange(fmtLocalDay(todayMidnight - 2 * 86400), fmtLocalDay(todayMidnight - 2 * 86400)), // 单日
-    parseLocalDateRange(fmtLocalDay(todayMidnight - 40 * 86400), fmtLocalDay(todayMidnight - 20 * 86400)),
+    parseLocalDateRange(fmtLocalDay(localCalendarSec(anchorNoon, 10, 12)), fmtLocalDay(localCalendarSec(anchorNoon, 5, 12))),
+    parseLocalDateRange(fmtLocalDay(localCalendarSec(anchorNoon, 2, 12)), fmtLocalDay(localCalendarSec(anchorNoon, 2, 12))), // 单日
+    parseLocalDateRange(fmtLocalDay(localCalendarSec(anchorNoon, 40, 12)), fmtLocalDay(localCalendarSec(anchorNoon, 20, 12))),
   ];
 
   // 先预热 baseSummaryCache（不传 customRange）
@@ -150,6 +152,7 @@ test('Stage1B+2A: customRange 二分切片快路径与全量聚合 100% 数值�
       limit: 500,
       customRange,
     });
+    assert.ok(pageHigh.rows.length > 0, 'thinking_effort=high 查询结果不得为空');
     assert.ok(pageHigh.rows.every(r => r.thinking_effort === 'high'));
   }
 
@@ -255,7 +258,7 @@ test('Stage1A+1B+2B: largeLedger 归档不重复写库、Worker 重启免重导 
   await mkdir(stateDir, { recursive: true });
   await mkdir(join(geminiDir, 'antigravity', 'conversations'), { recursive: true });
 
-  const now = Math.floor(Date.now() / 1000) - 120;
+  const anchorNoon = new Date(2026, 5, 15, 12, 0, 0, 0);
   const archivedEvent = {
     event_key: shaKey('arch-ev-1'),
     source_id: 'arch-src-1',
@@ -264,7 +267,7 @@ test('Stage1A+1B+2B: largeLedger 归档不重复写库、Worker 重启免重导 
     output_tokens: 100_000,
     cached_tokens: 0,
     total_tokens: 600_000,
-    timestamp_seconds: now - 86400 * 3,
+    timestamp_seconds: localCalendarSec(anchorNoon, 3, 12),
   };
   await writeFile(
     join(stateDir, 'usage-archived-events.json'),
@@ -318,9 +321,9 @@ test('Stage1A+1B+2B: largeLedger 归档不重复写库、Worker 重启免重导 
   mgr.lastLargeLedgerScanAtMs = 0;
   mgr.cachedSummariesByAccount.clear();
 
-  const d1 = fmtLocalDay(now - 86400 * 4);
-  const d2 = fmtLocalDay(now - 86400 * 2);
-  const d3 = fmtLocalDay(now - 86400 * 1);
+  const d1 = fmtLocalDay(localCalendarSec(anchorNoon, 4, 12));
+  const d2 = fmtLocalDay(localCalendarSec(anchorNoon, 2, 12));
+  const d3 = fmtLocalDay(localCalendarSec(anchorNoon, 1, 12));
 
   // 并发查询 3 个不同的自定义日期范围
   const [rA, rB, rC] = await Promise.all([
@@ -356,7 +359,6 @@ test('Stage2B: largeLedger 下 fileCache 瘦身为轻量指纹壳且重启后仍
   await mkdir(convDir, { recursive: true });
 
   // 构造一个最小合法会话 .db（含 1 条有效 gen_metadata）
-  const { ProtobufWriter: W } = await import('./helpers/protobuf-writer.mjs').catch(() => ({ ProtobufWriter: null }));
   const dbPath = join(convDir, 'conv-compact-test.db');
   const now = Math.floor(Date.now() / 1000) - 60;
   const encodeVarint = (n) => {
@@ -524,7 +526,7 @@ test('1.3.1 效率优化: 裁剪 supported_mime_types、IPC 投影瘦身与 CdpH
   try {
     assert.equal(bridge.isPollTimerScheduled(), false, '无活跃分栏时不应挂起后台定时器');
     const mockCdp = { send: async () => ({}) };
-    await bridge.attachToTarget('t1', mockCdp, () => 1, 'GRAVITYBOX-localization-v1', { sourceKind: 'local' });
+    await bridge.attachToTarget('t1', mockCdp, () => 1, 'GRAVITYBOX-hud-v1', { sourceKind: 'local' });
     assert.equal(bridge.isPollTimerScheduled(), false, '仅附着窗口尚无会话分栏时仍不应挂起轮询');
 
     bridge.handleRawBindingPayload('t1', JSON.stringify({
@@ -629,7 +631,6 @@ test('Phase 2 用量与计费降耗契约：loadRawPricingTable 零缓存雪崩�
   assert.ok(fullState.localSourceReceipts['src-cw-1'], '默认 ledgerState 保持返回 localSourceReceipts');
 
   // 3. 验证 Claude cache_write_tokens > 0 锁定后自定义区间聚合精确一致（恢复 SQL 下推）
-  await ledger.backfillEventIndexStep({ batchSize: 1000, timeBudgetMs: 100 });
   const dayStr = fmtLocalDay(nowSec);
   const customRange = parseLocalDateRange(dayStr, dayStr);
   const agg = await ledger.aggregate({
@@ -706,4 +707,426 @@ test('Stage2C: savePersistentFileCache 流式写出紧凑 JSON 且启动加载�
   await new Promise(resolve => setTimeout(resolve, 100));
   const remaining = await readdir(cacheDir);
   assert.equal(remaining.includes('usage-db-cache-antigravity-v3.json.dead-0001.tmp'), false, '0 字节陈旧 tmp 应被清理');
+});
+
+test('Phase 3 洞察与年度报告性能契约：大账本跳过 ledger.aggregate()、_scope_rollup 剥离与 5 分钟水位扫后缓存复用', async t => {
+  const { UsageStatsManager } = await import('../dist/usage.js');
+  const { DEFAULT_API_PRICES } = await import('../dist/pricing.js');
+
+  const sandbox = await createSandbox(t, 'gb-perf-p3-');
+  const stateDir = join(sandbox.dir, 'state');
+  const homeDir = join(sandbox.dir, 'home');
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(join(homeDir, '.gemini', 'antigravity', 'conversations'), { recursive: true });
+
+  const mgr = new UsageStatsManager({
+    stateDir,
+    geminiDir: join(homeDir, '.gemini'),
+    cacheDir: join(sandbox.dir, 'cache'),
+  });
+  sandbox.defer(() => mgr.shutdown(1000));
+  mgr.setKnownAccounts([{ id: 'acc-p3', email: 'dev@example.com', name: 'Dev' }]);
+
+  const nowSec = Math.floor(Date.now() / 1000) - 300;
+  await mgr.ledger.save(
+    [
+      {
+        event_key: shaKey('p3-ins-ev-1'),
+        source_id: 'src-p3-1',
+        db_file: 'conv-p3-1.db',
+        trajectory_id: 'traj-p3-1',
+        model: 'claude-sonnet-4-6',
+        account_id: 'acc-p3',
+        account_email: 'dev@example.com',
+        account_confidence: 'observed',
+        environment_kind: 'local',
+        environment_id: 'local',
+        timestamp_seconds: nowSec,
+        input_tokens: 10_000,
+        output_tokens: 2_000,
+        cached_tokens: 30_000,
+        cache_write_tokens: 5_000,
+        total_tokens: 47_000,
+      },
+      {
+        event_key: shaKey('p3-ins-ev-2'),
+        source_id: 'src-p3-2',
+        db_file: 'conv-p3-2.db',
+        trajectory_id: 'traj-p3-2',
+        model: 'gemini-3-pro',
+        account_id: 'acc-p3',
+        account_email: 'dev@example.com',
+        account_confidence: 'observed',
+        environment_kind: 'ssh',
+        environment_id: 'ssh:prod-box',
+        environment_label: 'prod-box',
+        timestamp_seconds: nowSec + 60,
+        input_tokens: 8_000,
+        output_tokens: 1_500,
+        cached_tokens: 12_000,
+        cache_write_tokens: 0,
+        total_tokens: 21_500,
+      },
+    ],
+    { billingPrices: DEFAULT_API_PRICES },
+  );
+
+  // 模拟大账本模式，并监控 ledger.aggregate 与 queryInsights/queryAnnualReport 调用次数
+  await mgr.loadUsageLedger();
+  mgr.largeLedger = true;
+  mgr.largeLedgerBaselinePresent = true;
+
+  let aggregateCalls = 0;
+  let queryInsightsCalls = 0;
+  let queryAnnualCalls = 0;
+  const origAgg = mgr.ledger.aggregate.bind(mgr.ledger);
+  const origIns = mgr.ledger.queryInsights.bind(mgr.ledger);
+  const origAnn = mgr.ledger.queryAnnualReport.bind(mgr.ledger);
+  mgr.ledger.aggregate = async (...args) => {
+    aggregateCalls += 1;
+    return origAgg(...args);
+  };
+  mgr.ledger.queryInsights = async (...args) => {
+    queryInsightsCalls += 1;
+    return origIns(...args);
+  };
+  mgr.ledger.queryAnnualReport = async (...args) => {
+    queryAnnualCalls += 1;
+    return origAnn(...args);
+  };
+
+  // 1) 强制刷新与常规查询大账本洞察和年度报告均不得调用 ledger.aggregate()
+  const ins1 = await mgr.getInsightsSummary({ range: '90d', locale: 'en', force: true });
+  const ann1 = await mgr.getAnnualReport({ year: 'all_time', locale: 'en', force: true });
+  assert.equal(aggregateCalls, 0, '大账本洞察与年度强制刷新不得白跑 ledger.aggregate()');
+  assert.equal('_scope_rollup' in ins1, false, '公开洞察报告必须剥离内部 _scope_rollup');
+  assert.equal('_scope_rollup' in ann1, false, '公开年度报告必须剥离内部 _scope_rollup');
+  assert.ok(ins1.available_accounts?.some(a => a.id === 'acc-p3' && a.request_count === 2), '应从 _scope_rollup 精确构建 available_accounts');
+  assert.ok(ins1.available_environments?.some(e => e.id === 'ssh:prod-box' && e.request_count === 1), '应从 _scope_rollup 精确构建 SSH available_environments');
+  assert.ok(ann1.available_accounts?.some(a => a.id === 'acc-p3' && a.request_count === 2));
+
+  // 2) 非强制预热写入 5 分钟水位化缓存后，即使超过 30s 本地扫盘窗口且无新事件，扫后复核应直接命中缓存（0 次额外 Worker SQLite 查询）
+  const insCached1 = await mgr.getInsightsSummary({ range: '90d', locale: 'en', force: false });
+  const annCached1 = await mgr.getAnnualReport({ year: 'all_time', locale: 'en', force: false });
+  assert.equal(insCached1.meta.total_requests, 2);
+  assert.equal(annCached1.totals.total_requests, 2);
+  const insCallsAfterWarm = queryInsightsCalls;
+  const annCallsAfterWarm = queryAnnualCalls;
+
+  // 模拟静置 45 秒（超过 30s 扫盘窗口，但仍在 5 分钟水位化缓存 TTL 内）
+  mgr.lastLargeLedgerScanAtMs = Date.now() - 45_000;
+  for (const entry of mgr.insightsReportCache.values()) {
+    entry.cachedWallMs -= 45_000;
+  }
+  for (const entry of mgr.annualReportCache.values()) {
+    entry.cachedWallMs -= 45_000;
+  }
+  const insReused = await mgr.getInsightsSummary({ range: '90d', locale: 'en', force: false });
+  const annReused = await mgr.getAnnualReport({ year: 'all_time', locale: 'en', force: false });
+  assert.equal(aggregateCalls, 0, '扫后复用阶段同样不得触发 ledger.aggregate()');
+  assert.equal(queryInsightsCalls, insCallsAfterWarm, '账本水位未变时应直接命中 5 分钟水位化洞察缓存');
+  assert.equal(queryAnnualCalls, annCallsAfterWarm, '账本水位未变时应直接命中 5 分钟水位化年度缓存');
+  assert.equal(insReused.meta.total_requests, 2);
+  assert.equal(annReused.totals.total_requests, 2);
+});
+
+test('T3: computeSummaryDiskFingerprint detects equal-size same-mtime SQLite/WAL overwrites via content sampling', async t => {
+  const { utimes } = await import('node:fs/promises');
+  const { computeSummaryDiskFingerprint } = await import('../dist/usage/summary-disk-fingerprint.js');
+  const sandbox = await createSandbox(t, 'gb-t3-fp-');
+  const ledgerPath = join(sandbox.dir, 'usage-ledger-v2.sqlite');
+  const walPath = `${ledgerPath}-wal`;
+  const archivedPath = join(sandbox.dir, 'usage-archived-events.json');
+  const rateLocksPath = join(sandbox.dir, 'usage-rate-locks.json');
+
+  // Simulate two equal-size writes inside the same Windows 15.625ms NTFS mtime tick
+  const buf1 = Buffer.alloc(256, 0x11);
+  buf1.writeUInt32BE(1, 24); // SQLite file_change_counter = 1
+  const buf2 = Buffer.alloc(256, 0x11);
+  buf2.writeUInt32BE(2, 24); // SQLite file_change_counter = 2
+  const fixedTime = new Date('2026-06-15T12:00:00.000Z');
+  await writeFile(ledgerPath, buf1);
+  await utimes(ledgerPath, fixedTime, fixedTime);
+  await writeFile(walPath, Buffer.alloc(128, 0xaa));
+  await utimes(walPath, fixedTime, fixedTime);
+
+  const mockHost = {
+    ledger: { path: ledgerPath },
+    archivedEventsPath: archivedPath,
+    rateLocksPath,
+    calendarKey: () => '2026-06-15',
+    remoteSyncRevision: 0,
+    getPricingRevision: () => '1',
+    rateLocksRevision: 0,
+    onlineRemoteEnvSig: '',
+    discoveryErrors: [],
+    archivedUnavailable: false,
+    knownAccounts: [],
+    discoveredStats: new Map(),
+  };
+
+  const fp1 = await computeSummaryDiskFingerprint(mockHost, [], 1);
+  await writeFile(ledgerPath, buf2);
+  await utimes(ledgerPath, fixedTime, fixedTime);
+  const fp2 = await computeSummaryDiskFingerprint(mockHost, [], 1);
+  assert.notEqual(fp1, fp2, 'SQLite header change_counter mutation with identical size & mtime must invalidate fingerprint');
+
+  // Equal-size same-mtime WAL tail mutation must also invalidate fingerprint
+  const wal2 = Buffer.alloc(128, 0xaa);
+  wal2[120] = 0xbb;
+  await writeFile(walPath, wal2);
+  await utimes(walPath, fixedTime, fixedTime);
+  const fp3 = await computeSummaryDiskFingerprint(mockHost, [], 1);
+  assert.notEqual(fp2, fp3, 'WAL frame tail mutation with identical size & mtime must invalidate fingerprint');
+});
+
+test('PR9 (P2/P3/P4/P6/P10): 标准 4/5 周期 SQL 下推逐字段对账、会话元组预筛选/匿名回退及原子 seq 写入', async t => {
+  const sandbox = await createSandbox(t, 'gb-perf-pr9-');
+  const dir = sandbox.dir;
+  const ledger = new UsageLedger(dir);
+  sandbox.defer(() => ledger.close());
+
+  const anchorNoon = new Date(2026, 6, 15, 12, 0, 0, 0);
+  const now = Math.floor(anchorNoon.getTime() / 1000);
+  const prevYearSec = Math.floor(new Date(anchorNoon.getFullYear() - 1, 5, 15, 10, 30, 0, 0).getTime() / 1000);
+
+  const prices = {
+    'gemini-4-neon': { model: 'gemini-4-neon', input: 2, output: 12, cached: 0.2, cacheWrite: 2.5 },
+    'claude-sonnet-4-6': { model: 'claude-sonnet-4-6', input: 3, output: 15, cached: 0.3, cacheWrite: 3.75 },
+  };
+  const convUuidA = '11111111-2222-4333-8444-555555555555';
+  const convUuidB = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const events = [
+    // 今日本地带 cache_write
+    {
+      event_key: shaKey('pr9-today-local'),
+      source_id: 'src-pr9-1',
+      generation_index: 0,
+      db_file: `${convUuidA}.db`,
+      trajectory_id: 'traj-pr9-a',
+      model: 'gemini-4-neon',
+      thinking_effort: 'high',
+      input_tokens: 2000,
+      output_tokens: 600,
+      cached_tokens: 400,
+      cache_write_tokens: 300,
+      total_tokens: 3300,
+      timestamp_seconds: localCalendarSec(anchorNoon, 0, 8, 2, 0),
+      streaming_duration_seconds: 3.0,
+      account_id: 'acc-a',
+      account_email: 'a@example.invalid',
+      account_confidence: 'observed',
+      environment_kind: 'local',
+      environment_id: 'local',
+    },
+    // 3 天前 SSH 同会话不同账号
+    {
+      event_key: shaKey('pr9-3d-ssh'),
+      source_id: 'src-pr9-2',
+      generation_index: 1,
+      db_file: `${convUuidB}.db`,
+      trajectory_id: 'traj-pr9-b',
+      model: 'claude-sonnet-4-6',
+      thinking_effort: 'low',
+      input_tokens: 1500,
+      output_tokens: 500,
+      cached_tokens: 200,
+      cache_write_tokens: 0,
+      total_tokens: 2200,
+      timestamp_seconds: localCalendarSec(anchorNoon, 3, 8, 0, 0),
+      streaming_duration_seconds: 2.5,
+      account_id: 'acc-b',
+      account_email: 'b@example.invalid',
+      account_confidence: 'observed',
+      environment_kind: 'ssh',
+      environment_id: 'ssh:gpu-pr9',
+      environment_label: 'gpu-pr9',
+    },
+    // 跨年历史（用于验证整数年份分段与去年摘要）
+    {
+      event_key: shaKey('pr9-prev-year'),
+      source_id: 'src-pr9-3',
+      generation_index: 0,
+      db_file: `${convUuidA}.db`,
+      trajectory_id: 'traj-pr9-a',
+      model: 'gemini-4-neon',
+      input_tokens: 4000,
+      output_tokens: 1000,
+      cached_tokens: 1000,
+      total_tokens: 6000,
+      timestamp_seconds: prevYearSec,
+      streaming_duration_seconds: 4.0,
+      account_id: 'acc-a',
+      account_email: 'a@example.invalid',
+      account_confidence: 'observed',
+      environment_kind: 'local',
+      environment_id: 'local',
+    },
+    // 未知时间戳 + 未归属账号
+    {
+      event_key: shaKey('pr9-unknown-ts'),
+      source_id: 'src-pr9-4',
+      generation_index: 0,
+      db_file: `${convUuidB}.db`,
+      model: 'gemini-4-neon',
+      input_tokens: 500,
+      output_tokens: 100,
+      cached_tokens: 0,
+      total_tokens: 600,
+      timestamp_seconds: 0,
+      environment_kind: 'local',
+      environment_id: 'local',
+    },
+  ];
+  await ledger.save(events, { billingPrices: prices });
+
+  // P10: 验证单条原子 upsert 直接写入 created_seq/updated_seq，且二次更新保留 created_seq 并推进 updated_seq
+  const dbCheck = new DatabaseSync(ledger.path);
+  sandbox.defer(() => dbCheck.close());
+  const firstRowSeq = dbCheck.prepare('SELECT created_seq, updated_seq FROM events WHERE event_key=?').get(events[0].event_key);
+  assert.ok(Number(firstRowSeq.created_seq) > 0, '初次保存应直接写入正 created_seq');
+  assert.equal(firstRowSeq.created_seq, firstRowSeq.updated_seq);
+  await ledger.save([{ ...events[0], output_tokens: 650, total_tokens: 3350, source_observed_at: Date.now() }], { billingPrices: prices });
+  const updatedRowSeq = dbCheck.prepare('SELECT created_seq, updated_seq FROM events WHERE event_key=?').get(events[0].event_key);
+  assert.equal(updatedRowSeq.created_seq, firstRowSeq.created_seq, '更新事件时 created_seq 不可漂移');
+  assert.ok(Number(updatedRowSeq.updated_seq) > Number(firstRowSeq.updated_seq), '更新事件时 updated_seq 必须推进');
+
+  const accounts = [
+    { id: 'acc-a', email: 'a@example.invalid', name: 'A' },
+    { id: 'acc-b', email: 'b@example.invalid', name: 'B' },
+  ];
+  const exactCustom = {
+    startDate: fmtLocalDay(localCalendarSec(anchorNoon, 4, 12)),
+    endDate: fmtLocalDay(localCalendarSec(anchorNoon, 0, 12)),
+    startSec: localCalendarSec(anchorNoon, 3, 7, 0, 0),
+    endExclusiveSec: localCalendarSec(anchorNoon, 0, 9, 0, 0),
+    isSingleDay: false,
+    dayCount: 4,
+    isExactTimestamp: true,
+    useHourly: false,
+  };
+
+  // 先跑一次全量（强制删除 rates_reconciled_rev -> 走 JS 流式基准并重新写出 rates_reconciled_rev）
+  const comparePushdownVsBaseline = (scopeOpts) => {
+    dbCheck.prepare("DELETE FROM ledger_meta WHERE key='rates_reconciled_rev'").run();
+    invalidateAggregateIndexCache();
+    const baseline = aggregateLedger(dbCheck, { prices, accounts, now, ...scopeOpts });
+    // 确保 rates_reconciled_rev 已就绪（非 all/all 作用域由先前的 all/all 写好）
+    if (scopeOpts.accountId !== 'all' || scopeOpts.environmentId !== 'all') {
+      const rev = Number(dbCheck.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get().n);
+      const rateRev = Number(dbCheck.prepare('SELECT COALESCE(MAX(version),0) AS n FROM rate_changes').get().n);
+      dbCheck.prepare("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('rates_reconciled_rev',?)").run(`${rev}:${rateRev}`);
+    }
+    invalidateAggregateIndexCache();
+    const pushed = aggregateLedger(dbCheck, { prices, accounts, now, ...scopeOpts });
+
+    assert.deepEqual(pushed.today, baseline.today);
+    assert.deepEqual(pushed.last_7_days, baseline.last_7_days);
+    assert.deepEqual(pushed.last_30_days, baseline.last_30_days);
+    assert.deepEqual(pushed.all_time, baseline.all_time);
+    assert.deepEqual(pushed.custom, baseline.custom);
+    assert.deepEqual(pushed.daily_trends, baseline.daily_trends);
+    assert.deepEqual(pushed.today_hourly, baseline.today_hourly);
+    assert.deepEqual(pushed.custom_daily_trends, baseline.custom_daily_trends);
+    assert.deepEqual(pushed.available_accounts, baseline.available_accounts);
+    assert.deepEqual(pushed.available_environments, baseline.available_environments);
+    assert.equal(pushed.unknown_time_records, baseline.unknown_time_records);
+    assert.equal(pushed.unknown_time_tokens, baseline.unknown_time_tokens);
+    assert.equal(pushed.unattributed_requests, baseline.unattributed_requests);
+    assert.equal(pushed.unattributed_tokens, baseline.unattributed_tokens);
+    assert.equal(pushed.snapshot_id, baseline.snapshot_id);
+    return pushed;
+  };
+
+  const pushedAll = comparePushdownVsBaseline({ accountId: 'all', environmentId: 'all' });
+  comparePushdownVsBaseline({ accountId: 'all', environmentId: 'all', customRange: exactCustom });
+  comparePushdownVsBaseline({ accountId: 'acc-a', environmentId: 'local' });
+  comparePushdownVsBaseline({ accountId: 'acc-b', environmentId: 'ssh:gpu-pr9' });
+  comparePushdownVsBaseline({ accountId: 'unattributed', environmentId: 'all' });
+
+  // P4: 验证会话元组预筛选（无匿名行）与 token_usage_archive.db 匿名回退路径结果精确一致
+  const convIdA = (await import('../dist/usage/conversation-id.js')).derivePublicConversationId({
+    env_kind: 'local',
+    env_id: 'local',
+    db_file: `${convUuidA}.db`,
+    trajectory_id: 'traj-pr9-a',
+  });
+  const drillFast = ledgerEventPage(dbCheck, {
+    snapshot: pushedAll.ledger_snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 1,
+    conversationId: convIdA,
+  });
+  assert.equal(drillFast.total, 2);
+  assert.equal(drillFast.rows.length, 1);
+  assert.equal(drillFast.has_more, true);
+  assert.ok(drillFast.next_cursor);
+  const drillPage2 = ledgerEventPage(dbCheck, {
+    snapshot: pushedAll.ledger_snapshot,
+    period: 'all',
+    query: '',
+    offset: 1,
+    limit: 5,
+    cursor: drillFast.next_cursor,
+    conversationId: convIdA,
+  });
+  assert.equal(drillPage2.rows.length, 1);
+  assert.equal(drillPage2.has_more, false);
+
+  // 追加一条 token_usage_archive.db 匿名行后，验证匿名下钻仍精准命中且不误匹配
+  const anonEv = {
+    event_key: shaKey('pr9-anon-archive'),
+    db_file: 'token_usage_archive.db',
+    model: 'gemini-4-neon',
+    input_tokens: 100,
+    output_tokens: 50,
+    cached_tokens: 0,
+    total_tokens: 150,
+    timestamp_seconds: localCalendarSec(anchorNoon, 0, 6, 30, 0),
+    environment_kind: 'local',
+    environment_id: 'local',
+  };
+  await ledger.save([anonEv], { billingPrices: prices });
+  const afterAnonAgg = aggregateLedger(dbCheck, { prices, accounts, now, accountId: 'all', environmentId: 'all' });
+  const anonConvId = (await import('../dist/usage/conversation-id.js')).derivePublicConversationId(anonEv);
+  const drillAnon = ledgerEventPage(dbCheck, {
+    snapshot: afterAnonAgg.ledger_snapshot,
+    period: 'all',
+    query: '',
+    offset: 0,
+    limit: 10,
+    conversationId: anonConvId,
+  });
+  assert.equal(drillAnon.total, 1);
+  assert.equal(drillAnon.rows[0].total_tokens, 150);
+
+  // P2/P6: 验证跨年洞察（含去年 >=5 条跨日请求触发 YoY）与去年摘要预加载准确
+  const prevYearBatch = Array.from({ length: 4 }, (_, idx) => ({
+    event_key: shaKey(`pr9-prev-year-extra-${idx}`),
+    source_id: `src-pr9-prev-${idx}`,
+    generation_index: idx,
+    db_file: `${convUuidA}.db`,
+    trajectory_id: 'traj-pr9-a',
+    model: 'gemini-4-neon',
+    input_tokens: 1000,
+    output_tokens: 200,
+    cached_tokens: 100,
+    total_tokens: 1300,
+    timestamp_seconds: Math.floor(
+      new Date(anchorNoon.getFullYear() - 1, 5, 15 + (idx === 0 ? 1 : 0), 10, 30 + idx, 0, 0).getTime() / 1000,
+    ),
+    streaming_duration_seconds: 1.5,
+    account_id: 'acc-a',
+    account_email: 'a@example.invalid',
+    account_confidence: 'observed',
+    environment_kind: 'local',
+    environment_id: 'local',
+  }));
+  await ledger.save(prevYearBatch, { billingPrices: prices });
+  const annual = await ledger.queryAnnualReport({ year: new Date(now * 1000).getFullYear(), locale: 'en', nowMs: now * 1000 });
+  assert.ok(annual.available_years.includes(new Date(now * 1000).getFullYear() - 1));
+  assert.equal(annual.yoy_comparison?.prev_total_requests, 5);
+  assert.equal(annual.yoy_comparison?.prev_active_days, 2);
 });

@@ -1,23 +1,22 @@
-use std::ffi::{OsStr, c_void};
+use std::ffi::{c_void, OsStr};
 use std::io::{self, Read};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-    IsValidSid, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
-    TokenOwner, TokenUser,
+    EqualSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    TokenIntegrityLevel, TokenOwner, TokenUser, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, OpenProcessToken};
 
 use crate::error::HelperError;
 
-/// Maximum bytes accepted on stdin (1 MiB) to guard against unbounded allocation.
-pub const MAX_STDIN_BYTES: usize = 1024 * 1024;
+/// Maximum bytes accepted on stdin (4 MiB + framing headroom) matching backend IPC frame limit.
+pub const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024 + 65_536;
 
 /// Maximum bytes allocated for a `TOKEN_USER` query (64 KiB).
 const MAX_TOKEN_USER_BYTES: usize = 64 * 1024;
@@ -38,9 +37,8 @@ impl TokenUserBuffer {
         let token = OwnedHandle::new(token_raw).ok_or(0u32)?;
 
         let mut needed: u32 = 0;
-        let probe_ok = unsafe {
-            GetTokenInformation(token.as_raw(), TokenUser, ptr::null_mut(), 0, &mut needed)
-        };
+        let probe_ok =
+            unsafe { GetTokenInformation(token.as_raw(), TokenUser, ptr::null_mut(), 0, &mut needed) };
         if probe_ok != 0 {
             return Err(0);
         }
@@ -109,6 +107,12 @@ impl TokenUserBuffer {
         }
         Some(sid)
     }
+
+    pub fn sid_bytes(&self) -> Option<&[u8]> {
+        let sid = self.sid_ptr()?;
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        Some(unsafe { std::slice::from_raw_parts(sid as *const u8, sid_len) })
+    }
 }
 
 /// Pointer-aligned owned buffer holding a `TOKEN_OWNER` structure returned by `GetTokenInformation`.
@@ -129,9 +133,8 @@ impl TokenOwnerBuffer {
         let token = OwnedHandle::new(token_raw).ok_or(0u32)?;
 
         let mut needed: u32 = 0;
-        let probe_ok = unsafe {
-            GetTokenInformation(token.as_raw(), TokenOwner, ptr::null_mut(), 0, &mut needed)
-        };
+        let probe_ok =
+            unsafe { GetTokenInformation(token.as_raw(), TokenOwner, ptr::null_mut(), 0, &mut needed) };
         if probe_ok != 0 {
             return Err(0);
         }
@@ -198,6 +201,12 @@ impl TokenOwnerBuffer {
             return None;
         }
         Some(sid)
+    }
+
+    pub fn sid_bytes(&self) -> Option<&[u8]> {
+        let sid = self.sid_ptr()?;
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        Some(unsafe { std::slice::from_raw_parts(sid as *const u8, sid_len) })
     }
 }
 
@@ -278,32 +287,25 @@ pub fn process_integrity_rid(process_handle: HANDLE) -> Option<u32> {
     Some(unsafe { *rid_ptr })
 }
 
-/// Check that `process_handle` runs at an integrity level >= the current process (blocks Low-IL / AppContainer pipe squatters).
-pub fn process_has_compatible_integrity(process_handle: HANDLE) -> bool {
-    let Some(self_rid) = process_integrity_rid(unsafe { GetCurrentProcess() }) else {
-        return false;
-    };
-    let Some(proc_rid) = process_integrity_rid(process_handle) else {
-        return false;
-    };
-    proc_rid >= self_rid
-}
-
 /// Query a process's Win32 creation timestamp (`FILETIME` packed as `u64`) to guard against PID-reuse races.
 pub fn query_process_creation_time(process_handle: HANDLE) -> Option<u64> {
-    let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let ok = unsafe {
-        GetProcessTimes(
-            process_handle,
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
     };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let ok = unsafe { GetProcessTimes(process_handle, &mut creation, &mut exit, &mut kernel, &mut user) };
     if ok == 0 {
         return None;
     }
@@ -424,7 +426,9 @@ pub fn read_stdin_bounded() -> Result<Vec<u8>, HelperError> {
     }
     if total > MAX_STDIN_BYTES {
         zeroize_bytes(&mut buf);
-        return Err(HelperError::invalid_input("stdin payload exceeds 1 MiB limit"));
+        return Err(HelperError::invalid_input(format!(
+            "stdin payload exceeds 4 MiB + 64 KiB ({MAX_STDIN_BYTES} bytes) limit"
+        )));
     }
     zeroize_bytes(&mut buf[total..]);
     buf.truncate(total);
@@ -450,10 +454,7 @@ pub fn normalize_win_path(raw: &str) -> String {
     let mut prev_sep = false;
     for (idx, ch) in s.chars().enumerate() {
         if ch == '\\' {
-            if is_unc && idx < 2 {
-                collapsed.push('\\');
-                prev_sep = true;
-            } else if !prev_sep {
+            if (is_unc && idx < 2) || !prev_sep {
                 collapsed.push('\\');
                 prev_sep = true;
             }
@@ -490,8 +491,7 @@ pub fn path_matches_prefix(exe_path: &str, prefix: &str) -> bool {
     if norm_prefix.ends_with('\\') {
         norm_exe.starts_with(&norm_prefix)
     } else {
-        norm_exe.starts_with(&norm_prefix)
-            && norm_exe.as_bytes().get(norm_prefix.len()) == Some(&b'\\')
+        norm_exe.starts_with(&norm_prefix) && norm_exe.as_bytes().get(norm_prefix.len()) == Some(&b'\\')
     }
 }
 

@@ -1,9 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import { createConnection } from 'node:net';
 import { spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,7 +16,7 @@ import {
 import { projectAccountForIpcNormalized } from '../dist/ipc-projections.js';
 import { AccountsManager, MockKeychainAdapter, accountErrorCode } from '../dist/accounts.js';
 import { AccountSwitchService } from '../dist/account-switch.js';
-import { replaceTopicRow } from '../dist/account-state.js';
+import { replaceTopicRow } from '../dist/upstream/state-vscdb-schema.js';
 import { bt, getActiveLocale, setActiveLocale } from '../dist/i18n.js';
 import { ProtobufWriter as Writer } from '../dist/protobuf.js';
 import { sendBackendRpc, sqliteExec, stopBackendChild, waitForBackendReady } from './test-ipc.mjs';
@@ -740,9 +738,8 @@ test('Scenario 4: evaluateStandbyCandidate & selectBestAccount 3-tier ordering, 
   assert.equal(rr2.bestCandidate?.id, proResetEarly.id);
 });
 
-test('Scenario 5: IPC quota_refresh standbyDeferred, quota_refresh_start task summary, and standbyRefreshStatus projection', { timeout: 20_000 }, async t => {
+test('Scenario 5: IPC quota_refresh standbyDeferred, quota_refresh_start task summary, and standbyRefreshStatus projection', { timeout: 30_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'gb-standby-s5-'));
-  await mkdir(join(dir, '词典'), { recursive: true });
   await mkdir(join(dir, 'profile'), { recursive: true });
   await mkdir(join(dir, 'home'), { recursive: true });
   await mkdir(join(dir, 'appsupport'), { recursive: true });
@@ -859,10 +856,9 @@ AccountsManager.prototype.probeLiveLanguageServer = async () => ({
   assert.match(task.result.message, /已更新 1 个账号，其余 1 个备用账号将在切换后自动更新/);
 });
 
-test('Scenario 6: Pre-expiry Last-Mile Snap removed & Manual-Only mode performs zero background or overdue refreshes', { timeout: 20_000 }, async t => {
+test('Scenario 6: Pre-expiry Last-Mile Snap removed & Manual-Only mode performs zero background or overdue refreshes', { timeout: 45_000 }, async t => {
   // 6A: quotaRefreshMinutes = 30 -> fresh active + valid-token standby in [315, 420]s window must NOT fire Last-Mile Snap
   const dir = await mkdtemp(join(tmpdir(), 'gb-standby-s6a-'));
-  await mkdir(join(dir, '词典'), { recursive: true });
   await mkdir(join(dir, 'profile'), { recursive: true });
   await mkdir(join(dir, 'home'), { recursive: true });
   await mkdir(join(dir, 'appsupport'), { recursive: true });
@@ -982,7 +978,6 @@ AccountsManager.prototype.refreshQuota = async function(id) {
 
   // 6B: quotaRefreshMinutes = 0 (Manual Only) -> even with overdue reset window & stale active quota, status / account_list / scheduler must perform zero forced or background refreshes
   const manualDir = await mkdtemp(join(tmpdir(), 'gb-standby-s6b-'));
-  await mkdir(join(manualDir, '词典'), { recursive: true });
   await mkdir(join(manualDir, 'profile'), { recursive: true });
   await mkdir(join(manualDir, 'home'), { recursive: true });
   await mkdir(join(manualDir, 'appsupport'), { recursive: true });

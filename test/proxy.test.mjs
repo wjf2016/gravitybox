@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
@@ -9,14 +10,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import ts from 'typescript';
+import * as proxyBarrel from '../dist/proxy.js';
 import {
   clearSystemProxyCache,
+  containsRedactedProxyCredentials,
   createProxyFetch,
   fetchWithProxy,
   getRuntimeProxyConfig,
   loadProxyConfigFromStateDir,
   normalizeManualProxyUrl,
   parseScutilProxyOutput,
+  proxyUrlHasCredentials,
+  readMacProxyAuthFromKeychain,
   readSystemProxySnapshot,
   redactProxyUrl,
   resolveEffectiveProxy,
@@ -24,6 +30,7 @@ import {
   setRuntimeProxyConfig,
   shouldBypassProxy,
 } from '../dist/proxy.js';
+import { safeDecodeComponent, unbracketHost } from '../dist/proxy/url.js';
 import { sanitizeError } from '../dist/files.js';
 import { getActiveLocale, setActiveLocale } from '../dist/i18n.js';
 import { resolveOpensslBin, sendBackendRpc, stopBackendChild } from './test-ipc.mjs';
@@ -171,6 +178,13 @@ test('normalizeManualProxyUrl validates and normalizes valid inputs and rejects 
     'ftp://proxy.example.test:21',
     'javascript:alert(1)',
     'javascript:1234',
+    'data:1234',
+    'ws:127.0.0.1:8080',
+    'blob:1234',
+    'socks5h:127.0.0.1:1080',
+    'http:127.0.0.1:7890',
+    'https:8443',
+    'http://127.0.0.1:7890\u0000',
     'file:///etc/passwd',
     'http://:7890',
     'http://127.0.0.1',
@@ -227,9 +241,9 @@ test('resolveEffectiveProxy, loadProxyConfigFromStateDir, and resolveOutboundFet
   const prev = getRuntimeProxyConfig();
   const tempDir = await mkdtemp(join(tmpdir(), 'gb-proxy-cfg-'));
   try {
-    // Missing config.json -> off
+    // Missing config.json -> off (resolveOutboundFetch still wraps globalThis.fetch for redirect/SSRF/size guards)
     assert.deepEqual(loadProxyConfigFromStateDir(tempDir), { mode: 'off', manualUrl: '' });
-    assert.equal(resolveOutboundFetch(globalThis.fetch), globalThis.fetch);
+    assert.equal(resolveOutboundFetch(globalThis.fetch), fetchWithProxy);
 
     // Valid config.json -> manual normalized
     await writeFile(
@@ -585,7 +599,6 @@ test('HTTP CONNECT tunneling routes HTTPS requests through local proxy server wi
 
 test('main.ts IPC loads proxy config from config.json and handles proxy_get / proxy_set', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'gb-proxy-ipc-'));
-  await mkdir(join(directory, '词典'), { recursive: true });
   await writeFile(
     join(directory, 'config.json'),
     JSON.stringify({
@@ -613,7 +626,7 @@ test('main.ts IPC loads proxy config from config.json and handles proxy_get / pr
       '--app-support-dir', directory,
       '--gemini-dir', join(directory, 'gemini'),
     ],
-    { stdio: ['ignore', 'ignore', 'pipe'], env }
+    { stdio: 'ignore', env }
   );
   const closed = new Promise(resolve => child.once('close', resolve));
 
@@ -1015,6 +1028,127 @@ test('redactProxyUrl preserves credential-free URLs and redacts embedded credent
     redactProxyUrl('example.test:8080?token=secret'),
     'example.test:8080'
   );
+  // 密码同时包含未编码 @ 与 /?# 时仍需完整脱敏，不得泄露密码片段作为主机名
+  assert.equal(
+    redactProxyUrl('http://user:p@ss/123@127.0.0.1:7890'),
+    'http://user:[REDACTED]@127.0.0.1:7890'
+  );
+  assert.equal(
+    redactProxyUrl('http://user:p@ss?foo=bar@127.0.0.1:7890/p?q=1'),
+    'http://user:[REDACTED]@127.0.0.1:7890'
+  );
+  assert.equal(
+    redactProxyUrl('http://user:pa/ss@example.test'),
+    'http://user:[REDACTED]@example.test'
+  );
+  // Portless proxy/PAC URLs with token-only slash/query/hash or numeric password prefix must redact & detect
+  for (const [raw, expected] of [
+    ['http://secret/token@example.invalid/proxy.pac', 'http://[REDACTED]@example.invalid'],
+    ['http://secret?foo=bar@example.invalid', 'http://[REDACTED]@example.invalid'],
+    ['http://secret#frag@example.invalid', 'http://[REDACTED]@example.invalid'],
+    ['http://user:1234/secret@example.invalid', 'http://user:[REDACTED]@example.invalid'],
+    ['http://user:1234?secret@example.invalid', 'http://user:[REDACTED]@example.invalid'],
+    ['http://user:1234#secret@example.invalid', 'http://user:[REDACTED]@example.invalid'],
+    ['http://user:1234/secret@[::1]', 'http://user:[REDACTED]@[::1]'],
+    ['http://proxy.example.test/proxy.pac?email=a@example.test', 'http://proxy.example.test'],
+    ['http://alice:p/ss@', 'http://[REDACTED]'],
+  ]) {
+    assert.equal(redactProxyUrl(raw), expected, `redactProxyUrl mismatch for ${raw}`);
+  }
+  assert.equal(proxyUrlHasCredentials('http://secret/token@example.invalid/proxy.pac'), true);
+  assert.equal(proxyUrlHasCredentials('http://user:1234/secret@example.invalid'), true);
+  assert.equal(proxyUrlHasCredentials('http://proxy.example.test/proxy.pac?email=a@example.test'), false);
+  assert.equal(
+    containsRedactedProxyCredentials('http://user:[REDACTED]/123@127.0.0.1:7890'),
+    true
+  );
+});
+
+test('Windows proxy-url & proxy-helpers redact passwords containing unencoded /, ?, #, and @ consistently with core', async () => {
+  const loadWinTs = async (relPath, rewriteImports = (code) => code) => {
+    const raw = await readFile(join(root, relPath), 'utf8');
+    const transpiled = ts.transpileModule(raw, {
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText;
+    const rewritten = rewriteImports(transpiled);
+    return import(`data:text/javascript;base64,${Buffer.from(rewritten, 'utf8').toString('base64')}`);
+  };
+
+  const proxyUrlSource = await readFile(join(root, 'windows/app/src/lib/proxy-url.ts'), 'utf8');
+  const proxyUrlJs = ts.transpileModule(proxyUrlSource, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const proxyUrlDataUrl = `data:text/javascript;base64,${Buffer.from(proxyUrlJs, 'utf8').toString('base64')}`;
+
+  const winProxyUrl = await import(proxyUrlDataUrl);
+  const winHelpers = await loadWinTs('windows/app/src/pages/settings/proxy-helpers.ts', (code) =>
+    code.replace(/from ['"]\.\.\/\.\.\/lib\/proxy-url['"]/g, `from '${proxyUrlDataUrl}'`),
+  );
+
+  // Confirm ssh.ts re-exports redactProxyUrl from ./proxy-url
+  const sshSource = await readFile(join(root, 'windows/app/src/lib/ssh.ts'), 'utf8');
+  assert.match(sshSource, /export\s*\{\s*redactProxyUrl\s*\}\s*from\s*['"]\.\/proxy-url['"]/);
+
+  const { redactProxyUrl: winRedact } = winProxyUrl;
+  assert.equal(winRedact(null), '');
+  assert.equal(winRedact(undefined), '');
+  assert.equal(winRedact(''), '');
+  assert.equal(winRedact('http://127.0.0.1:7890'), 'http://127.0.0.1:7890');
+  assert.equal(winRedact('http://user:pass@127.0.0.1:7890'), 'http://***@127.0.0.1:7890');
+  assert.equal(winRedact('http://user:pa/ss@127.0.0.1:7890'), 'http://***@127.0.0.1:7890');
+  assert.equal(winRedact('http://user:pa?ss@127.0.0.1:7890'), 'http://***@127.0.0.1:7890');
+  assert.equal(winRedact('http://user:pa#ss@127.0.0.1:7890'), 'http://***@127.0.0.1:7890');
+  assert.equal(winRedact('http://user:p@ss/123@127.0.0.1:7890'), 'http://***@127.0.0.1:7890');
+  assert.equal(winRedact('http://secretpass/123@127.0.0.1:7890'), 'http://***@127.0.0.1:7890');
+  assert.equal(winRedact('http://user:pa/ss@[::1]:7890/pac?k=v#h'), 'http://***@[::1]:7890');
+  assert.equal(winRedact('user:pa/ss@127.0.0.1:7890'), '***@127.0.0.1:7890');
+  assert.equal(winRedact('http://user:pa/ss@example.test'), 'http://***@example.test');
+  assert.equal(winRedact('http://secret/token@example.invalid/proxy.pac'), 'http://***@example.invalid');
+  assert.equal(winRedact('http://secret?foo@example.invalid'), 'http://***@example.invalid');
+  assert.equal(winRedact('http://secret#frag@example.invalid'), 'http://***@example.invalid');
+  assert.equal(winRedact('http://user:1234/secret@example.invalid'), 'http://***@example.invalid');
+  assert.equal(winRedact('http://user:1234?secret@example.invalid'), 'http://***@example.invalid');
+  assert.equal(winRedact('http://user:1234#secret@example.invalid'), 'http://***@example.invalid');
+  assert.equal(winRedact('http://alice:p/ss@'), 'http://***');
+  assert.equal(winRedact('http://proxy.example.test/proxy.pac?email=a@example.test'), 'http://proxy.example.test');
+  assert.equal(winRedact('http://@127.0.0.1:7890'), 'http://@127.0.0.1:7890');
+  // Must not misclassify @ inside query/fragment of a credential-free proxy URL
+  assert.equal(winRedact('http://127.0.0.1:7890/path?email=a@example.test'), 'http://127.0.0.1:7890');
+  assert.equal(winRedact('http://example.test:8080#token@leak'), 'http://example.test:8080');
+  assert.equal(
+    winRedact('http://user:pw@example.test:8080/p?next=x@10.0.0.1:8080'),
+    'http://***@example.test:8080',
+  );
+
+  // proxy-helpers consistency
+  assert.equal(winHelpers.hasRedactedProxyPlaceholder('http://user:[REDACTED]/123@127.0.0.1:7890'), true);
+  assert.equal(winHelpers.hasRedactedProxyPlaceholder('http://127.0.0.1:7890/p?x=[REDACTED]@example.test'), false);
+  assert.equal(winHelpers.stripProxyCredentials('http://user:pa/ss@127.0.0.1:7890'), 'http://127.0.0.1:7890');
+  assert.equal(winHelpers.stripProxyCredentials('http://127.0.0.1:7890/path?email=a@example.test'), 'http://127.0.0.1:7890');
+  assert.equal(winHelpers.stripProxyCredentials('http://user:1234/secret@example.invalid'), 'http://example.invalid');
+  assert.equal(winHelpers.stripProxyCredentials('http://secret/token@example.invalid'), 'http://example.invalid');
+  // Cross-platform manual proxy validation parity (bare disallowed schemes & control chars)
+  assert.equal(winHelpers.validateManualProxyInput('http://127.0.0.1:7890'), true);
+  assert.equal(winHelpers.validateManualProxyInput('127.0.0.1:7890'), true);
+  for (const bad of [
+    'javascript:1234',
+    'vbscript:1234',
+    'data:1234',
+    'mailto:8080',
+    'ws:127.0.0.1:8080',
+    'wss:127.0.0.1:8443',
+    'about:8080',
+    'blob:8080',
+    'socks5h:127.0.0.1:1080',
+    'http:7890',
+    'https:8443',
+    'http://127.0.0.1:7890\u0000',
+  ]) {
+    assert.equal(winHelpers.validateManualProxyInput(bad), false, `Windows validateManualProxyInput must reject ${JSON.stringify(bad)}`);
+  }
 });
 
 test('sanitizeError redacts credentials in http, https, and socks proxy URLs', () => {
@@ -1109,4 +1243,277 @@ test('P1-38 & P1-44: createProxyFetch blocks non-http(s) redirects, strips sensi
   } finally {
     await closeServer(proxyServer);
   }
+});
+
+test('B02-02 & B02-08: 后端拒绝脱敏占位符凭据并保留已有凭据，前端规则支持显式默认端口 :80/:443 与 IPv6', async () => {
+  const prev = getRuntimeProxyConfig();
+  try {
+    assert.equal(containsRedactedProxyCredentials('http://user:[REDACTED]@127.0.0.1:7890'), true);
+    assert.equal(containsRedactedProxyCredentials('http://user:%5BREDACTED%5D@127.0.0.1:7890'), true);
+    assert.equal(containsRedactedProxyCredentials('http://alice:secret@127.0.0.1:7890'), false);
+
+    assert.throws(() => normalizeManualProxyUrl('http://user:[REDACTED]@127.0.0.1:7890'));
+    assert.throws(() => normalizeManualProxyUrl('http://user:%5BREDACTED%5D@127.0.0.1:7890'));
+    assert.throws(() => normalizeManualProxyUrl('http://[REDACTED]@127.0.0.1:7890'));
+
+    assert.equal(normalizeManualProxyUrl('http://127.0.0.1:80'), 'http://127.0.0.1:80');
+    assert.equal(normalizeManualProxyUrl('https://proxy.example.com:443'), 'https://proxy.example.com:443');
+    assert.equal(normalizeManualProxyUrl('http://[::1]:7890'), 'http://[::1]:7890');
+
+    assert.equal(proxyUrlHasCredentials('http://alice:secret@127.0.0.1:7890'), true);
+    assert.equal(proxyUrlHasCredentials('http://127.0.0.1:7890'), false);
+
+    setRuntimeProxyConfig({ mode: 'manual', manualUrl: 'http://alice:secret@127.0.0.1:7890' });
+    setRuntimeProxyConfig({ mode: 'off' });
+    const restored = setRuntimeProxyConfig({ mode: 'manual' });
+    assert.equal(restored.mode, 'manual');
+    assert.equal(restored.manualUrl, 'http://alice:secret@127.0.0.1:7890');
+
+    const settingsSource =
+      (await readFile(join(root, 'windows', 'app', 'src', 'pages', 'SettingsPage.tsx'), 'utf8')) +
+      '\n' +
+      (await readFile(join(root, 'windows', 'app', 'src', 'pages', 'settings', 'proxy-helpers.ts'), 'utf8'));
+    assert.match(settingsSource, /hasRedactedProxyPlaceholder/);
+    assert.match(settingsSource, /stripProxyCredentials/);
+    assert.match(settingsSource, /hostPort\.match\(\/\^\\\[/);
+    assert.match(settingsSource, /const rawPortPart = hostPort\.startsWith\('\['\) \? portMatch\[1\] : portMatch\[2\]/);
+  } finally {
+    setRuntimeProxyConfig(prev);
+  }
+});
+
+test('P2-03: createProxyFetch 直连分支遵守 maxResponseBytes 且不覆盖 Request.signal', async () => {
+  let capturedSignal = null;
+  const fakeDirect = async (_input, init) => {
+    capturedSignal = init?.signal ?? null;
+    return new Response('x'.repeat(2048), {
+      status: 200,
+      headers: { 'content-length': '2048' },
+    });
+  };
+  const ac = new AbortController();
+  const proxyFetch = createProxyFetch({
+    resolveProxy: async () => ({ mode: 'off', httpUrl: null, httpsUrl: null, exceptions: [] }),
+    directFetch: fakeDirect,
+    maxResponseBytes: 512,
+    timeoutMs: 5000,
+  });
+  const req = new Request('https://example.test/big', { signal: ac.signal });
+  await assert.rejects(() => proxyFetch(req), /exceeds 512 bytes/);
+  assert.ok(capturedSignal, '直连请求必须携带合并后的 signal');
+  ac.abort(new Error('caller_aborted'));
+  assert.equal(capturedSignal.aborted, true, '调用方 Request.signal 触发取消必须透传');
+});
+
+test('T3-12: createProxyFetch 直连限流包装保留 Response.url 与 Response.redirected', async () => {
+  const fakeDirect = async () => {
+    const base = new Response('ok', { status: 200 });
+    Object.defineProperties(base, {
+      url: { value: 'https://example.test/final' },
+      redirected: { value: true },
+    });
+    return base;
+  };
+  const proxyFetch = createProxyFetch({
+    resolveProxy: async () => ({ mode: 'off', httpUrl: null, httpsUrl: null, exceptions: [] }),
+    directFetch: fakeDirect,
+    maxResponseBytes: 1024,
+  });
+  const resp = await proxyFetch('https://example.test/start');
+  assert.equal(resp.url, 'https://example.test/final');
+  assert.equal(resp.redirected, true);
+  assert.equal(await resp.text(), 'ok');
+});
+
+test('proxy 模块化拆解：薄 barrel 完整再导出、unbracketHost/safeDecodeComponent 行为正确且无反向依赖', () => {
+  const expectedExports = [
+    'containsRedactedProxyCredentials',
+    'normalizeManualProxyUrl',
+    'proxyUrlHasCredentials',
+    'redactProxyUrl',
+    'shouldBypassProxy',
+    'clearSystemProxyCache',
+    'parseEnvProxySnapshot',
+    'parseScutilProxyOutput',
+    'parseWindowsInternetSettingsOutput',
+    'readSystemProxySnapshot',
+    'resolveWindowsRegExePath',
+    'getRuntimeProxyConfig',
+    'loadProxyConfigFromStateDir',
+    'readMacProxyAuthFromKeychain',
+    'resolveEffectiveProxy',
+    'setRuntimeProxyConfig',
+    'createProxyFetch',
+    'downloadFileWithProxy',
+    'fetchWithProxy',
+    'isRedirectStatus',
+    'resolveOutboundFetch',
+  ];
+  for (const name of expectedExports) {
+    assert.ok(name in proxyBarrel, `dist/proxy.js 必须保留导出 ${name}`);
+  }
+
+  assert.equal(unbracketHost('[::1]'), '::1');
+  assert.equal(unbracketHost('example.test'), 'example.test');
+  assert.equal(safeDecodeComponent('a%20b'), 'a b');
+  assert.equal(safeDecodeComponent('%E0%A4%A'), '%E0%A4%A');
+  assert.equal(proxyBarrel.isRedirectStatus(302), true);
+  assert.equal(proxyBarrel.isRedirectStatus(200), false);
+
+  const readSrc = (rel) => readFileSync(join(root, rel), 'utf8');
+  assert.ok(readSrc('src/proxy.ts').split('\n').length < 60, 'src/proxy.ts 应保持为薄 barrel');
+  assert.doesNotMatch(readSrc('src/proxy/url.ts'), /from '\.\/(?:bypass|system-proxy|config|transport)\.js'/);
+  assert.doesNotMatch(readSrc('src/proxy/bypass.ts'), /from '\.\/(?:system-proxy|config|transport)\.js'/);
+  assert.doesNotMatch(readSrc('src/proxy/system-proxy.ts'), /from '\.\/(?:config|transport)\.js'/);
+  assert.doesNotMatch(readSrc('src/proxy/config.ts'), /from '\.\/transport\.js'/);
+  assert.match(readSrc('src/release-update-checker.ts'), /isRedirectStatus/);
+  assert.match(readSrc('src/release-update-downloader.ts'), /isRedirectStatus/);
+});
+
+test('loadProxyConfigFromStateDir injects Keychain credentials cleanly and readMacProxyAuthFromKeychain enforces guard branches', async () => {
+  const prevConfig = getRuntimeProxyConfig();
+  const prevDisableKeychain = process.env.GRAVITYBOX_DISABLE_KEYCHAIN_PROXY_READ;
+  const tempDir = await mkdtemp(join(tmpdir(), 'gb-proxy-keychain-'));
+
+  try {
+    const writeCfg = async (obj) => {
+      await writeFile(join(tempDir, 'config.json'), JSON.stringify(obj), 'utf8');
+    };
+
+    // 1. Raw special characters in username and password are percent-encoded
+    await writeCfg({
+      antigravityProxyMode: 'manual',
+      antigravityProxyManualUrl: 'http://127.0.0.1:7890',
+      antigravityProxyAuthRef: 'proxy-auth-special',
+    });
+    const seenRefs = [];
+    const specialCfg = loadProxyConfigFromStateDir(tempDir, {
+      readKeychainAuth: (ref) => {
+        seenRefs.push(ref);
+        return 'alice@corp:p@ss:w/rd?q#f[1]';
+      },
+    });
+    assert.deepEqual(seenRefs, ['proxy-auth-special']);
+    assert.equal(specialCfg.mode, 'manual');
+    const specialParsed = new URL(specialCfg.manualUrl);
+    assert.equal(decodeURIComponent(specialParsed.username), 'alice@corp');
+    assert.equal(decodeURIComponent(specialParsed.password), 'p@ss:w/rd?q#f[1]');
+    assert.equal(specialParsed.host, '127.0.0.1:7890');
+
+    // 2. Pre-encoded credentials are preserved without double-encoding
+    const preEncodedCfg = loadProxyConfigFromStateDir(tempDir, {
+      readKeychainAuth: () => 'alice%20smith:p%2Bss%2520',
+    });
+    assert.equal(preEncodedCfg.manualUrl, 'http://alice%20smith:p%2Bss%2520@127.0.0.1:7890');
+
+    // 3. Malformed percent sequence without reserved chars falls back to encodeURIComponent
+    const malformedPctCfg = loadProxyConfigFromStateDir(tempDir, {
+      readKeychainAuth: () => 'alice:p%zz',
+    });
+    assert.equal(malformedPctCfg.manualUrl, 'http://alice:p%25zz@127.0.0.1:7890');
+
+    // 4. Token-only credentials (without colon) are encoded cleanly
+    const tokenOnlyCfg = loadProxyConfigFromStateDir(tempDir, {
+      readKeychainAuth: () => 'tok@en/only',
+    });
+    assert.equal(tokenOnlyCfg.manualUrl, 'http://tok%40en%2Fonly@127.0.0.1:7890');
+
+    // 5. Returns URL unchanged when readKeychainAuth returns null
+    const nullAuthCfg = loadProxyConfigFromStateDir(tempDir, {
+      readKeychainAuth: () => null,
+    });
+    assert.equal(nullAuthCfg.manualUrl, 'http://127.0.0.1:7890');
+
+    // 6. Skips Keychain lookup when antigravityProxyManualUrl already contains credentials
+    await writeCfg({
+      antigravityProxyMode: 'manual',
+      antigravityProxyManualUrl: 'http://existing:inline-pw@127.0.0.1:7890',
+      antigravityProxyAuthRef: 'proxy-auth-should-skip',
+    });
+    let keychainCalls = 0;
+    const inlineCredsCfg = loadProxyConfigFromStateDir(tempDir, {
+      readKeychainAuth: () => {
+        keychainCalls += 1;
+        return 'other:secret';
+      },
+    });
+    assert.equal(keychainCalls, 0, 'must skip Keychain lookup when URL already has credentials');
+    assert.equal(inlineCredsCfg.manualUrl, 'http://existing:inline-pw@127.0.0.1:7890');
+
+    // 7. readMacProxyAuthFromKeychain rejects invalid auth references
+    assert.equal(readMacProxyAuthFromKeychain(''), null);
+    assert.equal(readMacProxyAuthFromKeychain('   '), null);
+    assert.equal(readMacProxyAuthFromKeychain('bad ref with spaces'), null);
+    assert.equal(readMacProxyAuthFromKeychain('../escape'), null);
+    assert.equal(readMacProxyAuthFromKeychain('a'.repeat(129)), null);
+
+    // 8. readMacProxyAuthFromKeychain honors GRAVITYBOX_DISABLE_KEYCHAIN_PROXY_READ=1
+    process.env.GRAVITYBOX_DISABLE_KEYCHAIN_PROXY_READ = '1';
+    assert.equal(readMacProxyAuthFromKeychain('proxy-auth-default'), null);
+  } finally {
+    if (prevDisableKeychain === undefined) {
+      delete process.env.GRAVITYBOX_DISABLE_KEYCHAIN_PROXY_READ;
+    } else {
+      process.env.GRAVITYBOX_DISABLE_KEYCHAIN_PROXY_READ = prevDisableKeychain;
+    }
+    setRuntimeProxyConfig(prevConfig);
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('S1: trailing-dot DNS loopback hosts (localhost., sub.localhost., 127.0.0.1.) bypass proxy and are blocked on SSRF redirects', async (t) => {
+  const prevConfig = getRuntimeProxyConfig();
+  const { isMandatoryLoopbackHost } = await import('../dist/proxy/bypass.js');
+
+  for (const host of ['localhost.', 'LOCALHOST..', 'sub.localhost.', '127.0.0.1.', '0.0.0.0.', '[::1]']) {
+    assert.equal(isMandatoryLoopbackHost(host), true, `expected mandatory loopback for ${host}`);
+  }
+  assert.equal(isMandatoryLoopbackHost('.'), false);
+  assert.equal(isMandatoryLoopbackHost('example.com.'), false);
+
+  assert.equal(shouldBypassProxy('https://localhost./api'), true);
+  assert.equal(shouldBypassProxy('https://sub.localhost./api'), true);
+  assert.equal(shouldBypassProxy('https://127.0.0.1./api'), true);
+  assert.equal(shouldBypassProxy('https://corp.internal./api', ['corp.internal']), true);
+  assert.equal(shouldBypassProxy('https://corp.internal/api', ['corp.internal.']), true);
+  assert.equal(shouldBypassProxy('https://sub.corp.internal./api', ['.corp.internal.']), true);
+  assert.equal(shouldBypassProxy('https://example.com/', ['.']), false);
+
+  let localHits = 0;
+  const localVictim = http.createServer((_req, res) => {
+    localHits += 1;
+    res.writeHead(200);
+    res.end('leaked-local');
+  });
+  await new Promise((ok) => localVictim.listen(0, '127.0.0.1', ok));
+  const victimPort = localVictim.address().port;
+
+  let nextRedirectTarget = `http://localhost.:${victimPort}/secret`;
+  const fakeProxy = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: nextRedirectTarget });
+    res.end();
+  });
+  await new Promise((ok) => fakeProxy.listen(0, '127.0.0.1', ok));
+  const proxyPort = fakeProxy.address().port;
+
+  t.after(async () => {
+    setRuntimeProxyConfig(prevConfig);
+    fakeProxy.closeAllConnections?.();
+    localVictim.closeAllConnections?.();
+    await new Promise((r) => fakeProxy.close(() => r()));
+    await new Promise((r) => localVictim.close(() => r()));
+  });
+
+  setRuntimeProxyConfig({ mode: 'manual', manualUrl: `http://127.0.0.1:${proxyPort}` });
+  const pf = createProxyFetch();
+
+  for (const target of [
+    `http://localhost.:${victimPort}/secret`,
+    `http://sub.localhost.:${victimPort}/secret`,
+    `http://127.0.0.1.:${victimPort}/secret`,
+  ]) {
+    nextRedirectTarget = target;
+    await assert.rejects(() => pf('http://external.example.invalid/start'), /Blocked redirect to loopback host/);
+  }
+  assert.equal(localHits, 0, 'loopback victim listener must receive zero requests');
 });

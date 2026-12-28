@@ -4,6 +4,90 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 (Semantic Versioning)](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+## [1.4.5] - 2026-12-25
+
+### Added
+- **Antigravity `2.43.1` 原生中文 HUD 适配与双端交互完善（PR `#220`、`#226`、`#228`、`#237`）**：完整适配 Antigravity `2.43.1` 原生中文界面下的对话状态栏 HUD 识别与稳定固定弹窗提示，并补充 Windows Tauri Rust 壳层全量中英双语本地化。
+- **双端用量日志按对话分组与下钻（PR `#207`、`#208`、`#210`、`#216`）**：macOS 与 Windows 用量日志弹窗新增按对话聚合分组视图、单对话明细下钻与一键返回胶囊；接入对话分组缓存与按模型映射/远端注册表/界面语言自动失效机制，确保筛选与跨语言切换时结果一致。
+
+### Changed
+- **退役第三方界面汉化、词典与热同步并刷新官网（PR `#225`、`#235`、`#237`、`#239`）**：随着 Antigravity 官方已全量稳定支持原生中文，彻底移除第三方界面汉化、词典与热同步模块及过时文案，全量去工程术语润色双语文案，并基于最新界面重建官网全套截图与零遥测安全响应头策略。
+- **SQLite v3 账本、CDP 与原生渲染性能优化（PR `#205`、`#210`、`#215`、`#222`、`#226`、`#229`）**：引入标准 4/5 周期 SQL 下推、无过滤大账本 `NOT INDEXED` 守卫、流式 `created_seq` 投影与批量化写锁首事件查询；并行化 CDP 目标同步并减少 HUD DOM 重排；macOS 洞察详情图表 `CVDisplayLink` 改为按需门控并缓存活动日历与热力图，消除悬停 120Hz 冗余重绘。
+- **跨平台交互、无障碍与发版供应链加固（PR `#201`–`#204`、`#206`、`#208`、`#212`、`#213`、`#215`、`#216`、`#227`、`#231`、`#239`）**：Windows 端将 Modal 与 Toast 挂载至 `document.body` 并启用 `#root` `inert` 锁定及按页滚动隔离；双端统一紧凑配额摘要、键盘焦点环/无障碍导航与更新弹窗状态；发版与门禁链强化至 22 个核心覆盖率棘轮域、固定 SHA-256 NSIS 3.11、严格外部安全审计及 Homebrew/Scoop `main` 守卫与 SLSA 证明验签。
+
+### Fixed
+- **三端安全、代理、账本迁移与缓存恢复稳定性修复（PR `#208`、`#209`、`#211`、`#214`、`#216`、`#221`、`#223`、`#224`、`#232`、`#234`、`#239`）**：
+  - **缓存恢复与 SQLite `v2 → v3` 迁移**：大缓存目录（超过 4 MiB 或 5,000 条）改用流式全量目录清单摘要以支持一键完整校验与恢复，并加固 Schema v2 恢复与切号回滚路径白名单；修复历史 `v2` 账本缺失 `total_tokens`、无 `AUTOINCREMENT` 序列及非法数值导致的迁移阻塞与 0 字节 WAL 占位误失效问题。
+  - **SSH 远端防伪、IPC 隔离与网络防护**：强制所有远端 SSH 窗口执行隔离世界 `/main.js` SHA-256 防伪核验与进程启动时间窗校验；为轻量只读 `status`/`account_list` 预留独立 IPC 快车道并收敛信号退出超时；阻断重定向 HTTPS→HTTP 协议降级与 OAuth 重定向；消除海报昵称正则二次方回溯并统一剥离重复 `@` 署名。
+  - **macOS 与 Windows 端交互与契约修复**：修复 macOS 重命名弹窗失焦/点取消误提交、活跃维护清理期间 `Cmd+Q` 提前关闭进度弹窗、下载/安装失败隐藏重试入口、主线程同步算 DMG 哈希与年度回顾 3:4 海报左偏；修复 Windows Named Pipe 吞掉 `ok: false` 结构化 `errorCode`/限流冷却/快照过期自动恢复、切换系统代理状态假绿与 NSIS 静默升级早期失败缺回执；统一三端代理凭据脱敏、等级/别名识别与远端配额融合。
+
+## [1.4.4] - 2026-12-20
+
+### Added
+- **模型目录与定价自动识别升级（PR `#123`、`#125`、`#127`、`#186`）**：补齐 `gemini-helium`（含 `gemini-4-helium` / `M556` 别名）计价与无版本号 Gemini 代号自动预发布识别；`tools/pricing-watch/` 新增 `detectDisplayNameDrift` 改名漂移检测与唯一无版本号代号反查，并修复运行时观测展示名的新鲜度时间戳裁决。
+- **Antigravity `2.42.0` 词条与 `manifest` 补全（PR `#121`）**：补齐 `2.42.0` 新增词条、同步 `assets/ui-extraction-manifest.json` 摘要并恢复发布自动同步链路。
+
+### Changed
+- **全端模型展示名与官方保持一致（PR `#122`、`#186`、`#189`）**：更新目录与定价 Feed 中的去版本号 Gemini 官方展示名；用量页、菜单栏/托盘用量列表、总览主力模型与请求明细卡片（macOS + Windows）主视觉统一显示官方 `displayName`，同时保留底层原始 `model_id`（账本主键、复制按钮、无障碍/`title`、CSV `model_id` 与白名单实验变体原样保留）；泛化 HUD 与模型短标签以适配无版本号与未来新模型。
+- **跨栈性能优化与模块化重构（PR `#149`–`#151`、`#155`、`#157`–`#163`、`#165`–`#172`、`#177`–`#185`、`#188`、`#190`–`#196`）**：
+  - **后端与运行时**：优化内存账本索引、无变更分页 `v3` 列式索引复用、批量事件探针与无变更远端空闲指标复用；优化 IPC 换行流式扫描、限定 DOM 移除对账作用域并线性化插件目录扫描；统一错误脱敏与摘要哈希分批计算，拆分近上限模块并清理死代码及 161 个未用 i18n 键。
+  - **macOS 与 Windows**：抽取 `UsageFilterSupport`、`ScopeDropdownMenu`、`ui-config-defaults`、`AppContext` 选择器与 `useUsageScopedReport`，统一品牌推断、SSH 胶囊与 semver 解析。
+  - **CI 与门禁**：加固发布预检与 provenance 校验、覆盖率棘轮（非法/非数值阈值 fail-closed 及新增 `ipc-and-ssh-rpc` 域）并补充直接单测套件。
+
+### Fixed
+- **安全性、代理、CSV 与跨端稳定性修复（PR `#156`、`#174`、`#179`、`#196`、`#198`、`#199` 等）**：
+  - 规范化代理回环与绕过主机校验的尾部 DNS 点，加固 `stream-download` 独占创建所有权与中止清理竞态，修复 Windows CSV 双重脱敏与 SSH 别名漂移、SSH RPC 分页偏移，以及 Helium/OpenAI 品牌推断与洞察详情非有限值格式化。
+  - **macOS 首帧洞察缓存与切号隔离（PR `#198`、`#199`）**：保留闲置主窗回收与普通保存时的默认洞察缓存；切号清盘失败时通过按状态目录隔离的跨进程失效代次与独立 `accounts.json` 四态核验阻止重启后恢复旧账号洞察卡片。
+  - **v1.4.4 发布前安全与一致性加固（PR `#199`）**：强化 SQLite `v2 → v3` 迁移全列业务摘要校验与非标准表/未知列前置拒迁；统一未验证 SSH 会话按 `remoteKey` 隔离并隔离重连待核验窗口期的配额融合与展示状态；修复查询失败时的快照引用回退；收紧人工验收结构化通过结论与严格依赖审计完整性（含 CI 静态作业接入锁定安全 CLI）。
+
+## [1.4.3] - 2026-12-18
+### Added
+- **Antigravity `2.42.0` 完整适配**：登记并验证 `2.42.0` 官方界面包指纹与冻结快照（内置覆盖 `2.23.0`～`2.42.0`），补齐 `2.42.0` 界面与设置页中文词条，确保用户个人词典优先级高于 `2.41.1+` 官中叠层，同步扩展对话状态栏 HUD 对 `2.42` 附件胶囊与待批准状态的识别，并完善代码块与多行按钮排版保护。
+- **SQLite `user_version = 3` 单表统一账本与无损原子迁移**：取消 `event_index` 双份冗余、升级为强类型单表 `events`，冻结 `v2` 只读兼容以保障旧版安全回退，并在首次写入时自动执行异地原子迁移 `v2 → v3`（含忙碌 WAL 检查点保护、`fsync` 落盘屏障与业务指纹核验）。
+
+### Changed
+- **后台资源减负与 macOS DMG 瘦身约 25%**：降低后台实时 CPU 与 V8 内存占用（复用无变更 HUD 轮询指标、收紧 SQLite 读缓存与内存映射），支持 macOS 长时间闲置自动回收空闲主窗与离屏 `WKWebView`；macOS DMG 改用 ULMO (LZMA) 压缩并剥离原生符号。
+- **更流畅的启动连接与用量加载**：将 `status`/`account_list` 等轻量只读 IPC 与重型用量/洞察查询分通道隔离、放宽冷启动连接窗口并补齐连接中态守卫与重连自动刷新，同时引入主线程磁盘指纹校验，在无新对话写入时零唤醒 Worker 直接复用用量摘要缓存。
+- **可验证构建与统一门禁**：双端全部 8 个发布附件签发 **SLSA Build Provenance** 构建证明；落地声明式统一门禁引擎（`tools/gate.mjs`）与跨栈架构、隐私及双语对称校验。
+
+### Fixed
+- **双端安全与稳定性修复**：
+  - **后端与运行时**：修复 `src/bundle.ts` 指数级正则回溯与超长文本处理卡顿，收紧 macOS/Windows `inspectPageService` 进程属主与同用户 SID 校验，加固 `createProxyFetch` 全跳重定向/SSRF 拦截与缓存维护历史路径校验，优化 CDP `-32000` 诊断透传。
+  - **macOS 客户端**：新增内嵌 Node 后端 `stdin` 生命线管道防异常退出孤儿驻留，退出时保护进行中的切号与恢复任务，修复导出路径符号链接环/悬空父目录与 `/private` 前缀校验，并修复用量日志弹窗按 `Esc` 无法关闭的问题。
+  - **Windows 客户端**：应用内更新执行安装器前改为单句柄持锁复算 SHA-256，强化代理凭据脱敏与内联 SVG 命名空间净化，并为 NSIS 卸载流程补充重解析点校验。
+
+## [1.4.2] - 2026-12-16
+
+### Changed
+- **Orbit 年度回顾第 2 章与全景长卷视觉、口径统一（PR `#86`）**：移除月度波形下方 `01..12` 月份数字坐标轴，将曲线峰值星标对齐至月用量峰值（标注为「月峰值 / Peak month」），并将第 2 章与长卷第 2 段底部结语统一聚焦于年度主力模型累计量级（Token 与调用次数）；统一主力模型短标签为 `主力模型` / `Leading model`，修正第 4 章「心流时刻」与第 6 章「高频冲刺手」的「场对话 vs 次调用」口径混用，并加固极端非有限/零值边界防护。
+
+### Fixed
+- **双端年度回顾批量导出防覆盖与原子提交（PR `#86`）**：
+  - **macOS**：批量导出 6 张海报改为先写入同目录隐藏 staging 目录，全部写完后经 Darwin `renamex_np(..., RENAME_EXCL)` 原子提交至不冲突独立子目录（`GravityBox-Replay-<period>` / `-2`），中途失败自动清理零残留；同步快照导出年份与章节 ID 避免途中切年串目录，并解除 `Cmd+H` 隐藏窗口对导出收尾与 `exporting` 状态复位的误阻断。
+  - **Windows**：新增独立会话模块 `windows/app/src-tauri/src/commands/png_batch.rs`（`png_batch_open` / `write` / `commit` / `abort` 及退出兜底清理），改为逐张流式写入紧凑 staging 目录后经 `MoveFileExW(..., 0)` 退避重试原子提交至不冲突子目录，同步支持盘符根目录导出（`D:\`）、拒绝 Windows DOS 保留设备名并抵御杀软/OneDrive 瞬时句柄锁。
+- **macOS 年度回顾切年旧预览竞态与 HUD 文件监听解耦降级（PR `#86`）**：`fetchAnnualReport()` 同步递增 `previewRequestSeq` 并清理旧 `reportSnapshotId`、补充窗口关闭/过期重试上限与部分失败舞台保护，防止切年时旧年份在途预览回填；`HudFsWatchController` 拆离目录与单文件 watcher 生命周期，目录监听失败或报错时保留 `.db`/`.db-wal` 单文件监听并补充旧回调守卫、失败退避与精确 `isActive()` 语义。
+
+## [1.4.1] - 2026-12-15
+
+### Added
+- **Antigravity `2.41.1` `chrome.i18n` 与实时官方 `zh-CN` 叠层（PR `#81`）**：验证 `2.41.1` 指纹与 `i18n-catalog-v1` 快照（内置覆盖 `2.23.0`～`2.41.1`），支持 `chrome.i18n.getUILanguage()` 官中探测及运行时直读同源官方语言包叠层（官方优先、自研兜底），同步更新提取器与覆盖率门禁。
+- **双端「年度回顾」正式入口与 Orbit 海报引擎（PR `#63`）**：开放洞察页年度回顾入口与邀请横幅，上线 Orbit 独立 3:4 纵向年度回顾画廊（macOS 独立窗口 / Windows `#annual` 窗口，含 6 章画廊、6 幕全景长卷与批量 PNG 导出）。
+- **零负债架构棘轮与现代化开发发布流水线（PR `#61`、`#64`、`#74`、`#79`、`#82`、`#83`）**：
+  - 静态与架构护栏：`tools/check-arch.mjs`（`<= 800` 行、`0` 循环依赖、`0` 显式 `any`、`runtime/` `checkJs`）、`biome.json` 全仓静态 Lint（接入 `pre-commit`）、`check-privacy` 多线程哈希缓存、Windows CI `cargo clippy` 与状态目录保留策略（`src/state-dir-retention.ts`）。
+  - 本地提速与并行测试：`tools/swift-incremental.mjs` 共享 `GravityBoxCore` 增量编译、`npm run dev:mac` 默认沙盒增量开发包、`tools/change-scope.mjs` 依赖图精准 `npm run test:changed`、LPT 并行单测、4 路并行浏览器回归（`test/browser/*.mjs`）、6 路并行原生 UI 套件（`test/native-ui/*.swift`，`GRAVITYBOX_UI_SUITE` 单套秒验）与断言/截图解耦（`npm run screenshots`）。
+  - CI 与发布自动化：`ci.yml` 平台无关作业迁至 `ubuntu-latest`（配 `linux64` Chrome SHA-256 锁定）、Swift 缓存前置与分级 `-O`、Windows CI 双作业并行与分仓 Cargo 缓存、`npm run release:bump` 一键双端升版、推 tag 自动并行构建并汇聚 8 附件草稿与公开后自动同步 Homebrew/Scoop，新增 `benchmark-startup`/`release-prepare`/`clean:artifacts`。
+
+### Changed
+- **移除 PDF 导出并统一「分享」菜单与排版精修（PR `#80`）**：双端洞察详情与年度回顾移除 PDF 导出，统一收敛为极简「分享」菜单（离线单卡/批量/长卷 PNG 与剪贴板复制），同步打磨详情图表与海报排版。
+- **全栈零负债模块化重构与性能优化（PR `#65`–`#77`）**：清零 4 个循环依赖 SCC 与显式 `any`，拆分 `src/`、`native/`、`runtime/`、`windows/win-helper/src/process/` 及测试套件（`test/helpers/` 整合历史审计测试），落地海报懒加载、SQLite 账本自动压缩与大账本启动优化。
+- **主干开发工作流收口（PR `#58`、`#59`、`#62`）**：Push CI 收敛至 `main`/`release/**`，移除 `pre-push` 旧版本号分支匹配，`pricing-watch` 自动 PR 接入 `CI Gate`。
+
+### Fixed
+- **Antigravity `2.40.0+` Unified / Legacy 双槽位切号（PR `#76`）**：兼容 `2.40` Unified 凭据读写、切号与跨槽位完整原子回滚。
+- **SSH 别名合账与多轮体检修复（PR `#78`、`#79`）**：加固 SSH 别名合账、更新说明截断、`poster-void-audit` 边界、macOS 导出防 `stateDir` 逃逸（含 `/tmp` 与 `/private/tmp`）、SQLite 连接池空闲清理及双端 UI 边界（含 Windows `ErrorBoundary`）。
+
 ## [1.4.0] - 2026-12-12
 
 ### Added
@@ -372,7 +456,12 @@
 ### Fixed
 - **Native UI**：保持菜单栏状态图标在不同翻译开关状态下的不透明度一致（`b9921e8`，已包含于 1.0.0）。
 
-[Unreleased]: https://github.com/Enzoo404/gravitybox/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/Enzoo404/gravitybox/compare/v1.4.5...HEAD
+[1.4.5]: https://github.com/Enzoo404/gravitybox/compare/v1.4.4...v1.4.5
+[1.4.4]: https://github.com/Enzoo404/gravitybox/compare/v1.4.3...v1.4.4
+[1.4.3]: https://github.com/Enzoo404/gravitybox/compare/v1.4.2...v1.4.3
+[1.4.2]: https://github.com/Enzoo404/gravitybox/compare/v1.4.1...v1.4.2
+[1.4.1]: https://github.com/Enzoo404/gravitybox/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/Enzoo404/gravitybox/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/Enzoo404/gravitybox/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/Enzoo404/gravitybox/compare/v1.3.0...v1.3.1

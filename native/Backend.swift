@@ -19,11 +19,14 @@ final class BackendBridge {
     let resources: URL
     private let stateLock = NSLock()
     private var _child: Process?
+    private var _stdinLifelinePipe: Pipe?
     private var _generation = 0
     private var _isLaunching = false
     private var _isRestarting = false
     private var _preferredLocale: String?
     private let queue = DispatchQueue(label: "local.gravitybox.bridge", qos: .userInitiated)
+    private let fastReadQueue = DispatchQueue(label: "local.gravitybox.fast-read", qos: .userInitiated, attributes: .concurrent)
+    private let fastReadSemaphore = DispatchSemaphore(value: 8)
     private let controlQueue = DispatchQueue(label:"local.gravitybox.control",qos:.userInitiated,attributes:.concurrent)
     private let controlSemaphore = DispatchSemaphore(value: 8)
     private static let maxReplyBytes = 4_000_000
@@ -65,11 +68,18 @@ final class BackendBridge {
         #if NATIVE_UI_TEST
         completion?(.success(()))
         #else
-        isLaunching = true
+        let launchGen: Int = stateLock.withLock {
+            _isLaunching = true
+            return _generation
+        }
         queue.async { [self] in
-            let result = Result { try startChildProcess() }
+            let result = Result { try startChildProcess(expectedGeneration: launchGen) }
             DispatchQueue.main.async {
-                self.isLaunching = false
+                self.stateLock.withLock {
+                    if self._generation == launchGen {
+                        self._isLaunching = false
+                    }
+                }
                 completion?(result)
             }
         }
@@ -103,9 +113,21 @@ final class BackendBridge {
     }
 
     func stop() {
-        if let child, child.isRunning {
+        let targetChild: Process? = stateLock.withLock {
+            _generation += 1
+            _isLaunching = false
+            return _child
+        }
+        closeStdinLifeline()
+        if let child = targetChild, child.isRunning {
             child.terminate()
-            child.waitUntilExit()
+            let deadline = Date().addingTimeInterval(1.5)
+            while child.isRunning && Date() < deadline {
+                usleep(25_000)
+            }
+            if child.isRunning && child.processIdentifier > 0 {
+                _ = Darwin.kill(child.processIdentifier, SIGKILL)
+            }
         }
     }
 
@@ -136,8 +158,9 @@ final class BackendBridge {
                 proc.standardInput = FileHandle.nullDevice
                 proc.standardOutput = FileHandle.nullDevice
                 proc.standardError = FileHandle.nullDevice
-                try? proc.run()
-                proc.waitUntilExit()
+                if (try? proc.run()) != nil {
+                    proc.waitUntilExit()
+                }
             }
         }
 
@@ -171,8 +194,9 @@ final class BackendBridge {
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
+        if (try? proc.run()) != nil {
+            proc.waitUntilExit()
+        }
     }
 
     static func isStaleGravityBoxBackend(args: [String], stateDir: URL) -> Bool {
@@ -223,7 +247,38 @@ final class BackendBridge {
         }
     }
 
-    private func startChildProcess() throws {
+    private func closeStdinLifeline(matching expectedPipe: Pipe? = nil) {
+        let pipe = stateLock.withLock { () -> Pipe? in
+            if let expectedPipe, _stdinLifelinePipe !== expectedPipe {
+                return nil
+            }
+            let current = _stdinLifelinePipe
+            _stdinLifelinePipe = nil
+            return current
+        }
+        try? pipe?.fileHandleForWriting.close()
+    }
+
+    /// 当 `GRAVITYBOX_STATE_DIR` 覆盖或状态目录偏离默认 `~/Library/Application Support/GravityBox` 时，
+    /// 将 `backend.log` 隔离写入 `state/logs/backend.log`，避免沙盒/开发态污染宿主用户日志目录。
+    static func resolveLogDirectory(
+        state: URL,
+        fileManager: FileManager = .default,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let defaultState = fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/GravityBox", isDirectory: true)
+            .standardizedFileURL.path
+        let normalizedState = state.standardizedFileURL.path
+        let envOverride = environment["GRAVITYBOX_STATE_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !envOverride.isEmpty || normalizedState != defaultState {
+            return state.appendingPathComponent("logs", isDirectory: true)
+        }
+        return fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GravityBox", isDirectory: true)
+    }
+
+    private func startChildProcess(expectedGeneration: Int? = nil) throws {
+        if let expectedGeneration, generation != expectedGeneration { return }
         if child?.isRunning == true { return }
         let node = resources.appendingPathComponent("runtime/node")
         Self.clearQuarantineIfNeeded(at: Bundle.main.bundleURL)
@@ -235,7 +290,7 @@ final class BackendBridge {
         let fm = FileManager.default
         try fm.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         cleanupStaleBackendIfNeeded()
-        let logDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GravityBox")
+        let logDir = Self.resolveLogDirectory(state: state, fileManager: fm)
         try fm.createDirectory(at: logDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let log = logDir.appendingPathComponent("backend.log")
         if let size = try? fm.attributesOfItem(atPath: log.path)[.size] as? NSNumber, size.intValue > 1_048_576 {
@@ -260,7 +315,7 @@ final class BackendBridge {
         let handle = try FileHandle(forWritingTo: log)
         do { try handle.seekToEnd() } catch { try? handle.close(); throw error }
         let process = Process(); process.executableURL = node
-        var arguments = ["--max-old-space-size=256", resources.appendingPathComponent("core/dist/main.js").path, "--state-dir", state.path]
+        var arguments = ["--max-old-space-size=256", resources.appendingPathComponent("core/dist/main.js").path, "--state-dir", state.path, "--parent-stdin-lifeline"]
         if let preferredLocale, !preferredLocale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             arguments.append(contentsOf: ["--locale", preferredLocale])
         }
@@ -271,40 +326,77 @@ final class BackendBridge {
             arguments.append(contentsOf: ["--system-locales", systemLocales.joined(separator: ",")])
         }
         process.arguments = arguments
+        let lifelinePipe = Pipe()
+        process.standardInput = lifelinePipe.fileHandleForReading
         process.standardOutput = FileHandle.nullDevice; process.standardError = handle
         process.terminationHandler = { [weak self] process in
+            self?.closeStdinLifeline(matching: lifelinePipe)
             DispatchQueue.main.async {
                 guard let self, !self.isRestarting, self.child?.processIdentifier == process.processIdentifier else { return }
                 self.onExit?(L10n.t("backend.error.service_stopped", ["code": process.terminationStatus]))
             }
         }
-        child = process
+        let stillValid: Bool = stateLock.withLock {
+            if let expectedGeneration, _generation != expectedGeneration {
+                return false
+            }
+            _child = process
+            try? _stdinLifelinePipe?.fileHandleForWriting.close()
+            _stdinLifelinePipe = lifelinePipe
+            return true
+        }
+        guard stillValid else {
+            try? lifelinePipe.fileHandleForReading.close()
+            try? lifelinePipe.fileHandleForWriting.close()
+            try? handle.close()
+            return
+        }
         do {
             try process.run()
         } catch {
-            if child === process { child = nil }
+            stateLock.withLock {
+                if _child === process { _child = nil }
+                if _stdinLifelinePipe === lifelinePipe { _stdinLifelinePipe = nil }
+            }
+            try? lifelinePipe.fileHandleForReading.close()
+            try? lifelinePipe.fileHandleForWriting.close()
             try? handle.close()
             throw error
         }
+        if let expectedGeneration, generation != expectedGeneration {
+            stateLock.withLock {
+                if _child === process { _child = nil }
+            }
+            closeStdinLifeline(matching: lifelinePipe)
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+        try? lifelinePipe.fileHandleForReading.close()
         try? handle.close()
     }
 
     static let urgentControlCommands: Set<String> = ["stop", "ping", "task_cancel", "usage_cancel"]
-    static let readOnlyCommands: Set<String> = [
+    /// 轻量心跳与账号/状态查询独立通道，绝不被重型用量/洞察/维护扫描挤占信号量导致误判断连或响应繁忙。
+    static let fastReadOnlyCommands: Set<String> = [
         "status", "task_list",
-        "dashboard_summary", "account_list", "account_get", "account_switch_preflight",
-        "maintenance_preflight",
+        "account_list", "account_get", "account_switch_preflight",
+        "auto_switch_get", "account_recovery_info",
+        "api_pricing_get", "pricing_sync_status",
+        "proxy_get"
+    ]
+    static let readOnlyCommands: Set<String> = [
+        "dashboard_summary",
         "maintenance_scan", "maintenance_history", "usage_summary", "usage_events",
+        "usage_conversations",
         "usage_snapshot_release", "usage_ledger_review",
         "insights_summary", "annual_report", "insights_poster_svg",
-        "auto_switch_get",
-        "account_recovery_info", "api_pricing_get", "pricing_sync_status", "dictionary_sync_status",
-        "quota_refresh", "quota_refresh_start", "remote_quota_refresh",
-        "proxy_get"
+        "quota_refresh", "quota_refresh_start", "remote_quota_refresh"
     ]
 
     enum CommandChannel {
         case urgentControl
+        case fastReadOnly
         case throttledReadOnly
         case serialWrite
     }
@@ -312,6 +404,7 @@ final class BackendBridge {
     static func commandChannel(for payload: [String: Any]) -> CommandChannel {
         let command = payload["command"] as? String ?? ""
         if urgentControlCommands.contains(command) { return .urgentControl }
+        if fastReadOnlyCommands.contains(command) { return .fastReadOnly }
         let isReadOnlyAutoSwitch = command == "auto_switch_best" && (payload["execute"] as? Bool != true)
         if readOnlyCommands.contains(command) || isReadOnlyAutoSwitch { return .throttledReadOnly }
         return .serialWrite
@@ -319,16 +412,43 @@ final class BackendBridge {
 
     func send(_ payload: [String: Any], completion: @escaping (Result<[String: Any], Error>) -> Void) {
         let requestGeneration = generation
-        guard !isRestarting else { completion(.failure(BackendFailure(message: L10n.t("backend.error.switching_target")))); return }
+        guard !isRestarting else {
+            DispatchQueue.main.async {
+                completion(.failure(BackendFailure(message: L10n.t("backend.error.switching_target"))))
+            }
+            return
+        }
         #if NATIVE_UI_TEST
         if let fixtureReply { let reply = fixtureReply(payload); DispatchQueue.main.async { if reply["ok"] as? Bool == false { completion(.failure(BackendFailure(message: reply["error"] as? String ?? L10n.t("assistant.action_incomplete", fallback: "操作未完成")))) } else { completion(.success(reply)) } }; return }
         #endif
         let route = Self.commandChannel(for: payload)
-        let useControlThrottle = route == .throttledReadOnly
-        let channel = (route == .urgentControl || useControlThrottle) ? controlQueue : queue
+        let semaphore: DispatchSemaphore?
+        let channel: DispatchQueue
+        switch route {
+        case .urgentControl:
+            semaphore = nil
+            channel = controlQueue
+        case .fastReadOnly:
+            semaphore = fastReadSemaphore
+            channel = fastReadQueue
+        case .throttledReadOnly:
+            semaphore = controlSemaphore
+            channel = controlQueue
+        case .serialWrite:
+            semaphore = nil
+            channel = queue
+        }
         channel.async { [self] in
-            if useControlThrottle { controlSemaphore.wait() }
-            defer { if useControlThrottle { controlSemaphore.signal() } }
+            if let semaphore {
+                let waitResult = semaphore.wait(timeout: .now() + 8.0)
+                if waitResult == .timedOut {
+                    DispatchQueue.main.async {
+                        completion(.failure(BackendFailure(message: L10n.t("backend.error.busy", fallback: "后台响应繁忙，请稍候重试。"), retryable: true)))
+                    }
+                    return
+                }
+            }
+            defer { semaphore?.signal() }
             let result = Result { try request(payload) }
             DispatchQueue.main.async {
                 guard requestGeneration == self.generation else {
@@ -343,8 +463,8 @@ final class BackendBridge {
     func request(_ payload: [String: Any]) throws -> [String: Any] {
         var last: BackendFailure?
         let isBooting = isOwnedProcessRunning
-        let maxAttempts = isBooting ? 12 : 3
-        let delays: [useconds_t] = [18_000, 25_000, 35_000, 50_000, 70_000, 95_000, 130_000, 170_000, 220_000]
+        let maxAttempts = isBooting ? 16 : 3
+        let delays: [useconds_t] = [18_000, 25_000, 35_000, 50_000, 70_000, 95_000, 130_000, 170_000, 220_000, 280_000, 350_000]
         for attempt in 0..<maxAttempts {
             do { return try performRequest(payload) }
             catch let failure as BackendFailure {
@@ -411,6 +531,18 @@ final class BackendBridge {
                 Darwin.close(fd); throw BackendFailure(message: L10n.t("backend.error.not_connected", fallback: "后台尚未连接。请稍候，或点击重新连接。"), retryable: true)
             }
         }
+        // Verify Unix domain socket peer belongs to the current user (defense in depth alongside 0700 state dir).
+        var peerUid: uid_t = 0
+        var peerGid: gid_t = 0
+        let peerCheck = getpeereid(fd, &peerUid, &peerGid)
+        if peerCheck != 0 {
+            Darwin.close(fd)
+            throw BackendFailure(message: L10n.t("backend.error.not_connected", fallback: "后台尚未连接。请稍候，或点击重新连接。"), retryable: true)
+        }
+        guard peerUid == getuid() else {
+            Darwin.close(fd)
+            throw BackendFailure(message: L10n.t("backend.error.socket_open", fallback: "无法建立本机连接"), retryable: false)
+        }
         // Keep nonblocking mode: send/recv deadlines must survive peer backpressure.
         return fd
     }
@@ -469,8 +601,11 @@ final class BackendBridge {
     /// so an in-flight long command cannot block shutdown, and guarantees `child` termination
     /// and `completion` callback on the main thread within `timeout` seconds.
     func forceStop(timeout: TimeInterval = 2.0, completion: @escaping () -> Void) {
-        generation += 1
-        isRestarting = true
+        stateLock.withLock {
+            _generation += 1
+            _isLaunching = false
+            _isRestarting = true
+        }
         #if NATIVE_UI_TEST
         DispatchQueue.main.async {
             self.isRestarting = false
@@ -481,11 +616,15 @@ final class BackendBridge {
         let pid = targetChild?.processIdentifier ?? 0
         let lock = NSLock()
         var completed = false
+        var timeoutItem: DispatchWorkItem?
         let finish: () -> Void = {
             lock.lock()
             let shouldRun = !completed
             completed = true
+            let pendingTimeout = timeoutItem
+            timeoutItem = nil
             lock.unlock()
+            pendingTimeout?.cancel()
             if shouldRun {
                 DispatchQueue.main.async {
                     self.isRestarting = false
@@ -493,13 +632,27 @@ final class BackendBridge {
                 }
             }
         }
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout + 0.4) {
-            if let targetChild, targetChild.isRunning {
-                targetChild.terminate()
-                if pid > 0 { _ = Darwin.kill(pid, SIGKILL) }
+        let watchdog = DispatchWorkItem { [weak self] in
+            lock.lock()
+            let alreadyDone = completed
+            lock.unlock()
+            if !alreadyDone, pid > 0 {
+                _ = Darwin.kill(pid, SIGTERM)
+                let graceDeadline = Date().addingTimeInterval(1.2)
+                while targetChild?.isRunning == true && Date() < graceDeadline {
+                    usleep(30_000)
+                }
+                if targetChild?.isRunning == true {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
             }
+            self?.closeStdinLifeline()
             finish()
         }
+        lock.lock()
+        timeoutItem = watchdog
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout + 0.4, execute: watchdog)
         controlQueue.async { [self] in
             if let targetChild, targetChild.isRunning {
                 let stopDeadline = Date().addingTimeInterval(min(1.2, max(0.3, timeout * 0.6)))
@@ -517,7 +670,7 @@ final class BackendBridge {
                 }
                 if targetChild.isRunning {
                     targetChild.terminate()
-                    let termDeadline = Date().addingTimeInterval(0.25)
+                    let termDeadline = Date().addingTimeInterval(1.2)
                     while targetChild.isRunning && Date() < termDeadline {
                         usleep(25_000)
                     }
@@ -526,6 +679,7 @@ final class BackendBridge {
                     }
                 }
             }
+            closeStdinLifeline()
             finish()
         }
         #endif

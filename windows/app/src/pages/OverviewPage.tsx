@@ -1,43 +1,45 @@
+import { OverviewUsageBentoRow } from './overview/OverviewUsageBentoRow';
+import {
+  resolveHeroQuotaRefreshError,
+  resolveOverviewQuotaScope,
+  type ScopedQuotaRefreshError,
+  shouldApplyScopedQuotaRefreshError,
+  shouldClearScopedQuotaRefreshError,
+  shouldShowOverviewPrivacyToggle,
+} from './overview/overview-state';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronRight,
   Eye,
   EyeOff,
   HardDrive,
-  Languages,
   LayoutDashboard,
   RotateCw,
   Server,
   WifiOff,
 } from 'lucide-react';
 import { DebugPortBanner } from '../components/DebugPortBanner';
-import { BrandIcons } from '../components/ModelIcon';
 import { QuotaGroupsGrid } from '../components/QuotaBar';
 import { TierBadge } from '../components/TierBadge';
-import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
+import { type TrendBarPoint } from '../components/TrendChart';
 import { useApp } from '../context/AppContext';
 import {
+  bucketHourlyTrends,
   displayAccountIdentity,
   foldThinkingVariants,
   formatBytes,
-  formatCompactTokens,
-  formatInteger,
   formatShortDateTime,
-  formatUsd,
-  localizedModelLabel,
   maskEmail,
   normalizeTier,
-  parseHourIndex,
   sortModelsByUsage,
 } from '../lib/format';
 import {
   parseQuotaContract,
 } from '../lib/quota';
 import {
-  normalizeSshEnvironment,
+  isReachableSshState,
+  normalizeAndSortSshHosts,
   sshStateI18nKey,
   sshStatePillClass,
-  sshStateSortOrder,
 } from '../lib/ssh';
 import { MaintenanceModal } from '../sheets/MaintenanceModal';
 import type { DashboardSummaryReply } from '../lib/types';
@@ -52,18 +54,17 @@ export function OverviewPage() {
     reachable,
     status,
     dashboard,
-    accounts,
     usageByPeriod,
     maintenanceScan,
     sshEnvironments,
     remoteSyncing,
     quotaRefreshing,
     relaunching,
+    reconnecting,
     maskText,
     fetchDashboard,
     refreshAllQuotas,
     refreshRemoteEnvironments,
-    toggleLocalization,
     toggleHud,
     triggerSafeRelaunch,
     reconnectBackend,
@@ -74,24 +75,27 @@ export function OverviewPage() {
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const [selectedEnvId, setSelectedEnvId] = useState<string>('all');
   const [scopedDashboard, setScopedDashboard] = useState<DashboardSummaryReply | null>(null);
-  const [liveQuotaRefreshError, setLiveQuotaRefreshError] = useState<string>('');
+  const [liveQuotaRefreshError, setLiveQuotaRefreshError] = useState<ScopedQuotaRefreshError | null>(null);
   const [scopedEnvKey, setScopedEnvKey] = useState<string>('');
+  const [scopedLoading, setScopedLoading] = useState(false);
+  const [scopedError, setScopedError] = useState(false);
+  const [scopedRetryNonce, setScopedRetryNonce] = useState(0);
   const envFetchSeqRef = useRef(0);
+  const quotaRefreshSeqRef = useRef(0);
+  const currentQuotaScopeRef = useRef<string>('all');
+  const quotaUpdatedTsRef = useRef<number>(0);
   const prevScopedEnvRef = useRef<string>('all');
 
-  const normalizedSshHosts = useMemo(() => {
-    const fallback = t('ssh.remote_fallback');
-    return sshEnvironments
-      .map((env) =>
-        normalizeSshEnvironment(env, fallback, {
-          masked: Boolean(config.privacyMaskAccounts),
-          locale,
-        }),
-      )
-      .sort((a, b) => sshStateSortOrder(b.state) - sshStateSortOrder(a.state) || a.hostLabel.localeCompare(b.hostLabel));
-  }, [config.privacyMaskAccounts, locale, sshEnvironments, t]);
+  const normalizedSshHosts = useMemo(
+    () =>
+      normalizeAndSortSshHosts(sshEnvironments, t('ssh.remote_fallback'), {
+        masked: Boolean(config.privacyMaskAccounts),
+        locale,
+      }),
+    [config.privacyMaskAccounts, locale, sshEnvironments, t],
+  );
   const onlineSshHosts = useMemo(
-    () => normalizedSshHosts.filter((h) => h.state === 'online' || h.state === 'auth_expired'),
+    () => normalizedSshHosts.filter((h) => isReachableSshState(h.state)),
     [normalizedSshHosts],
   );
   const offlineSshCount = normalizedSshHosts.length - onlineSshHosts.length;
@@ -109,6 +113,8 @@ export function OverviewPage() {
     ) {
       prevScopedEnvRef.current = 'all';
       envFetchSeqRef.current += 1;
+      quotaRefreshSeqRef.current += 1;
+      setLiveQuotaRefreshError(null);
       setSelectedEnvId('all');
       setScopedDashboard(null);
       setScopedEnvKey('');
@@ -133,9 +139,14 @@ export function OverviewPage() {
       envFetchSeqRef.current += 1;
       setScopedDashboard(null);
       setScopedEnvKey('');
+      setScopedLoading(false);
+      setScopedError(false);
       return;
     }
-    if (!reachable) return;
+    if (!reachable) {
+      setScopedLoading(false);
+      return;
+    }
     const seq = ++envFetchSeqRef.current;
     const targetEnv = selectedEnvId;
     if (prevScopedEnvRef.current !== targetEnv) {
@@ -143,18 +154,33 @@ export function OverviewPage() {
       setScopedDashboard(null);
       setScopedEnvKey('');
     }
+    setScopedLoading(true);
+    setScopedError(false);
     let cancelled = false;
-    void fetchDashboard(false, targetEnv).then((res) => {
-      if (cancelled || envFetchSeqRef.current !== seq || !res) return;
-      setScopedDashboard(res);
-      setScopedEnvKey(targetEnv);
-    });
+    void fetchDashboard(false, targetEnv)
+      .then((res) => {
+        if (cancelled || envFetchSeqRef.current !== seq) return;
+        if (res) {
+          setScopedDashboard(res);
+          setScopedEnvKey(targetEnv);
+          setScopedError(false);
+        } else {
+          setScopedError(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled && envFetchSeqRef.current === seq) {
+          setScopedLoading(false);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [selectedEnvId, reachable, dashboardRefreshMarker, fetchDashboard]);
+  }, [selectedEnvId, reachable, dashboardRefreshMarker, scopedRetryNonce, fetchDashboard]);
 
   const handleSelectEnv = (nextEnv: string) => {
+    quotaRefreshSeqRef.current += 1;
+    setLiveQuotaRefreshError(null);
     setSelectedEnvId(nextEnv);
     setHoveredPt(null);
   };
@@ -202,13 +228,42 @@ export function OverviewPage() {
     [dashAccounts, locale, selectedSshHost],
   );
 
+  const activeQuotaScope = resolveOverviewQuotaScope(selectedEnvId, selectedSshHost?.id);
+  currentQuotaScopeRef.current = activeQuotaScope;
+
   const quotaUpdatedTs = selectedSshHost
     ? selectedSshHost.quotaLastUpdated
     : Number(dashAccounts?.quotaLastUpdated ?? dashAccounts?.lastUpdated ?? 0);
+  quotaUpdatedTsRef.current = quotaUpdatedTs;
 
-  const heroQuotaRefreshError = selectedSshHost
-    ? selectedSshHost.lastError
-    : (liveQuotaRefreshError || dashAccounts?.quotaRefreshError || dashAccounts?.quota_refresh_error || '');
+  const localBackendQuotaError = (dashAccounts?.quotaRefreshError || dashAccounts?.quota_refresh_error || '').trim();
+  const currentScopeBackendError = selectedSshHost ? selectedSshHost.lastError : localBackendQuotaError;
+
+  useEffect(() => {
+    if (
+      shouldClearScopedQuotaRefreshError({
+        liveQuotaRefreshError,
+        currentScope: activeQuotaScope,
+        quotaUpdatedTs,
+        backendError: currentScopeBackendError,
+      })
+    ) {
+      setLiveQuotaRefreshError(null);
+    }
+  }, [activeQuotaScope, currentScopeBackendError, liveQuotaRefreshError, quotaUpdatedTs]);
+
+  const showPrivacyToggle = shouldShowOverviewPrivacyToggle({
+    rawActiveEmail,
+    selectedSshHostLabel: selectedSshHost?.hostLabel,
+    sshHostCount: normalizedSshHosts.length,
+  });
+
+  const heroQuotaRefreshError = resolveHeroQuotaRefreshError({
+    selectedEnvId,
+    selectedSshHost,
+    liveQuotaRefreshError,
+    localBackendError: localBackendQuotaError,
+  });
   const heroStaleGroups = selectedSshHost
     ? []
     : (dashAccounts?.staleGroups ?? dashAccounts?.stale_groups ?? []);
@@ -231,29 +286,13 @@ export function OverviewPage() {
   }, [dashUsage, effectiveDashboard?.usageError, maskText, t]);
 
   // Build 24h hourly points
-  const hourlyPoints = useMemo<TrendBarPoint[]>(() => {
-    const rawHourly = dashUsage?.todayHourly ?? todayReport?.todayHourly ?? [];
-    const byHour = new Map<number, number>();
-    for (const item of rawHourly) {
-      const h = parseHourIndex(item);
-      if (h !== null) {
-        byHour.set(h, (byHour.get(h) ?? 0) + (Number(item.totalTokens ?? item.total_tokens ?? 0) || 0));
-      }
-    }
-    const nowHour = new Date().getHours();
-    return Array.from({ length: 24 }, (_, hour) => {
-      const hh = String(hour).padStart(2, '0');
-      const label = locale === 'en' ? `${hh}h` : `${hh}时`;
-      const tooltipLabel = t('menu_panel.trend.today_key', { time: `${hh}:00` });
-      const val = byHour.get(hour) ?? 0;
-      return {
-        label,
-        tooltipLabel,
-        value: val,
-        isFuture: val === 0 && hour > nowHour,
-      };
-    });
-  }, [dashUsage, todayReport, locale, t]);
+  const hourlyPoints = useMemo<TrendBarPoint[]>(
+    () =>
+      bucketHourlyTrends(dashUsage?.todayHourly ?? todayReport?.todayHourly ?? [], 'tokens', locale, {
+        formatTooltip: (hh) => t('menu_panel.trend.today_key', { time: `${hh}:00` }),
+      }),
+    [dashUsage, todayReport, locale, t],
+  );
 
   const peakPoint = useMemo(() => {
     let best: TrendBarPoint | null = null;
@@ -282,51 +321,21 @@ export function OverviewPage() {
   const todayReqs = dashUsage?.requestCount ?? todayReport?.summary?.requestCount ?? 0;
   const totalReqs = dashUsage?.totalRequestCount ?? 0;
 
-  const isNativeUpstream = status.localizationState === 'native_upstream';
-  const translationOn = !isNativeUpstream && status.translationEnabled !== false && status.mode !== 'paused';
   const hudOn = status.hudEnabled !== false;
-  const showQuickLocalizationToggle = !isNativeUpstream && locale !== 'en' && status.locale !== 'en';
 
   const reclaimableBytes =
     (maintenanceScan?.buckets?.runtimeCache?.clearableBytes ?? maintenanceScan?.safeBytes ?? 0);
 
-  const isConnectedByState =
-    status.connectionState === 'connected' ||
-    (!status.connectionState && (status.windows ?? 0) > 0);
-  const isConnectedNativeZh = isNativeUpstream && isConnectedByState;
-  const isConnectedHudOnly =
-    status.mode === 'paused' &&
-    isConnectedByState &&
-    (status.hudState === 'active' || (!status.hudState && hudOn));
-
   const statusPill = (() => {
     if (!reachable) return { label: t('status.disconnected'), cls: 'gb-pill-danger' };
-    if (isConnectedNativeZh) {
-      return { label: t('status.connected_native_zh'), cls: 'gb-pill-success' };
-    }
     switch (status.mode) {
       case 'connected':
-      case 'adaptive':
         return {
           label: t('status.connected'),
           cls: 'gb-pill-success',
         };
       case 'debug-port-missing':
         return { label: t('status.debug_port_missing'), cls: 'gb-pill-warning' };
-      case 'unsupported':
-        return { label: t('status.unsupported'), cls: 'gb-pill-warning' };
-      case 'legacy-blocked':
-        return { label: t('status.legacy_blocked'), cls: 'gb-pill-danger' };
-      case 'paused':
-        if (status.localizationState === 'disabled_by_locale') {
-          return isConnectedByState
-            ? { label: t('status.connected_english'), cls: 'gb-pill-blue' }
-            : { label: t('status.english_mode'), cls: 'gb-pill-neutral' };
-        }
-        if (isConnectedHudOnly) {
-          return { label: t('status.connected_hud_only'), cls: 'gb-pill-blue' };
-        }
-        return { label: t('status.paused'), cls: 'gb-pill-neutral' };
       case 'waiting':
       case 'waiting-window':
       case 'waiting-app':
@@ -344,33 +353,20 @@ export function OverviewPage() {
           <h1 className="gb-page-title">{t('overview.title')}</h1>
           <span className={`gb-pill ${statusPill.cls}`}>{statusPill.label}</span>
           {!reachable && (
-            <button type="button" className="gb-btn gb-btn-sm" onClick={() => void reconnectBackend()}>
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              disabled={reconnecting}
+              onClick={() => void reconnectBackend()}
+            >
               <WifiOff size={12} />
               <span>{t('common.reconnect')}</span>
             </button>
           )}
         </div>
 
-        {/* Compact Quick Toggles: Bilingual Hot-Injection / HUD / Quick Cache Maintenance */}
+        {/* Compact Quick Toggles: HUD / Quick Cache Maintenance */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          {showQuickLocalizationToggle && (
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={!reachable}
-              style={
-                translationOn
-                  ? { background: 'var(--blue-soft)', color: 'var(--blue-text)', borderColor: 'var(--blue-border)' }
-                  : undefined
-              }
-              onClick={() => void toggleLocalization(!translationOn)}
-              title={t('settings.translation.subtitle')}
-            >
-              <Languages size={12} />
-              <span>{translationOn ? '汉化已开' : '汉化已关'}</span>
-            </button>
-          )}
-
           <button
             type="button"
             className="gb-btn gb-btn-sm"
@@ -544,7 +540,7 @@ export function OverviewPage() {
                   </span>
                 </span>
               )}
-              {rawActiveEmail && (
+              {showPrivacyToggle && (
                 <button
                   type="button"
                   className="gb-btn gb-privacy-eye-btn gb-icon-btn"
@@ -586,15 +582,32 @@ export function OverviewPage() {
             className="gb-btn gb-btn-sm"
             disabled={!reachable || (selectedSshHost ? remoteSyncing : quotaRefreshing)}
             onClick={() => {
-              setLiveQuotaRefreshError('');
+              const targetScope = activeQuotaScope;
+              const seq = ++quotaRefreshSeqRef.current;
+              const tsAtStart = quotaUpdatedTsRef.current;
+              setLiveQuotaRefreshError((prev) => (prev && prev.scope === targetScope ? null : prev));
               void (selectedSshHost
                 ? refreshRemoteEnvironments(selectedSshHost.id, { rethrow: true })
                 : refreshAllQuotas({ rethrow: true })
-              ).catch(
-                (err: unknown) => {
-                  setLiveQuotaRefreshError(err instanceof Error ? err.message : String(err));
-                },
-              );
+              ).catch((err: unknown) => {
+                if (
+                  !shouldApplyScopedQuotaRefreshError({
+                    requestSeq: seq,
+                    currentSeq: quotaRefreshSeqRef.current,
+                    targetScope,
+                    currentScope: currentQuotaScopeRef.current,
+                  })
+                ) {
+                  return;
+                }
+                const message = (err instanceof Error ? err.message : String(err)).trim();
+                if (!message) return;
+                setLiveQuotaRefreshError({
+                  scope: targetScope,
+                  message,
+                  quotaUpdatedTsAtError: Math.max(tsAtStart, quotaUpdatedTsRef.current),
+                });
+              });
             }}
           >
             <RotateCw
@@ -651,6 +664,32 @@ export function OverviewPage() {
         )}
       </div>
 
+      {selectedEnvId !== 'all' && !effectiveDashboard && scopedError && (
+        <div
+          className="gb-subcard"
+          data-testid="win-overview-scoped-error"
+          style={{
+            padding: '8px 12px',
+            fontSize: 11.5,
+            color: 'var(--warning)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>{t('overview.usage.stats_unavailable')}</span>
+          <button
+            type="button"
+            className="gb-btn gb-btn-sm"
+            disabled={!reachable || scopedLoading}
+            onClick={() => setScopedRetryNonce((n) => n + 1)}
+          >
+            {t('insights.ui.retry')}
+          </button>
+        </div>
+      )}
+
       {usageQualityNotice && (
         <div
           className="gb-subcard"
@@ -671,224 +710,26 @@ export function OverviewPage() {
         </div>
       )}
 
-      {/* 3 KPI Metric Cards */}
-      <div className="gb-overview-kpi-grid">
-        <div
-          className="gb-card gb-card-interactive"
-          style={{ padding: '14px 16px', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6 }}
-          onClick={() => setActivePage('usage')}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-secondary)', flex: 1, minWidth: 0 }} className="gb-ellipsis-text">
-              {t('overview.metric.today_tokens')}
-            </span>
-            <ChevronRight size={13} style={{ color: 'var(--text-tertiary)', opacity: 0.65, flexShrink: 0 }} />
-          </div>
-          <div className="gb-display-num" style={{ fontSize: 26, fontWeight: 700, lineHeight: 1.15 }}>
-            {formatCompactTokens(todayTokens, locale, true)}
-          </div>
-          <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-            {totalTokens > 0
-              ? t('overview.metric.total_tokens', { tokens: formatCompactTokens(totalTokens, locale) })
-              : t('overview.metric.total_tokens_placeholder')}
-          </div>
-        </div>
-
-        <div
-          className="gb-card gb-card-interactive"
-          style={{ padding: '14px 16px', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6 }}
-          onClick={() => setActivePage('usage')}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-secondary)', flex: 1, minWidth: 0 }} className="gb-ellipsis-text">
-              {t('overview.metric.today_cost')}
-            </span>
-            <ChevronRight size={13} style={{ color: 'var(--text-tertiary)', opacity: 0.65, flexShrink: 0 }} />
-          </div>
-          <div className="gb-display-num" style={{ fontSize: 26, fontWeight: 700, lineHeight: 1.15 }}>
-            {formatUsd(todayCost)}
-          </div>
-          <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-            {totalCost > 0
-              ? t('overview.metric.total_cost', { cost: formatUsd(totalCost) })
-              : t('overview.metric.total_cost_placeholder')}
-          </div>
-        </div>
-
-        <div
-          className="gb-card gb-card-interactive"
-          style={{ padding: '14px 16px', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6 }}
-          onClick={() => setActivePage('usage')}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-secondary)', flex: 1, minWidth: 0 }} className="gb-ellipsis-text">
-              {t('overview.metric.today_requests')}
-            </span>
-            <ChevronRight size={13} style={{ color: 'var(--text-tertiary)', opacity: 0.65, flexShrink: 0 }} />
-          </div>
-          <div className="gb-display-num" style={{ fontSize: 26, fontWeight: 700, lineHeight: 1.15 }}>
-            {formatInteger(todayReqs, locale)}
-          </div>
-          <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-            {totalReqs > 0
-              ? t('overview.metric.total_requests', { count: formatInteger(totalReqs, locale) })
-              : t('overview.metric.total_requests_placeholder')}
-          </div>
-        </div>
-      </div>
-
-      {/* 2-Column Bento Row: Hourly Trend + Active Models */}
-      <div className="gb-overview-bento-grid">
-        {/* Left: Today's Hourly Usage */}
-        <div className="gb-card" style={{ padding: 15, display: 'flex', flexDirection: 'column', gap: 9 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('overview.trend.title')}</span>
-            <span className="tabular" style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
-              {peakPoint
-                ? t('overview.trend.peak_badge', {
-                    label: peakPoint.label,
-                    peak: formatCompactTokens(peakPoint.value, locale),
-                  })
-                : t('overview.trend.24h_badge')}
-            </span>
-          </div>
-
-          <div className="gb-divider" />
-
-          {peakPoint && peakPoint.value > 0 && (
-            <div className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)', minHeight: 16 }}>
-              {activeTrendPoint
-                ? activeTrendPoint.isFuture
-                  ? t('menu_panel.hover.future', { label: activeTrendPoint.tooltipLabel })
-                  : t('menu_panel.hover.tokens', {
-                      label: activeTrendPoint.tooltipLabel,
-                      tokens: formatCompactTokens(activeTrendPoint.value, locale, true),
-                    })
-                : ''}
-            </div>
-          )}
-
-          <TrendChart
-            points={hourlyPoints}
-            metric="tokens"
-            locale={locale}
-            height={118}
-            onHover={setHoveredPt}
-          />
-        </div>
-
-        {/* Right: Today's Active Models */}
-        <div className="gb-card" style={{ padding: 15, display: 'flex', flexDirection: 'column', gap: 9 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('overview.bento.active_models')}</span>
-            <span className="tabular" style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
-              {activeModels.length === 0
-                ? t('overview.bento.no_calls_badge')
-                : activeModels.length > 2
-                ? t('overview.bento.top2_of_n', { count: activeModels.length })
-                : t('overview.bento.n_models', { count: activeModels.length })}
-            </span>
-          </div>
-
-          <div className="gb-divider" />
-
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              flex: 1,
-              justifyContent: activeModels.length === 0 ? 'center' : 'flex-start',
-            }}
-          >
-            {activeModels.length === 0 ? (
-              <div
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  textAlign: 'center',
-                  gap: 4,
-                  padding: '14px 12px',
-                  minHeight: 112,
-                }}
-              >
-                <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
-                  {t('overview.bento.empty_title')}
-                </span>
-                <span style={{ fontSize: 11, color: 'var(--text-secondary)', opacity: 0.85 }}>
-                  {t('overview.bento.empty_sub')}
-                </span>
-              </div>
-            ) : (
-              activeModels.slice(0, 2).map((item, idx) => {
-                const share = totalModelTokens > 0 ? item.totalTokens / totalModelTokens : 1;
-                const sharePct = Math.round(share * 100);
-                const costStr = item.estimatedUsd > 0 ? ` · ${formatUsd(item.estimatedUsd)}` : '';
-                return (
-                  <div key={item.model}>
-                    {idx > 0 && <div className="gb-divider" />}
-                    <div
-                      className="gb-bento-row-hover"
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 5,
-                        cursor: 'pointer',
-                      }}
-                      onClick={() => setActivePage('usage')}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                          <BrandIcons modelId={item.modelId} fallbackName={localizedModelLabel(item.model, locale)} size={14} isDark={isDark} />
-                          <span
-                            style={{
-                              fontSize: 12.5,
-                              fontWeight: 600,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {localizedModelLabel(item.model, locale)}
-                          </span>
-                        </div>
-                        <span className="tabular" style={{ fontSize: 11.5, fontWeight: 600, flexShrink: 0 }}>
-                          {t('overview.bento.tokens_trailing', {
-                            tokens: formatCompactTokens(item.totalTokens, locale),
-                          })}
-                        </span>
-                      </div>
-                      <div style={{ height: 4.5, borderRadius: 999, background: 'var(--track)', overflow: 'hidden' }}>
-                        <div
-                          style={{
-                            width: `${Math.max(4, Math.min(100, share * 100))}%`,
-                            height: '100%',
-                            borderRadius: 999,
-                            background: 'linear-gradient(90deg, var(--bar-grad-top) 0%, var(--bar-grad-bottom) 100%)',
-                          }}
-                        />
-                      </div>
-                      <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                        {activeModels.length === 1
-                          ? t('overview.bento.model_sub_single', {
-                              reqs: formatInteger(item.requestCount, locale),
-                              cost: costStr,
-                            })
-                          : t('overview.bento.model_sub_multi', {
-                              reqs: formatInteger(item.requestCount, locale),
-                              share: sharePct > 0 ? t('overview.bento.share_pct', { pct: sharePct }) : '',
-                              cost: costStr,
-                            })}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-      </div>
+      <OverviewUsageBentoRow
+        locale={locale}
+        isDark={isDark}
+        t={t}
+        setActivePage={setActivePage}
+        hideMetrics={selectedEnvId !== 'all' && !effectiveDashboard && (scopedLoading || scopedError)}
+        loadingMetrics={selectedEnvId !== 'all' && !effectiveDashboard && scopedLoading}
+        todayTokens={todayTokens}
+        totalTokens={totalTokens}
+        todayCost={todayCost}
+        totalCost={totalCost}
+        todayReqs={todayReqs}
+        totalReqs={totalReqs}
+        hourlyPoints={hourlyPoints}
+        peakPoint={peakPoint}
+        activeTrendPoint={activeTrendPoint}
+        setHoveredPt={setHoveredPt}
+        activeModels={activeModels}
+        totalModelTokens={totalModelTokens}
+      />
 
       <MaintenanceModal open={maintenanceOpen} onClose={() => setMaintenanceOpen(false)} />
     </div>

@@ -4,23 +4,25 @@ use std::ptr;
 
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PATH_NOT_FOUND,
-    GetLastError,
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PATH_NOT_FOUND,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, IsValidSid,
-    OWNER_SECURITY_INFORMATION,
+    GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorOwner, IsValidSid, OWNER_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    CreateFileW, GetFileAttributesW, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+    GetLongPathNameW, ReadFile, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TYPE_DISK, GetFileAttributesW, GetFileInformationByHandle, GetFileType,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, ReadFile,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::error::HelperError;
-use crate::util::{OwnedHandle, TokenOwnerBuffer, TokenUserBuffer, to_wide_null, zeroize_bytes};
+use crate::pipe::policy::is_allowed_file_owner_sid;
+use crate::util::{
+    process_integrity_rid, to_wide_null, zeroize_bytes, OwnedHandle, TokenOwnerBuffer, TokenUserBuffer,
+};
 
 const MAX_SECURITY_DESCRIPTOR_BYTES: usize = 64 * 1024;
 const MAX_SAFE_READ_BYTES: usize = 16 * 1024 * 1024;
@@ -111,6 +113,97 @@ fn verify_ancestors_no_reparse_point(target: &str) -> Result<(), HelperError> {
     Ok(())
 }
 
+fn normalize_local_win_path_for_compare(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        s = stripped.to_string();
+    }
+    // Collapse redundant backslashes while preserving drive prefix like `C:\`
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for ch in s.chars() {
+        if ch == '\\' {
+            if !prev_slash {
+                out.push('\\');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    // Drop standalone `.` segments (e.g. `C:\a\.\b` -> `C:\a\b`)
+    let mut parts: Vec<&str> = Vec::new();
+    for (idx, seg) in out.split('\\').enumerate() {
+        if idx > 0 && seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    let mut normalized = parts.join("\\");
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    if normalized.len() == 2 && normalized.as_bytes().get(1) == Some(&b':') {
+        normalized.push('\\');
+    }
+    normalized.to_lowercase()
+}
+
+fn expand_long_path_without_following_links(target: &str) -> String {
+    let target_w = to_wide_null(target);
+    let needed = unsafe { GetLongPathNameW(target_w.as_ptr(), ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return target.to_string();
+    }
+    let mut buf = vec![0u16; needed as usize + 1];
+    let written = unsafe { GetLongPathNameW(target_w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if written == 0 || written as usize >= buf.len() {
+        return target.to_string();
+    }
+    String::from_utf16_lossy(&buf[..written as usize])
+}
+
+/// Post-open verification: resolve the exact opened handle's normalized path via `GetFinalPathNameByHandleW`
+/// and assert it matches the requested local path (with 8.3 short-name expansion only), closing any TOCTOU
+/// window where an ancestor directory was swapped for a junction/symlink before `CreateFileW`.
+fn verify_handle_final_path_matches(handle: &OwnedHandle, expected_path: &str) -> Result<(), HelperError> {
+    let needed =
+        unsafe { GetFinalPathNameByHandleW(handle.as_raw(), ptr::null_mut(), 0, FILE_NAME_NORMALIZED) };
+    if needed == 0 || needed > 32_768 {
+        let err = unsafe { GetLastError() };
+        return Err(HelperError::win32("GetFinalPathNameByHandleW", err));
+    }
+    let mut buf = vec![0u16; needed as usize + 1];
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            handle.as_raw(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FILE_NAME_NORMALIZED,
+        )
+    };
+    if written == 0 || written as usize >= buf.len() {
+        let err = unsafe { GetLastError() };
+        return Err(HelperError::win32("GetFinalPathNameByHandleW", err));
+    }
+    let final_raw = String::from_utf16_lossy(&buf[..written as usize]);
+    let final_norm = normalize_local_win_path_for_compare(&final_raw);
+    let expected_norm = normalize_local_win_path_for_compare(expected_path);
+    if final_norm == expected_norm {
+        return Ok(());
+    }
+    let expanded_expected = expand_long_path_without_following_links(expected_path);
+    let expanded_norm = normalize_local_win_path_for_compare(&expanded_expected);
+    if final_norm == expanded_norm {
+        return Ok(());
+    }
+    Err(HelperError::new(
+        "UNSAFE_FILE",
+        "resolved handle path diverges from target path (possible ancestor reparse point)",
+    ))
+}
+
 fn verify_handle_owned_by_current_user(handle: &OwnedHandle) -> Result<bool, HelperError> {
     let mut needed: u32 = 0;
     let probe_ok = unsafe {
@@ -175,28 +268,28 @@ fn verify_handle_owned_by_current_user(handle: &OwnedHandle) -> Result<bool, Hel
         return Ok(false);
     }
 
+    let owner_sid_len = unsafe { GetLengthSid(owner_sid) } as usize;
+    let owner_sid_bytes = if owner_sid_len >= 8 {
+        Some(unsafe { std::slice::from_raw_parts(owner_sid as *const u8, owner_sid_len) })
+    } else {
+        None
+    };
+
     let self_user = TokenUserBuffer::from_current_process()
         .map_err(|err| HelperError::win32("GetTokenInformation(self)", err))?;
     let self_sid = self_user
-        .sid_ptr()
+        .sid_bytes()
         .ok_or_else(|| HelperError::new("WIN32_ERROR", "failed to resolve current user SID"))?;
+    let self_owner = TokenOwnerBuffer::from_current_process().ok();
+    let self_owner_sid = self_owner.as_ref().and_then(TokenOwnerBuffer::sid_bytes);
+    let self_il = process_integrity_rid(unsafe { GetCurrentProcess() });
 
-    if unsafe { EqualSid(self_sid, owner_sid) != 0 } {
-        return Ok(true);
-    }
-
-    // In elevated Windows sessions (e.g. UAC admin), files created by the current process are
-    // stamped with the process token's default `TokenOwner` SID (commonly BUILTIN\Administrators)
-    // instead of `TokenUser`. For standard non-elevated users, `TokenOwner == TokenUser`.
-    if let Ok(self_owner) = TokenOwnerBuffer::from_current_process() {
-        if let Some(token_owner_sid) = self_owner.sid_ptr() {
-            if unsafe { EqualSid(token_owner_sid, owner_sid) != 0 } {
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(false)
+    Ok(is_allowed_file_owner_sid(
+        owner_sid_bytes,
+        Some(self_sid),
+        self_owner_sid,
+        self_il,
+    ))
 }
 
 /// Validate that `target` is a canonical-form local drive absolute path (e.g. `C:\dir\file.json`),
@@ -249,9 +342,6 @@ pub fn read_safe_file(path: &str, max_bytes: usize) -> Result<ReadSafeFileRespon
         ));
     }
 
-    validate_local_drive_file_path(trimmed)?;
-    verify_ancestors_no_reparse_point(trimmed)?;
-
     let path_w = to_wide_null(trimmed);
     let raw = unsafe {
         CreateFileW(
@@ -295,6 +385,7 @@ pub fn read_safe_file(path: &str, max_bytes: usize) -> Result<ReadSafeFileRespon
             "target is a reparse point or directory",
         ));
     }
+    verify_handle_final_path_matches(&handle, trimmed)?;
     let file_size = ((file_info.nFileSizeHigh as u64) << 32) | (file_info.nFileSizeLow as u64);
     if file_size > max_bytes as u64 {
         return Err(HelperError::new("FILE_TOO_LARGE", "file exceeds maxBytes limit"));
@@ -418,6 +509,7 @@ pub fn check_file_owner(path: &str) -> Result<CheckFileOwnerResponse, HelperErro
             reason: Some("reparse_point".to_string()),
         });
     }
+    verify_handle_final_path_matches(&handle, trimmed)?;
 
     let same_owner = verify_handle_owned_by_current_user(&handle)?;
     Ok(CheckFileOwnerResponse {
@@ -441,22 +533,13 @@ mod tests {
     fn rejects_empty_and_nul_paths() {
         assert_eq!(check_file_owner("").unwrap_err().code, "INVALID_ARGS");
         assert_eq!(check_file_owner("   ").unwrap_err().code, "INVALID_ARGS");
-        assert_eq!(
-            check_file_owner("C:\\foo\0bar").unwrap_err().code,
-            "INVALID_ARGS"
-        );
+        assert_eq!(check_file_owner("C:\\foo\0bar").unwrap_err().code, "INVALID_ARGS");
     }
 
     #[test]
     fn verifies_newly_created_temp_file_owned_by_current_user() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "gb-owner-test-{}-{nanos}.json",
-            std::process::id()
-        ));
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("gb-owner-test-{}-{nanos}.json", std::process::id()));
         std::fs::write(&path, b"{}").expect("write temp file");
         let res = check_file_owner(&path.to_string_lossy()).expect("check_file_owner");
         let _ = std::fs::remove_file(&path);
@@ -468,14 +551,9 @@ mod tests {
 
     #[test]
     fn read_safe_file_reads_newly_created_temp_file() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "gb-safe-read-test-{}-{nanos}.json",
-            std::process::id()
-        ));
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("gb-safe-read-test-{}-{nanos}.json", std::process::id()));
         let payload = br#"{"hello":"world"}"#;
         std::fs::write(&path, payload).expect("write temp file");
         let res = read_safe_file(&path.to_string_lossy(), 1024).expect("read_safe_file");

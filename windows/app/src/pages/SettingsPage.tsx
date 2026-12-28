@@ -1,38 +1,34 @@
+import {
+  hasRedactedProxyPlaceholder,
+  resolveProxyStatusView,
+  stripProxyCredentials,
+  validateManualProxyInput,
+} from './settings/proxy-helpers';
+import { SettingsEnhancementsAndSync } from './settings/SettingsEnhancementsAndSync';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search } from 'lucide-react';
 import {
-  BarChart3,
-  BookOpen,
-  DollarSign,
   FolderOpen,
   Globe,
   HardDrive,
-  Languages,
-  Network,
   PanelLeft,
   Power,
   Rocket,
-  RotateCw,
-  Server,
   SunMoon,
   Terminal,
   Type,
 } from 'lucide-react';
 import { ToggleSwitch } from '../components/ToggleSwitch';
 import { useAppActions, useAppShell, useLiveStatus } from '../context/AppContext';
-import { displayAccountIdentity, formatBytes, formatShortDateTime } from '../lib/format';
+import { formatBytes, } from '../lib/format';
 import {
-  normalizeSshEnvironment,
+  isReachableSshState,
+  normalizeAndSortSshHosts,
   redactProxyUrl,
-  sshStateI18nKey,
-  sshStatePillClass,
-  sshStateSortOrder,
 } from '../lib/ssh';
 import { backendRequest, detectWincExePath, getAutostart, listSystemFonts, pickWincExecutable, setAutostart } from '../lib/tauri';
 import type {
-  DictionarySyncReply,
-  DictionarySyncStatus,
   LanguageSetting,
   PricingPayload,
   ProxyMode,
@@ -352,91 +348,6 @@ const REFRESH_OPTIONS = [
   { value: 60, key: 'settings.refresh.60m' },
 ];
 
-const DISALLOWED_BARE_PROXY_SCHEMES = /^(?:socks5h?|socks4a?|socks|https?|ftp|file):/i;
-
-function decodeProxyUserInfoSafe(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function hasRedactedProxyPlaceholder(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  const schemeIdx = trimmed.indexOf('://');
-  const rest = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
-  const delimIdx = rest.search(/[/?#]/);
-  const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
-  const atIdx = authority.lastIndexOf('@');
-  if (atIdx < 0) return false;
-  const userInfo = authority.slice(0, atIdx);
-  const lower = userInfo.toLowerCase();
-  return (
-    lower.includes('[redacted]') ||
-    lower.includes('%5bredacted%5d') ||
-    decodeProxyUserInfoSafe(userInfo).toLowerCase().includes('[redacted]')
-  );
-}
-
-/**
- * Strip embedded userinfo from a proxy URL so UI draft fields never display or resubmit redacted placeholders.
- */
-function stripProxyCredentials(raw?: string | null): string {
-  if (!raw) return '';
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  const schemeIdx = trimmed.indexOf('://');
-  const schemePrefix = schemeIdx >= 0 ? `${trimmed.slice(0, schemeIdx).toLowerCase()}://` : '';
-  const rest = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
-  const delimIdx = rest.search(/[/?#]/);
-  const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
-  const atIdx = authority.lastIndexOf('@');
-  if (atIdx < 0) return `${schemePrefix}${authority}`;
-  return `${schemePrefix}${authority.slice(atIdx + 1)}`;
-}
-
-function validateManualProxyInput(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
-  let candidate: string;
-  if (trimmed.includes('://')) {
-    const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
-    if (!schemeMatch || !schemeMatch[1]) return false;
-    const scheme = schemeMatch[1].toLowerCase();
-    if (scheme !== 'http' && scheme !== 'https') return false;
-    candidate = trimmed;
-  } else {
-    if (DISALLOWED_BARE_PROXY_SCHEMES.test(trimmed)) return false;
-    candidate = `http://${trimmed}`;
-  }
-  if (hasRedactedProxyPlaceholder(candidate)) return false;
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    if (!parsed.hostname) return false;
-    if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) return false;
-    const decodedUser = decodeProxyUserInfoSafe(parsed.username).toLowerCase();
-    const decodedPass = decodeProxyUserInfoSafe(parsed.password).toLowerCase();
-    if (decodedUser.includes('[redacted]') || decodedPass.includes('[redacted]')) return false;
-    const afterScheme = candidate.slice(candidate.indexOf('://') + 3);
-    const authority = afterScheme.split('/')[0] ?? '';
-    const hostPort = authority.includes('@') ? authority.slice(authority.lastIndexOf('@') + 1) : authority;
-    const portMatch = hostPort.startsWith('[')
-      ? hostPort.match(/^\[[^\]]+\]:(\d+)$/)
-      : hostPort.match(/^([^:]+):(\d+)$/);
-    if (!portMatch) return false;
-    const rawHostPart = hostPort.startsWith('[') ? hostPort.slice(0, hostPort.lastIndexOf(':')) : portMatch[1];
-    const rawPortPart = hostPort.startsWith('[') ? portMatch[1] : portMatch[2];
-    if (!rawHostPart || !rawPortPart) return false;
-    const port = Number.parseInt(rawPortPart, 10);
-    return Number.isInteger(port) && port >= 1 && port <= 65535;
-  } catch {
-    return false;
-  }
-}
-
 export function SettingsPage() {
   const {
     t,
@@ -460,7 +371,6 @@ export function SettingsPage() {
     updateConfig,
     setLanguage,
     setThemeMode,
-    toggleLocalization,
     toggleHud,
     updateWorkspacePrefs,
     fetchMaintenanceScan,
@@ -478,13 +388,6 @@ export function SettingsPage() {
   const [pricingChecking, setPricingChecking] = useState(false);
   const [pricingPayload, setPricingPayload] = useState<PricingPayload | null>(null);
   const [pricingOpen, setPricingOpen] = useState(false);
-  const [dictSyncBusy, setDictSyncBusy] = useState(false);
-  const [dictChecking, setDictChecking] = useState(false);
-  const [dictRestoring, setDictRestoring] = useState(false);
-  const [dictSyncStatus, setDictSyncStatus] = useState<DictionarySyncStatus | null>(null);
-  const [dictFeedback, setDictFeedback] = useState<
-    { kind: 'error'; message: string } | { kind: 'restored'; version?: string; count: number } | null
-  >(null);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
 
   const [proxyModeDraft, setProxyModeDraft] = useState<ProxyMode>(
@@ -660,11 +563,6 @@ export function SettingsPage() {
     if (reachable) {
       void fetchMaintenanceScan(7, false);
       void fetchProxy(false);
-      void backendRequest<DictionarySyncReply>({ command: 'dictionary_sync_status' })
-        .then((res) => {
-          if (res.status) setDictSyncStatus(res.status);
-        })
-        .catch(() => {});
     }
   }, [fetchMaintenanceScan, fetchProxy, reachable]);
 
@@ -683,20 +581,17 @@ export function SettingsPage() {
     }
   }, [proxyInfo?.manualUrl, config.antigravityProxyManualUrl]);
 
-  const normalizedSshHosts = useMemo(() => {
-    const fallback = t('ssh.remote_fallback');
-    return sshEnvironments
-      .map((env) =>
-        normalizeSshEnvironment(env, fallback, {
-          masked: Boolean(config.privacyMaskAccounts),
-          locale,
-        }),
-      )
-      .sort((a, b) => sshStateSortOrder(b.state) - sshStateSortOrder(a.state) || a.hostLabel.localeCompare(b.hostLabel));
-  }, [config.privacyMaskAccounts, locale, sshEnvironments, t]);
+  const normalizedSshHosts = useMemo(
+    () =>
+      normalizeAndSortSshHosts(sshEnvironments, t('ssh.remote_fallback'), {
+        masked: Boolean(config.privacyMaskAccounts),
+        locale,
+      }),
+    [config.privacyMaskAccounts, locale, sshEnvironments, t],
+  );
 
   const onlineSshCount = useMemo(
-    () => normalizedSshHosts.filter((h) => h.state === 'online' || h.state === 'auth_expired').length,
+    () => normalizedSshHosts.filter((h) => isReachableSshState(h.state)).length,
     [normalizedSshHosts],
   );
 
@@ -725,10 +620,8 @@ export function SettingsPage() {
   const antigravityRunning =
     appInfo?.antigravity?.running === true ||
     status.mode === 'connected' ||
-    status.mode === 'adaptive' ||
     status.mode === 'waiting-window' ||
-    status.mode === 'debug-port-missing' ||
-    status.mode === 'paused';
+    status.mode === 'debug-port-missing';
 
   const prevRunningRef = useRef(antigravityRunning);
   useEffect(() => {
@@ -744,98 +637,24 @@ export function SettingsPage() {
     }
   }, [proxyInfo?.runningState]);
 
-  const proxyStatus = useMemo<{ text: string; tone: 'muted' | 'warning' | 'active'; showRelaunch: boolean }>(() => {
-    if (proxyError) {
-      return { text: maskText(proxyError), tone: 'warning', showRelaunch: false };
-    }
-    if (proxyModeDraft === 'off') {
-      return {
-        text: t('settings.proxy.status.disabled'),
-        tone: 'muted',
-        showRelaunch: proxyDirtyRelaunch && antigravityRunning,
-      };
-    }
-    const source = proxyInfo?.source ?? (proxyModeDraft === 'manual' ? 'manual' : 'system');
-    const redactedEffective = redactProxyUrl(proxyInfo?.effectiveUrl);
-
-    if (proxyModeDraft === 'manual' && !proxyInfo?.effectiveUrl && !proxyManualInput.trim()) {
-      return { text: t('settings.proxy.status.manual_prompt'), tone: 'muted', showRelaunch: false };
-    }
-    if (source === 'invalid_manual') {
-      return { text: t('settings.proxy.status.invalid_manual'), tone: 'warning', showRelaunch: false };
-    }
-    if (source === 'system_unconfigured') {
-      return { text: t('settings.proxy.status.system_not_configured'), tone: 'warning', showRelaunch: false };
-    }
-    if (source === 'system_pac_unsupported') {
-      return { text: t('settings.proxy.status.system_pac'), tone: 'warning', showRelaunch: false };
-    }
-    if (source === 'system_socks_unsupported') {
-      return { text: t('settings.proxy.status.system_socks_only'), tone: 'warning', showRelaunch: false };
-    }
-    if (redactedEffective) {
-      const runtimeState = proxyInfo?.runningState;
-      const redactedActual = redactProxyUrl(proxyInfo?.runningActualUrl);
-      if (antigravityRunning && runtimeState !== 'not_running') {
-        // VC-P1-28: Never report fake green unless host/backend explicitly confirms runningState === 'matched'
-        if (!proxyDirtyRelaunch && runtimeState === 'matched') {
-          return {
-            text: t('settings.proxy.status.matched', { url: redactedActual || redactedEffective }),
-            tone: 'active',
-            showRelaunch: false,
-          };
-        }
-        if (runtimeState === 'overridden' || runtimeState === 'overridden_by_shell') {
-          return {
-            text: t('settings.proxy.status.overridden_by_shell', {
-              expected: redactedEffective,
-              actual: redactedActual || '-',
-            }),
-            tone: 'warning',
-            showRelaunch: false,
-          };
-        }
-        if (runtimeState === 'mismatch') {
-          return {
-            text: t('settings.proxy.status.mismatch', {
-              expected: redactedEffective,
-              actual: redactedActual || '-',
-            }),
-            tone: 'warning',
-            showRelaunch: true,
-          };
-        }
-        if (!proxyDirtyRelaunch && runtimeState === 'unknown') {
-          return {
-            text: t('settings.proxy.status.unknown_running', { url: redactedEffective }),
-            tone: 'warning',
-            showRelaunch: true,
-          };
-        }
-        const key =
-          proxyModeDraft === 'manual'
-            ? 'settings.proxy.status.missing_manual'
-            : 'settings.proxy.status.missing_system';
-        return {
-          text: t(key, { url: redactedEffective }),
-          tone: 'warning',
-          showRelaunch: true,
-        };
-      }
-      return {
-        text: t('settings.proxy.status.not_running', { url: redactedEffective }),
-        tone: 'active',
-        showRelaunch: false,
-      };
-    }
-    return {
-      text: proxyModeDraft === 'manual' ? t('settings.proxy.status.manual_prompt') : t('settings.proxy.status.disabled'),
-      tone: 'muted',
-      showRelaunch: false,
-    };
-  }, [antigravityRunning, maskText, proxyDirtyRelaunch, proxyError, proxyInfo, proxyManualInput, proxyModeDraft, t]);
+  const proxyStatus = useMemo(
+    () =>
+      resolveProxyStatusView({
+        proxyError,
+        proxyModeDraft,
+        proxyInfo,
+        proxyManualInput,
+        proxyDirtyRelaunch,
+        antigravityRunning,
+        maskText,
+        redactUrl: redactProxyUrl,
+        t,
+      }),
+    [antigravityRunning, maskText, proxyDirtyRelaunch, proxyError, proxyInfo, proxyManualInput, proxyModeDraft, t],
+  );
 
   const handleProxyModeChange = async (nextMode: ProxyMode) => {
+    const prevMode = proxyModeDraft;
     setProxyModeDraft(nextMode);
     setProxyError('');
     const savedEndpoint = stripProxyCredentials(proxyInfo?.manualUrl || config.antigravityProxyManualUrl);
@@ -870,6 +689,7 @@ export function SettingsPage() {
         nextMode === 'off' ? antigravityRunning : updated.runningState !== 'matched',
       );
     } catch (err) {
+      setProxyModeDraft(prevMode);
       setProxyError(err instanceof Error ? err.message : String(err));
     } finally {
       setProxyBusy(false);
@@ -950,139 +770,6 @@ export function SettingsPage() {
     }
   };
 
-  const dictSyncStatusSummary = useMemo<{ text: string; tone: 'muted' | 'warning' | 'active' }>(() => {
-    if (dictFeedback?.kind === 'error') {
-      return {
-        text: t('settings.dictionary_sync.check_failed', { error: maskText(dictFeedback.message) }),
-        tone: 'warning',
-      };
-    }
-    if (dictSyncStatus?.active && dictSyncStatus.entryCount > 0 && dictSyncStatus.latestAntigravityVersion) {
-      return {
-        text: t('settings.dictionary_sync.active_subtitle', {
-          version: dictSyncStatus.latestAntigravityVersion,
-          count: dictSyncStatus.entryCount,
-        }),
-        tone: 'active',
-      };
-    }
-    if (dictFeedback?.kind === 'restored') {
-      if (dictFeedback.count > 0 && dictFeedback.version) {
-        return {
-          text: t('settings.dictionary_sync.restored_detail', {
-            version: dictFeedback.version,
-            count: dictFeedback.count,
-          }),
-          tone: 'muted',
-        };
-      }
-      return { text: t('settings.dictionary_sync.restored'), tone: 'muted' };
-    }
-    if (
-      dictSyncStatus &&
-      !dictSyncStatus.active &&
-      dictSyncStatus.lastCheckAt > 0 &&
-      dictSyncStatus.lastCheckSuccess === true &&
-      dictSyncStatus.builtinAntigravityVersion
-    ) {
-      if (dictSyncStatus.entryCount > 0) {
-        return {
-          text: t('settings.dictionary_sync.up_to_date_detail', {
-            version: dictSyncStatus.builtinAntigravityVersion,
-            count: dictSyncStatus.entryCount,
-          }),
-          tone: 'muted',
-        };
-      }
-      return {
-        text: t('settings.dictionary_sync.up_to_date', {
-          version: dictSyncStatus.builtinAntigravityVersion,
-        }),
-        tone: 'muted',
-      };
-    }
-    return { text: t('settings.dictionary_sync.subtitle'), tone: 'muted' };
-  }, [dictFeedback, dictSyncStatus, maskText, t]);
-
-  const handleToggleDictionarySync = async (enabled: boolean) => {
-    setDictSyncBusy(true);
-    try {
-      const res = await backendRequest<DictionarySyncReply>({ command: 'dictionary_sync_set', enabled });
-      if (res.status) setDictSyncStatus(res.status);
-      if (enabled) setDictFeedback(null);
-      await updateConfig({ autoDictionarySyncEnabled: enabled });
-    } catch {
-      showToast(t('settings.dictionary_sync.update_failed'), true);
-    } finally {
-      setDictSyncBusy(false);
-    }
-  };
-
-  const handleCheckDictionaryNow = async () => {
-    if (dictChecking || dictRestoring) return;
-    setDictChecking(true);
-    try {
-      const res = await backendRequest<DictionarySyncReply>({ command: 'dictionary_sync_check' });
-      const nextStatus = res.status;
-      if (nextStatus) setDictSyncStatus(nextStatus);
-      if (res.synced) {
-        setDictFeedback(null);
-        const builtinVer =
-          nextStatus?.builtinAntigravityVersion || res.builtinAntigravityVersion || '...';
-        const latestVer =
-          nextStatus?.latestAntigravityVersion || res.latestAntigravityVersion || builtinVer;
-        const count = nextStatus?.entryCount ?? res.entryCount ?? 0;
-        const isActiveRemote =
-          Boolean(nextStatus?.active ?? res.active) && !res.upToDateWithBuiltin && !res.builtinNewerThanRemote;
-        showToast(
-          isActiveRemote
-            ? t('settings.dictionary_sync.synced', { count, version: latestVer })
-            : t('settings.dictionary_sync.up_to_date', { version: builtinVer }),
-        );
-        void refreshAll(true);
-      } else {
-        const errMsg = res.error || nextStatus?.lastSyncError || t('settings.dictionary_sync.default_error');
-        setDictFeedback({ kind: 'error', message: errMsg });
-        showToast(t('settings.dictionary_sync.check_failed', { error: errMsg }), true);
-      }
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      setDictFeedback({ kind: 'error', message: errMsg });
-      showToast(t('settings.dictionary_sync.sync_failed', { error: errMsg }), true);
-    } finally {
-      setDictChecking(false);
-    }
-  };
-
-  const handleRestoreBuiltinDictionary = async () => {
-    if (dictRestoring || dictChecking) return;
-    setDictRestoring(true);
-    try {
-      const res = await backendRequest<DictionarySyncReply>({ command: 'dictionary_sync_clear' });
-      if (res.status) setDictSyncStatus(res.status);
-      setDictFeedback({
-        kind: 'restored',
-        version: res.status?.builtinAntigravityVersion || undefined,
-        count: res.status?.entryCount ?? 0,
-      });
-      showToast(t('settings.dictionary_sync.restored'));
-      void refreshAll(true);
-    } catch (err) {
-      showToast(
-        t('settings.dictionary_sync.restore_failed', { error: err instanceof Error ? err.message : String(err) }),
-        true,
-      );
-    } finally {
-      setDictRestoring(false);
-    }
-  };
-
-  const dictAutoSyncOn = dictSyncStatus?.autoSyncEnabled ?? config.autoDictionarySyncEnabled;
-
-  const isNativeUpstream = status.localizationState === 'native_upstream';
-  const isEnglishUI = locale === 'en' || status.locale === 'en';
-  const translationOn = !isNativeUpstream && !isEnglishUI && status.translationEnabled !== false && status.mode !== 'paused';
-  const hideDictionarySyncRow = (!translationOn && !isNativeUpstream) || isEnglishUI;
   const hudOn = status.hudEnabled ?? config.hudEnabled;
 
   return (
@@ -1096,7 +783,7 @@ export function SettingsPage() {
         <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', paddingLeft: 2 }}>
           {t('settings.section.general')}
         </div>
-        <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 13 }}>
+        <div className="gb-card" style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 11 }}>
           {/* Display Language */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <div className="gb-icon-badge gb-icon-well gb-icon-well--emerald">
@@ -1218,631 +905,283 @@ export function SettingsPage() {
         </div>
       </div>
 
-      {/* Section 2: Antigravity Enhancements */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', paddingLeft: 2 }}>
-          {t('settings.section.enhance')}
-        </div>
-        <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 13 }}>
-          {/* Interface Localization Toggle */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div className="gb-icon-badge gb-icon-well gb-icon-well--blue">
-              <Languages size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.translation.title')}</div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {isNativeUpstream
-                  ? t('settings.translation.native_upstream', { locale: status.upstreamLocale || 'zh' })
-                  : isEnglishUI
-                  ? t('settings.translation.english_locale')
-                  : t('settings.translation.subtitle')}
-              </div>
-            </div>
-            <ToggleSwitch
-              checked={translationOn}
-              disabled={!reachable || isNativeUpstream || isEnglishUI || status.mode === 'unsupported'}
-              onChange={(next) => void toggleLocalization(next)}
-              ariaLabel={t('settings.translation.title')}
-            />
-          </div>
-
-          <div className="gb-divider" />
-
-          {/* Session HUD */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div className="gb-icon-badge gb-icon-well gb-icon-well--indigo">
-              <BarChart3 size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.hud.title')}</div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {t('settings.hud.subtitle')}
-              </div>
-            </div>
-            <ToggleSwitch
-              checked={hudOn}
-              disabled={!reachable}
-              onChange={(next) => void toggleHud(next)}
-              ariaLabel={t('settings.hud.title')}
-            />
-          </div>
-
-          <div className="gb-divider" />
-
-          {/* Three-Column Workspace Layout */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div className="gb-icon-badge gb-icon-well gb-icon-well--teal">
-              <PanelLeft size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>
-                {locale === 'en' ? 'Pure Three-Column Workspace Layout' : '纯三栏工作台布局'}
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {locale === 'en'
-                  ? 'Show Projects, paginated Conversations, and active Canvas side by side in Antigravity'
-                  : '在客户端内展开「项目栏 + 分页会话栏 + 主对话画布」纯三栏布局，切项目自动选中进行中会话'}
-              </div>
-            </div>
-            <ToggleSwitch
-              checked={threeColumnOn}
-              onChange={(next) => void updateWorkspacePrefs({ threeColumnEnabled: next })}
-              ariaLabel={locale === 'en' ? 'Pure Three-Column Workspace Layout' : '纯三栏工作台布局'}
-            />
-          </div>
-
-          <div className="gb-divider" />
-
-          {/* Conversation Typography Settings */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <SettingsEnhancementsAndSync
+        t={t}
+        locale={locale}
+        config={config}
+        reachable={reachable}
+        relaunching={relaunching}
+        remoteSyncing={remoteSyncing}
+        hudOn={hudOn}
+        proxyStatus={proxyStatus}
+        proxyBusy={proxyBusy}
+        proxyModeDraft={proxyModeDraft}
+        proxyManualInput={proxyManualInput}
+        proxyError={proxyError}
+        setProxyDirtyRelaunch={setProxyDirtyRelaunch}
+        setProxyManualDirtySynced={setProxyManualDirtySynced}
+        setProxyManualInput={setProxyManualInput}
+        setProxyError={setProxyError}
+        handleProxyModeChange={handleProxyModeChange}
+        handleApplyManualProxy={handleApplyManualProxy}
+        refreshOptions={REFRESH_OPTIONS}
+        pricingChecking={pricingChecking}
+        pricingBusy={pricingBusy}
+        handleCheckPricingNow={handleCheckPricingNow}
+        handleTogglePricingSync={handleTogglePricingSync}
+        normalizedSshHosts={normalizedSshHosts}
+        onlineSshCount={onlineSshCount}
+        toggleHud={toggleHud}
+        triggerSafeRelaunch={triggerSafeRelaunch}
+        updateConfig={updateConfig}
+        refreshAll={refreshAll}
+        refreshRemoteEnvironments={refreshRemoteEnvironments}
+        workspaceEnhancements={
+          <>
+            {/* Three-Column Workspace Layout */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <div className="gb-icon-badge gb-icon-well gb-icon-well--slate">
-                <Type size={14} />
+              <div className="gb-icon-badge gb-icon-well gb-icon-well--teal">
+                <PanelLeft size={14} />
               </div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 13, fontWeight: 600 }}>
-                  {locale === 'en' ? 'Conversation Typography' : '会话内容字体与字号'}
+                  {locale === 'en' ? 'Pure Three-Column Workspace Layout' : '纯三栏工作台布局'}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
                   {locale === 'en'
-                    ? 'Customize prose and code font families plus font size (12px–24px) in real time'
-                    : '分别调整对话正文与代码块字体及字号（12px–24px），修改后实时作用于对话画布'}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="gb-btn gb-btn-sm"
-                onClick={() => {
-                  void updateWorkspacePrefs({
-                    proseFontFamily: '',
-                    codeFontFamily: '',
-                    fontSizePx: 14,
-                  });
-                }}
-              >
-                {locale === 'en' ? 'Reset' : '恢复默认'}
-              </button>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, paddingLeft: 40 }}>
-              <SearchableFontPicker
-                label={locale === 'en' ? 'Prose Font' : '正文字体'}
-                locale={locale}
-                value={proseFontVal}
-                presets={PROSE_FONT_PRESETS}
-                systemFonts={systemFonts}
-                onChange={(nextVal) => void updateWorkspacePrefs({ proseFontFamily: nextVal })}
-              />
-
-              <SearchableFontPicker
-                label={locale === 'en' ? 'Code Font' : '代码块字体'}
-                locale={locale}
-                value={codeFontVal}
-                presets={CODE_FONT_PRESETS}
-                systemFonts={systemFonts}
-                onChange={(nextVal) => void updateWorkspacePrefs({ codeFontFamily: nextVal })}
-              />
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingLeft: 40 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', minWidth: 68 }}>
-                {locale === 'en' ? 'Font Size' : '会话字号'}
-              </span>
-              <input
-                type="range"
-                min={12}
-                max={24}
-                step={1}
-                style={{ flex: 1, accentColor: 'var(--blue)', cursor: 'pointer' }}
-                aria-label={locale === 'en' ? 'Font Size' : '会话字号'}
-                value={fontSizeVal}
-                onChange={(e) => void updateWorkspacePrefs({ fontSizePx: Number(e.target.value) })}
-              />
-              <span className="gb-pill" style={{ minWidth: 46, textAlign: 'center' }}>
-                {fontSizeVal}px
-              </span>
-            </div>
-          </div>
-
-          <div className="gb-divider" />
-
-          {/* Built-in Terminal Typography Settings */}
-          <div className="gb-settings-section-stack">
-            <div className="gb-settings-section-header">
-              <div className="gb-icon-badge gb-icon-well gb-icon-well--slate">
-                <Terminal size={14} />
-              </div>
-              <div className="gb-settings-section-meta">
-                <div className="gb-settings-section-title">
-                  {locale === 'en' ? 'Built-in Terminal Typography' : '内置终端字体与字号'}
-                </div>
-                <div className="gb-settings-section-desc">
-                  {locale === 'en'
-                    ? 'Customize Antigravity built-in terminal (PowerShell / shell) font family and size (10px–24px) in real time'
-                    : '调整 Antigravity 自带终端（PowerShell 等）的字体及字号（10px–24px），修改后实时同步列数与行高'}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="gb-btn gb-btn-sm"
-                onClick={() => {
-                  void updateWorkspacePrefs({
-                    terminalFontFamily: '',
-                    terminalFontSizePx: 13,
-                  });
-                }}
-              >
-                {locale === 'en' ? 'Reset' : '恢复默认'}
-              </button>
-            </div>
-
-            <div className="gb-settings-indented-field">
-              <SearchableFontPicker
-                label={locale === 'en' ? 'Terminal Font' : '终端字体'}
-                locale={locale}
-                value={terminalFontVal}
-                presets={TERMINAL_FONT_PRESETS}
-                systemFonts={systemFonts}
-                onChange={(nextVal) => void updateWorkspacePrefs({ terminalFontFamily: nextVal })}
-              />
-            </div>
-
-            <div className="gb-settings-slider-row">
-              <span className="gb-settings-slider-label">
-                {locale === 'en' ? 'Terminal Size' : '终端字号'}
-              </span>
-              <input
-                type="range"
-                min={10}
-                max={24}
-                step={1}
-                className="gb-settings-slider-input"
-                aria-label={locale === 'en' ? 'Terminal Size' : '终端字号'}
-                value={terminalFontSizeVal}
-                onChange={(e) => void updateWorkspacePrefs({ terminalFontSizePx: Number(e.target.value) })}
-              />
-              <span className="gb-pill gb-settings-slider-pill">
-                {terminalFontSizeVal}px
-              </span>
-            </div>
-          </div>
-
-          <div className="gb-divider" />
-
-          {/* Open Project with Winc */}
-          <div className="gb-settings-section-stack">
-            <div className="gb-settings-section-header">
-              <div className="gb-icon-badge gb-icon-well gb-icon-well--teal">
-                <FolderOpen size={14} />
-              </div>
-              <div className="gb-settings-section-meta">
-                <div className="gb-settings-section-title">
-                  {locale === 'en' ? 'Open Project with Winc' : '使用 Winc 打开项目'}
-                </div>
-                <div className="gb-settings-section-desc">
-                  {locale === 'en'
-                    ? 'Show an "Open in Winc" button next to "Open IDE" in Antigravity; requires a winc.exe path (supports PATH detection)'
-                    : '在「打开 IDE」右侧显示「使用Winc打开」按钮一键打开当前会话项目目录；默认关闭，开启后必须指定 winc.exe 路径'}
+                    ? 'Show Projects, paginated Conversations, and active Canvas side by side in Antigravity'
+                    : '在客户端内展开「项目栏 + 分页会话栏 + 主对话画布」纯三栏布局，切项目自动选中进行中会话'}
                 </div>
               </div>
               <ToggleSwitch
-                checked={wincOpenOn}
-                onChange={(next) => void handleToggleWincOpen(next)}
-                ariaLabel={locale === 'en' ? 'Open Project with Winc' : '使用 Winc 打开项目'}
+                checked={threeColumnOn}
+                onChange={(next) => void updateWorkspacePrefs({ threeColumnEnabled: next })}
+                ariaLabel={locale === 'en' ? 'Pure Three-Column Workspace Layout' : '纯三栏工作台布局'}
               />
             </div>
 
-            {(wincOpenOn || wincConfigExpanded) && (
-              <>
-                <div className="gb-settings-path-row">
-                  <input
-                    type="text"
-                    className="gb-input gb-settings-path-input"
-                    aria-label={locale === 'en' ? 'winc.exe path' : 'winc.exe 路径'}
-                    placeholder={locale === 'en' ? 'Path to winc.exe' : '请输入或探测 winc.exe 路径'}
-                    value={wincPathDraft}
-                    onChange={(e) => {
-                      setWincPathDraft(e.target.value);
-                      if (wincFeedback) setWincFeedback(null);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handleSaveWincPath();
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="gb-btn gb-btn-sm"
-                    disabled={wincDetecting}
-                    onClick={() => void handleDetectWincPath(false)}
-                  >
-                    {wincDetecting
-                      ? (locale === 'en' ? 'Detecting...' : '探测中...')
-                      : (locale === 'en' ? 'Detect PATH' : '从 PATH 探测')}
-                  </button>
-                  <button
-                    type="button"
-                    className="gb-btn gb-btn-sm"
-                    onClick={() => void handleBrowseWincPath()}
-                  >
-                    {locale === 'en' ? 'Browse...' : '浏览...'}
-                  </button>
-                  <button
-                    type="button"
-                    className="gb-btn gb-btn-primary gb-btn-sm"
-                    disabled={
-                      cleanWincInputPath(wincPathDraft) === savedWincExePath && wincOpenOn
-                    }
-                    onClick={() => void handleSaveWincPath()}
-                  >
-                    {locale === 'en' ? 'Save' : '保存'}
-                  </button>
-                </div>
+            <div className="gb-divider" />
 
-                {wincFeedback && (
-                  <div
-                    className={`gb-settings-hint ${
-                      wincFeedback.kind === 'error' ? 'gb-settings-hint--error' : 'gb-settings-hint--info'
-                    }`}
-                  >
-                    {wincFeedback.message}
+            {/* Conversation Typography Settings */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <div className="gb-icon-badge gb-icon-well gb-icon-well--slate">
+                  <Type size={14} />
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>
+                    {locale === 'en' ? 'Conversation Typography' : '会话内容字体与字号'}
                   </div>
-                )}
-              </>
-            )}
-          </div>
-
-          <div className="gb-divider" />
-
-          {/* Proxy Forwarding (No TUN) - v1.2.0 */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <div className="gb-icon-badge gb-icon-well gb-icon-well--blue">
-                <Network size={14} />
-              </div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.proxy.title')}</div>
-                <div
-                  style={{
-                    fontSize: 11,
-                    color:
-                      proxyStatus.tone === 'warning'
-                        ? 'var(--warning)'
-                        : proxyStatus.tone === 'active'
-                        ? 'var(--blue)'
-                        : 'var(--text-secondary)',
-                    marginTop: 2,
-                    lineHeight: 1.45,
-                  }}
-                >
-                  {proxyStatus.text}
+                  <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
+                    {locale === 'en'
+                      ? 'Customize prose and code font families plus font size (12px–24px) in real time'
+                      : '分别调整对话正文与代码块字体及字号（12px–24px），修改后实时作用于对话画布'}
+                  </div>
                 </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                {proxyStatus.showRelaunch && (
-                  <button
-                    type="button"
-                    className="gb-btn gb-btn-primary gb-btn-sm"
-                    disabled={relaunching || proxyBusy}
-                    onClick={() => {
-                      setProxyDirtyRelaunch(false);
-                      void triggerSafeRelaunch();
-                    }}
-                  >
-                    <RotateCw size={11.5} className={relaunching ? 'gb-spin' : undefined} />
-                    <span>{t('settings.proxy.relaunch_btn')}</span>
-                  </button>
-                )}
-                <select
-                  className="gb-select"
-                  style={{ minWidth: 128 }}
-                  aria-label={t('settings.proxy.title')}
-                  disabled={!reachable || proxyBusy}
-                  value={proxyModeDraft}
-                  onChange={(e) => void handleProxyModeChange(e.target.value as ProxyMode)}
-                >
-                  <option value="off">{t('settings.proxy.mode.off')}</option>
-                  <option value="system">{t('settings.proxy.mode.system')}</option>
-                  <option value="manual">{t('settings.proxy.mode.manual')}</option>
-                </select>
-              </div>
-            </div>
-
-            {proxyModeDraft === 'manual' && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 40 }}>
-                <input
-                  type="text"
-                  className="gb-input"
-                  style={{ flex: 1 }}
-                  aria-label={t('settings.proxy.manual_url_a11y')}
-                  placeholder="http://127.0.0.1:7890"
-                  disabled={!reachable || proxyBusy}
-                  value={proxyManualInput}
-                  onChange={(e) => {
-                    setProxyManualDirtySynced(true);
-                    setProxyManualInput(e.target.value);
-                    if (proxyError) setProxyError('');
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleApplyManualProxy();
-                  }}
-                />
                 <button
                   type="button"
                   className="gb-btn gb-btn-sm"
-                  disabled={!reachable || proxyBusy || !proxyManualInput.trim()}
-                  onClick={() => void handleApplyManualProxy()}
+                  onClick={() => {
+                    void updateWorkspacePrefs({
+                      proseFontFamily: '',
+                      codeFontFamily: '',
+                      fontSizePx: 14,
+                    });
+                  }}
                 >
-                  {t('settings.proxy.apply_btn')}
+                  {locale === 'en' ? 'Reset' : '恢复默认'}
                 </button>
               </div>
-            )}
-          </div>
-        </div>
-      </div>
 
-      {/* Section 3: Refresh & Sync */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', paddingLeft: 2 }}>
-          {t('settings.section.refresh_sync')}
-        </div>
-        <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 13 }}>
-          {/* Quota Refresh Interval */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div className="gb-icon-badge gb-icon-well gb-icon-well--blue">
-              <RotateCw size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.refresh.title')}</div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {t('settings.refresh.subtitle')}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, paddingLeft: 40 }}>
+                <SearchableFontPicker
+                  label={locale === 'en' ? 'Prose Font' : '正文字体'}
+                  locale={locale}
+                  value={proseFontVal}
+                  presets={PROSE_FONT_PRESETS}
+                  systemFonts={systemFonts}
+                  onChange={(nextVal) => void updateWorkspacePrefs({ proseFontFamily: nextVal })}
+                />
+
+                <SearchableFontPicker
+                  label={locale === 'en' ? 'Code Font' : '代码块字体'}
+                  locale={locale}
+                  value={codeFontVal}
+                  presets={CODE_FONT_PRESETS}
+                  systemFonts={systemFonts}
+                  onChange={(nextVal) => void updateWorkspacePrefs({ codeFontFamily: nextVal })}
+                />
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingLeft: 40 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', minWidth: 68 }}>
+                  {locale === 'en' ? 'Font Size' : '会话字号'}
+                </span>
+                <input
+                  type="range"
+                  min={12}
+                  max={24}
+                  step={1}
+                  style={{ flex: 1, accentColor: 'var(--blue)', cursor: 'pointer' }}
+                  aria-label={locale === 'en' ? 'Font Size' : '会话字号'}
+                  value={fontSizeVal}
+                  onChange={(e) => void updateWorkspacePrefs({ fontSizePx: Number(e.target.value) })}
+                />
+                <span className="gb-pill" style={{ minWidth: 46, textAlign: 'center' }}>
+                  {fontSizeVal}px
+                </span>
               </div>
             </div>
-            <select
-              className="gb-select"
-              style={{ minWidth: 128 }}
-              aria-label={t('settings.refresh.title')}
-              value={[0, 5, 10, 15, 30, 60].includes(config.quotaRefreshMinutes) ? config.quotaRefreshMinutes : 0}
-              onChange={(e) => {
-                const parsed = Number(e.target.value);
-                const next = [0, 5, 10, 15, 30, 60].includes(parsed) ? parsed : 0;
-                void updateConfig({ quotaRefreshMinutes: next }).then(() => {
-                  void refreshAll(false);
-                });
-              }}
-            >
-              {REFRESH_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {t(opt.key)}
-                </option>
-              ))}
-            </select>
-          </div>
 
-          <div className="gb-divider" />
+            <div className="gb-divider" />
 
-          {/* Auto-Sync Pricing Feed */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div className="gb-icon-badge gb-icon-well gb-icon-well--teal">
-              <DollarSign size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.pricing_sync.title')}</div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {t('settings.pricing_sync.subtitle')}
-              </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <button
-                type="button"
-                className="gb-btn gb-btn-sm"
-                disabled={!reachable || pricingChecking}
-                onClick={() => void handleCheckPricingNow()}
-              >
-                <RotateCw size={12} className={pricingChecking ? 'gb-spin' : undefined} />
-                <span>{t('settings.pricing_sync.check_now')}</span>
-              </button>
-              <ToggleSwitch
-                checked={config.autoPricingSyncEnabled}
-                disabled={!reachable || pricingBusy}
-                onChange={(next) => void handleTogglePricingSync(next)}
-                ariaLabel={t('settings.pricing_sync.title')}
-              />
-            </div>
-          </div>
-
-          {!hideDictionarySyncRow && (
-            <>
-              <div className="gb-divider" />
-
-              {/* Auto-Sync Localization Dictionary */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <div className="gb-icon-badge gb-icon-well gb-icon-well--emerald">
-                  <BookOpen size={14} />
+            {/* Built-in Terminal Typography Settings */}
+            <div className="gb-settings-section-stack">
+              <div className="gb-settings-section-header">
+                <div className="gb-icon-badge gb-icon-well gb-icon-well--slate">
+                  <Terminal size={14} />
                 </div>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.dictionary_sync.title')}</div>
-                  <div
-                    style={{
-                      fontSize: 11,
-                      color: isNativeUpstream
-                        ? 'var(--text-secondary)'
-                        : dictSyncStatusSummary.tone === 'warning'
-                        ? 'var(--warning)'
-                        : dictSyncStatusSummary.tone === 'active'
-                        ? 'var(--blue)'
-                        : 'var(--text-secondary)',
-                      marginTop: 2,
-                      lineHeight: 1.45,
-                    }}
-                  >
-                    {isNativeUpstream ? t('settings.dictionary_sync.paused_native') : dictSyncStatusSummary.text}
+                <div className="gb-settings-section-meta">
+                  <div className="gb-settings-section-title">
+                    {locale === 'en' ? 'Built-in Terminal Typography' : '内置终端字体与字号'}
+                  </div>
+                  <div className="gb-settings-section-desc">
+                    {locale === 'en'
+                      ? 'Customize Antigravity built-in terminal (PowerShell / shell) font family and size (10px–24px) in real time'
+                      : '调整 Antigravity 自带终端（PowerShell 等）的字体及字号（10px–24px），修改后实时同步列数与行高'}
                   </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                  {dictSyncStatus?.active && (
+                <button
+                  type="button"
+                  className="gb-btn gb-btn-sm"
+                  onClick={() => {
+                    void updateWorkspacePrefs({
+                      terminalFontFamily: '',
+                      terminalFontSizePx: 13,
+                    });
+                  }}
+                >
+                  {locale === 'en' ? 'Reset' : '恢复默认'}
+                </button>
+              </div>
+
+              <div className="gb-settings-indented-field">
+                <SearchableFontPicker
+                  label={locale === 'en' ? 'Terminal Font' : '终端字体'}
+                  locale={locale}
+                  value={terminalFontVal}
+                  presets={TERMINAL_FONT_PRESETS}
+                  systemFonts={systemFonts}
+                  onChange={(nextVal) => void updateWorkspacePrefs({ terminalFontFamily: nextVal })}
+                />
+              </div>
+
+              <div className="gb-settings-slider-row">
+                <span className="gb-settings-slider-label">
+                  {locale === 'en' ? 'Terminal Size' : '终端字号'}
+                </span>
+                <input
+                  type="range"
+                  min={10}
+                  max={24}
+                  step={1}
+                  className="gb-settings-slider-input"
+                  aria-label={locale === 'en' ? 'Terminal Size' : '终端字号'}
+                  value={terminalFontSizeVal}
+                  onChange={(e) => void updateWorkspacePrefs({ terminalFontSizePx: Number(e.target.value) })}
+                />
+                <span className="gb-pill gb-settings-slider-pill">
+                  {terminalFontSizeVal}px
+                </span>
+              </div>
+            </div>
+
+            <div className="gb-divider" />
+
+            {/* Open Project with Winc */}
+            <div className="gb-settings-section-stack">
+              <div className="gb-settings-section-header">
+                <div className="gb-icon-badge gb-icon-well gb-icon-well--teal">
+                  <FolderOpen size={14} />
+                </div>
+                <div className="gb-settings-section-meta">
+                  <div className="gb-settings-section-title">
+                    {locale === 'en' ? 'Open Project with Winc' : '使用 Winc 打开项目'}
+                  </div>
+                  <div className="gb-settings-section-desc">
+                    {locale === 'en'
+                      ? 'Show an "Open in Winc" button next to "Open IDE" in Antigravity; requires a winc.exe path (supports PATH detection)'
+                      : '在「打开 IDE」右侧显示「使用Winc打开」按钮一键打开当前会话项目目录；默认关闭，开启后必须指定 winc.exe 路径'}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={wincOpenOn}
+                  onChange={(next) => void handleToggleWincOpen(next)}
+                  ariaLabel={locale === 'en' ? 'Open Project with Winc' : '使用 Winc 打开项目'}
+                />
+              </div>
+
+              {(wincOpenOn || wincConfigExpanded) && (
+                <>
+                  <div className="gb-settings-path-row">
+                    <input
+                      type="text"
+                      className="gb-input gb-settings-path-input"
+                      aria-label={locale === 'en' ? 'winc.exe path' : 'winc.exe 路径'}
+                      placeholder={locale === 'en' ? 'Path to winc.exe' : '请输入或探测 winc.exe 路径'}
+                      value={wincPathDraft}
+                      onChange={(e) => {
+                        setWincPathDraft(e.target.value);
+                        if (wincFeedback) setWincFeedback(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleSaveWincPath();
+                      }}
+                    />
                     <button
                       type="button"
                       className="gb-btn gb-btn-sm"
-                      aria-label={t('settings.dictionary_sync.restore_a11y')}
-                      disabled={!reachable || isNativeUpstream || dictRestoring || dictChecking}
-                      onClick={() => void handleRestoreBuiltinDictionary()}
+                      disabled={wincDetecting}
+                      onClick={() => void handleDetectWincPath(false)}
                     >
-                      <span>{t('settings.dictionary_sync.restore_builtin')}</span>
+                      {wincDetecting
+                        ? (locale === 'en' ? 'Detecting...' : '探测中...')
+                        : (locale === 'en' ? 'Detect PATH' : '从 PATH 探测')}
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="gb-btn gb-btn-sm"
-                    aria-label={t('settings.dictionary_sync.check_a11y')}
-                    disabled={!reachable || isNativeUpstream || dictChecking || dictRestoring}
-                    onClick={() => void handleCheckDictionaryNow()}
-                  >
-                    <RotateCw size={12} className={dictChecking ? 'gb-spin' : undefined} />
-                    <span>{t('settings.dictionary_sync.check_now')}</span>
-                  </button>
-                  <ToggleSwitch
-                    checked={dictAutoSyncOn}
-                    disabled={!reachable || isNativeUpstream || dictSyncBusy}
-                    onChange={(next) => void handleToggleDictionarySync(next)}
-                    ariaLabel={t('settings.dictionary_sync.title')}
-                  />
-                </div>
-              </div>
-            </>
-          )}
-
-          <div className="gb-divider" />
-
-          {/* SSH Remote Environments & Sync - v1.2.0 */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <div
-                className={`gb-icon-badge gb-icon-well ${onlineSshCount > 0 ? 'gb-icon-well--emerald' : 'gb-icon-well--slate'}`}
-              >
-                <Server size={14} />
-              </div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 13, fontWeight: 600 }}>
-                    {t('settings.ssh.title')}
-                  </span>
-                  <span className={`gb-pill ${onlineSshCount > 0 ? 'gb-pill-success' : 'gb-pill-neutral'}`}>
-                    {onlineSshCount > 0
-                      ? t('ssh.context.all_online_badge', { count: onlineSshCount })
-                      : t('ssh.context.local_scope_badge')}
-                  </span>
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2, lineHeight: 1.45 }}>
-                  {normalizedSshHosts.length > 0
-                    ? t('ssh.context.accounts_local_only_note')
-                    : t('settings.ssh.subtitle')}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="gb-btn gb-btn-sm"
-                disabled={!reachable || remoteSyncing}
-                onClick={() => void refreshRemoteEnvironments()}
-              >
-                <RotateCw size={12} className={remoteSyncing ? 'gb-spin' : undefined} />
-                <span>{t('settings.ssh.sync_now')}</span>
-              </button>
-            </div>
-
-            {normalizedSshHosts.length > 0 && (
-              <div style={{ paddingLeft: 40, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {normalizedSshHosts.map((host) => (
-                  <div
-                    key={host.id || host.hostLabel}
-                    className="gb-subcard"
-                    style={{
-                      padding: '8px 11px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                    }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 12, fontWeight: 600 }}>{host.hostLabel}</span>
-                        <span className={`gb-pill ${sshStatePillClass(host.state)}`}>
-                          {t(sshStateI18nKey(host.state))}
-                        </span>
-                        {host.windowCount > 0 && (
-                          <span style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
-                            {t('accounts.ssh.remote_window_count', { count: host.windowCount })}
-                          </span>
-                        )}
-                      </div>
-                      <div
-                        className="tabular"
-                        style={{
-                          fontSize: 10.5,
-                          color: 'var(--text-secondary)',
-                          marginTop: 2,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {[
-                          host.email
-                            ? displayAccountIdentity(
-                                host.name,
-                                host.email,
-                                locale,
-                                Boolean(config.privacyMaskAccounts),
-                              ).email
-                            : t('ssh.context.remote_readonly_badge'),
-                          host.lastUsageSyncedAt > 0
-                            ? t('common.updated_at', { time: formatShortDateTime(host.lastUsageSyncedAt) })
-                            : host.quotaLastUpdated > 0
-                            ? t('common.updated_at', { time: formatShortDateTime(host.quotaLastUpdated) })
-                            : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </div>
-                    </div>
                     <button
                       type="button"
-                      className="gb-btn gb-btn-ghost gb-btn-sm"
-                      disabled={!reachable || remoteSyncing}
-                      title={t('common.refresh')}
-                      aria-label={`${t('common.refresh')} ${host.hostLabel}`}
-                      onClick={() => void refreshRemoteEnvironments(host.id)}
+                      className="gb-btn gb-btn-sm"
+                      onClick={() => void handleBrowseWincPath()}
                     >
-                      <RotateCw size={11} className={remoteSyncing ? 'gb-spin' : undefined} />
+                      {locale === 'en' ? 'Browse...' : '浏览...'}
+                    </button>
+                    <button
+                      type="button"
+                      className="gb-btn gb-btn-primary gb-btn-sm"
+                      disabled={
+                        cleanWincInputPath(wincPathDraft) === savedWincExePath && wincOpenOn
+                      }
+                      onClick={() => void handleSaveWincPath()}
+                    >
+                      {locale === 'en' ? 'Save' : '保存'}
                     </button>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+
+                  {wincFeedback && (
+                    <div
+                      className={`gb-settings-hint ${
+                        wincFeedback.kind === 'error' ? 'gb-settings-hint--error' : 'gb-settings-hint--info'
+                      }`}
+                    >
+                      {wincFeedback.message}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        }
+      />
 
       <PricingSyncModal
         open={pricingOpen}

@@ -3,8 +3,10 @@ import { createReadStream } from 'node:fs';
 import { lstat, mkdir, open, readdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { warnThrottled } from './diag-log.js';
+import { sanitizeErrorMessage } from './errors.js';
 import { getActiveLocale, translate } from './i18n.js';
-import { atomicRenameWithRetry } from './platform/fs.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser } from './platform/fs.js';
 
 function appText(
   key: string,
@@ -13,10 +15,10 @@ function appText(
 ): string {
   return translate(getActiveLocale(), key, params, { namespace: 'app', fallback });
 }
-import { sanitizeErrorMessage } from './ipc/utils.js';
 import {
   createProxyFetch,
   downloadFileWithProxy,
+  isRedirectStatus,
   type ProxyStreamDownloadOptions,
   type ProxyStreamDownloadResult,
 } from './proxy.js';
@@ -117,9 +119,17 @@ export function parseSha256SidecarText(rawText: string, expectedFileName: string
   return hash;
 }
 
-async function computeFileSha256(filePath: string): Promise<{ sha256: string; size: number }> {
+async function computeFileSha256(
+  filePath: string,
+  maxBytes?: number,
+): Promise<{ sha256: string; size: number }> {
   const st = await lstat(filePath);
-  if (!st.isFile() || st.isSymbolicLink()) {
+  if (
+    !st.isFile() ||
+    st.isSymbolicLink() ||
+    !isOwnedByCurrentUser(st) ||
+    (maxBytes !== undefined && st.size > maxBytes)
+  ) {
     throw Object.assign(new Error(appText('update.error.save_failed')), { code: 'invalid_cache_file' });
   }
   return await new Promise((resolve, reject) => {
@@ -160,16 +170,12 @@ async function hasPeHeader(filePath: string): Promise<boolean> {
 async function atomicWriteUtf8(targetPath: string, content: string, signal?: AbortSignal): Promise<void> {
   const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+    await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     await atomicRenameWithRetry(tmpPath, targetPath, { signal });
   } catch (error) {
     await unlink(tmpPath).catch(() => {});
     throw error;
   }
-}
-
-function isRedirectStatus(status: number): boolean {
-  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
 async function fetchSidecarText(
@@ -197,13 +203,36 @@ async function fetchSidecarText(
       headers: { 'User-Agent': 'GravityBox' },
       signal: hopSignal,
     });
+    if (response.url) {
+      let finalUrl: URL;
+      try {
+        finalUrl = new URL(response.url);
+      } catch {
+        void response.body?.cancel?.().catch(() => {});
+        throw Object.assign(new Error(appText('update.error.sha_read_failed')), { code: 'sha_untrusted_host' });
+      }
+      if (
+        finalUrl.protocol !== 'https:' ||
+        finalUrl.username ||
+        finalUrl.password ||
+        (!allowCustomPort && finalUrl.port && finalUrl.port !== '443') ||
+        !allowedHosts.has(finalUrl.hostname.toLowerCase())
+      ) {
+        void response.body?.cancel?.().catch(() => {});
+        throw Object.assign(new Error(appText('update.error.sha_read_failed')), { code: 'sha_untrusted_host' });
+      }
+    }
     if (isRedirectStatus(response.status)) {
       const location = response.headers.get('location')?.trim() ?? '';
       void response.body?.cancel?.().catch(() => {});
       if (!location || hop >= MAX_SIDECAR_REDIRECTS) {
         throw Object.assign(new Error(appText('update.error.sha_read_failed')), { code: 'sha_redirect_failed' });
       }
-      currentUrl = new URL(location, currentUrl);
+      try {
+        currentUrl = new URL(location, currentUrl);
+      } catch {
+        throw Object.assign(new Error(appText('update.error.sha_read_failed')), { code: 'sha_redirect_failed' });
+      }
       continue;
     }
     if (!response.ok) {
@@ -427,11 +456,17 @@ export class ReleaseUpdateDownloader {
         try {
           const st = await lstat(full);
           if (st.isFile() && !st.isSymbolicLink() && now - st.mtimeMs > STALE_PART_MAX_AGE_MS) {
-            await unlink(full).catch(() => {});
+            await unlink(full).catch((error) => {
+              warnThrottled('updater', 'cleanup stale download part failed', error, { ignoreMissing: true });
+            });
           }
-        } catch {}
+        } catch (error) {
+          warnThrottled('updater', 'inspect stale download part failed', error, { ignoreMissing: true });
+        }
       }
-    } catch {}
+    } catch (error) {
+      warnThrottled('updater', 'scan download cache dir failed', error, { ignoreMissing: true });
+    }
   }
 
   private async runDownload(ctx: {
@@ -449,11 +484,12 @@ export class ReleaseUpdateDownloader {
     const targetSha = join(this.cacheDir, ctx.shaName);
     const verifiedMeta = join(this.cacheDir, 'verified-cache.json');
     const tempPart = join(this.cacheDir, `download-${randomUUID()}.exe.part`);
+    let ownsTempPart = false;
 
     try {
       await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
       const dirStat = await lstat(this.cacheDir);
-      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || !isOwnedByCurrentUser(dirStat)) {
         throw Object.assign(new Error(appText('update.error.save_failed')), { code: 'cache_dir_invalid' });
       }
       await this.cleanupStaleParts();
@@ -473,7 +509,7 @@ export class ReleaseUpdateDownloader {
 
       // 缓存命中快路径：已存在的本地安装包复核 SHA-256 与 PE 头通过即直接就绪。
       try {
-        const cached = await computeFileSha256(targetExe);
+        const cached = await computeFileSha256(targetExe, this.maxInstallerBytes);
         if (
           cached.sha256 === expectedSha &&
           cached.size >= this.minInstallerBytes &&
@@ -481,7 +517,7 @@ export class ReleaseUpdateDownloader {
           (!this.requirePeHeader || (await hasPeHeader(targetExe)))
         ) {
           if (!isCurrent()) return;
-          await atomicWriteUtf8(targetSha, `${expectedSha}  ${ctx.setupName}\n`);
+          await atomicWriteUtf8(targetSha, `${expectedSha}  ${ctx.setupName}\n`, ctx.signal);
           await atomicWriteUtf8(
             verifiedMeta,
             JSON.stringify(
@@ -499,6 +535,7 @@ export class ReleaseUpdateDownloader {
               null,
               2,
             ),
+            ctx.signal,
           );
           if (!isCurrent()) return;
           this.status = {
@@ -514,10 +551,15 @@ export class ReleaseUpdateDownloader {
           };
           return;
         }
-      } catch {
+      } catch (err) {
+        if (ctx.signal.aborted || !isCurrent()) {
+          throw err;
+        }
         // 缓存不存在或校验未通过，继续重新下载
       }
 
+      // Stream implementation owns exclusive creation and failure cleanup of tempPart;
+      // ownership transfers to ReleaseUpdateDownloader only after a successful return.
       const dlResult = await this.streamDownloadImpl({
         url: ctx.installerUrl,
         destinationPath: tempPart,
@@ -538,8 +580,12 @@ export class ReleaseUpdateDownloader {
           };
         },
       });
+      ownsTempPart = dlResult.fileOwned !== false;
       if (!isCurrent()) {
-        await unlink(tempPart).catch(() => {});
+        if (ownsTempPart) {
+          ownsTempPart = false;
+          await unlink(tempPart).catch(() => {});
+        }
         return;
       }
 
@@ -561,12 +607,16 @@ export class ReleaseUpdateDownloader {
         throw Object.assign(new Error(appText('update.error.sha_mismatch')), { code: 'invalid_pe_header' });
       }
       if (!isCurrent()) {
-        await unlink(tempPart).catch(() => {});
+        if (ownsTempPart) {
+          ownsTempPart = false;
+          await unlink(tempPart).catch(() => {});
+        }
         return;
       }
 
       // 原子落盘：Windows 上刚写完并校验 PE 头的 .exe 易被 Defender 实时扫描短时锁定，统一走带重试的原子重命名。
       await atomicRenameWithRetry(tempPart, targetExe, { signal: ctx.signal });
+      ownsTempPart = false;
       await atomicWriteUtf8(targetSha, `${expectedSha}  ${ctx.setupName}\n`, ctx.signal);
       await atomicWriteUtf8(
         verifiedMeta,
@@ -601,7 +651,12 @@ export class ReleaseUpdateDownloader {
         errorCode: null,
       };
     } catch (error) {
-      await unlink(tempPart).catch(() => {});
+      if (ownsTempPart) {
+        ownsTempPart = false;
+        await unlink(tempPart).catch((cleanupErr) => {
+          warnThrottled('updater', 'cleanup download temp part failed', cleanupErr, { ignoreMissing: true });
+        });
+      }
       if (this.generation !== ctx.gen) return;
       if (ctx.signal.aborted) {
         if (this.status.phase !== 'cancelled') {
@@ -620,6 +675,7 @@ export class ReleaseUpdateDownloader {
         error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
           ? (error as { code: string }).code
           : 'download_failed';
+      warnThrottled('updater', `release download failed (${errCode})`, error);
       this.status = {
         ...this.status,
         phase: 'failed',

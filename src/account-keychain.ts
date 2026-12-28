@@ -24,7 +24,7 @@ export const ANTIGRAVITY_UNIFIED_TOKEN_FILE = 'jetski-standalone-oauth-token-uni
 export const ANTIGRAVITY_KEYRING_UNAVAILABLE_MARKER = 'antigravity-keyring-unavailable';
 
 export function isUnifiedOauthAccount(acc: { token?: { unified?: boolean } } | null | undefined): boolean {
-  return Boolean(acc && acc.token && acc.token.unified === true);
+  return acc?.token?.unified === true;
 }
 
 export function getAntigravityKeychainAccount(acc: { token?: { unified?: boolean } } | null | undefined): string {
@@ -303,7 +303,7 @@ export async function syncAccountToKeychain(
   acc: KeychainSyncAccount,
   keychain: KeychainAdapter = new SystemKeychainAdapter()
 ): Promise<void> {
-  const encoding: KeychainPayloadEncoding = keychain.payloadEncoding || 'go-keyring-base64';
+  const encoding: KeychainPayloadEncoding = keychain.payloadEncoding ?? 'go-keyring-base64';
   await keychain.writePassword(
     ANTIGRAVITY_KEYCHAIN_SERVICE,
     getAntigravityKeychainAccount(acc),

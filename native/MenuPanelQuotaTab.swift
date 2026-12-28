@@ -95,9 +95,9 @@ extension MenuPanelController {
             let lastErr = host.lastError
             let freshness = app.quotaFreshness(forHost: host, now: now)
 
-            let hostDisplay = host.cleanHostLabel
             let masked = app.privacyMaskAccounts
-            quotaPrivacyEyeButton.isHidden = email.isEmpty
+            let hostDisplay = host.cleanHostLabel(masked: masked)
+            quotaPrivacyEyeButton.isHidden = email.isEmpty && hostDisplay.isEmpty
             applyPrivacyEyeButtonState(quotaPrivacyEyeButton, masked: masked, symbolSize: 12.5)
             quotaAccountNameLabel.stringValue = email.isEmpty
                 ? hostDisplay
@@ -205,7 +205,11 @@ extension MenuPanelController {
             } else {
                 quotaWarningLabel.isHidden = true
             }
-            quotaFooterLabel.stringValue = app.reachable ? L10n.t("menu_panel.quota.empty_footer", fallback: "保存账号后即可在菜单栏实时查看各模型周期配额") : L10n.t("menu_panel.usage.service_offline", fallback: "本机服务离线")
+            quotaFooterLabel.stringValue = app.reachable
+                ? L10n.t("menu_panel.quota.empty_footer", fallback: "保存账号后即可在菜单栏实时查看各模型周期配额")
+                : (app.bridge.isOwnedProcessRunning
+                    ? L10n.t("menu_panel.usage.waiting_service", fallback: "正在等待本机服务…")
+                    : L10n.t("menu_panel.usage.service_offline", fallback: "本机服务离线"))
             quotaFooterLabel.textColor = .secondaryLabelColor
             quotaFooterLabel.toolTip = nil
             quotaFooterLabel.setAccessibilityHelp(nil)
@@ -241,46 +245,21 @@ extension MenuPanelController {
         }
 
         let quota = account["quota"] as? [String: Any]
-        var rawStamp = QuotaPresentation.number(quota?["last_updated"]) ?? QuotaPresentation.number(account["quota_last_updated"]) ?? 0
-        if rawStamp <= 0, let rawGroups = (account["quotaGroups"] as? [[String: Any]]) ?? (quota?["quota_groups"] as? [[String: Any]]) {
-            var latestObserved: Double = 0
-            for g in rawGroups {
-                if let wins = g["windows"] as? [[String: Any]] {
-                    for w in wins {
-                        if let obs = QuotaPresentation.number(w["observedAt"]) ?? QuotaPresentation.number(w["observed_at"]), obs > latestObserved {
-                            latestObserved = obs
-                        }
-                    }
-                }
-            }
-            if latestObserved > 0 {
-                rawStamp = latestObserved
-            }
-        }
-        let stamp = rawStamp > 10_000_000_000 ? rawStamp / 1000.0 : rawStamp
-        let freshness = app.quotaFreshness(forAccount: account, now: now)
-        let explicitAccountFreshness = QuotaFreshness(rawValueOrNil: (account["quotaFreshness"] as? String) ?? (quota?["quotaFreshness"] as? String))
-        let forceAllStale = (freshness == .offlineSnapshot || freshness == .errorFallback || freshness == .authExpired || explicitAccountFreshness == .stale || (stamp > 0 && now.timeIntervalSince1970 - stamp > app.quotaStaleThresholdSeconds))
-
-        let sourceHost = app.quotaSourceEnvironment(forAccount: account)
-        let matchingSshHosts = SshEnvironmentResolver.matchingHosts(forAccount: account, hosts: app.canonicalRemoteHosts())
-        let hasOnlineSshHost = matchingSshHosts.contains(where: { $0.state == .online })
-        let isRemoteActive = sourceHost != nil || hasOnlineSshHost
-        let standbyMode = isRemoteActive ? nil : app.standbyRefreshMode(account)
-        let contractInput: [String: Any]
-        if isRemoteActive, account["standbyRefreshStatus"] != nil {
-            var sanitized = account
-            sanitized.removeValue(forKey: "standbyRefreshStatus")
-            contractInput = sanitized
-        } else {
-            contractInput = account
-        }
-        let contract = QuotaPresentation.contract(contractInput)
+        let displayState = app.accountQuotaDisplayState(
+            forAccount: account,
+            isCurrentLocalAccount: true,
+            now: now
+        )
+        let stamp = displayState.timestamp
+        let freshness = displayState.freshness
+        let sourceHost = displayState.sourceHost
+        let standbyMode = displayState.standbyMode
+        let contract = displayState.contract
         renderUnifiedQuotaRows(
             contract: contract,
             keyPrefix: "\(id)|\(email)|\(freshness.rawValue)",
             standbyMode: standbyMode,
-            forceStale: forceAllStale
+            forceStale: displayState.forceAllStale
         )
 
         var warnings: [String] = []
@@ -346,7 +325,8 @@ extension MenuPanelController {
             let timeStr = fmt.string(from: date)
             let baseText: String
             if let sourceHost {
-                let syncNote = L10n.t("accounts.ssh.quota_from_remote", ["host": sourceHost.cleanHostLabel], fallback: "同步自 \(sourceHost.cleanHostLabel)")
+                let sourceHostLabel = sourceHost.cleanHostLabel(masked: masked)
+                let syncNote = L10n.t("accounts.ssh.quota_from_remote", ["host": sourceHostLabel], fallback: "同步自 \(sourceHostLabel)")
                 baseText = "\(syncNote) · \(timeStr)"
             } else {
                 baseText = L10n.t("common.updated_at", ["time": timeStr], fallback: "更新于 \(timeStr)")

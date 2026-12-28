@@ -102,6 +102,7 @@ export interface LiveStatusContextValue {
   activeSshHosts: string[];
   remoteSyncing: boolean;
   relaunching: boolean;
+  reconnecting: boolean;
 }
 
 export interface AccountsContextValue {
@@ -119,7 +120,7 @@ export interface AccountsContextValue {
 export interface UsageContextValue {
   usageByPeriod: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
   usageLoading: Partial<Record<UsagePeriodKey, boolean>>;
-  usageErrors: Partial<Record<UsagePeriodKey, string>>;
+  usageErrors: Partial<Record<string, string>>;
 }
 
 export interface AppActionsContextValue {
@@ -135,7 +136,7 @@ export interface AppActionsContextValue {
   cancelUpdateDownload: () => Promise<void>;
   demoteUpdateDownloadToBackground: () => void;
   installDownloadedUpdate: () => Promise<void>;
-  refreshAll: (force?: boolean) => Promise<void>;
+  refreshAll: (force?: boolean) => Promise<boolean | void>;
   fetchDashboard: (force?: boolean, environmentId?: string) => Promise<DashboardSummaryReply | null>;
   fetchAccounts: () => Promise<void>;
   fetchAutoSwitch: () => Promise<void>;
@@ -154,11 +155,10 @@ export interface AppActionsContextValue {
   refreshRemoteEnvironments: (environmentId?: string, opts?: { rethrow?: boolean }) => Promise<void>;
   refreshAllQuotas: (opts?: { silent?: boolean; rethrow?: boolean }) => Promise<void>;
   refreshSingleAccountQuota: (id: string, opts?: { rethrow?: boolean }) => Promise<void>;
-  toggleLocalization: (enable: boolean) => Promise<void>;
   toggleHud: (enable: boolean) => Promise<void>;
   updateWorkspacePrefs: (patch: Partial<WorkspaceLayoutPreferences>) => Promise<void>;
   openAntigravity: () => Promise<void>;
-  triggerSafeRelaunch: () => Promise<void>;
+  triggerSafeRelaunch: () => Promise<boolean | void>;
   closeAntigravitySafely: (
     timeoutMs?: number,
     purpose?: 'switch' | 'maintenance',
