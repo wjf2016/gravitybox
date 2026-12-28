@@ -303,8 +303,9 @@ async function main() {
   if (process.platform !== 'win32') {
     throw new Error('package-win 仅支持在 Windows 平台上执行');
   }
-  if (!process.versions.node.startsWith('22.')) {
-    throw new Error('请使用 Node 22 构建 Windows 自包含包');
+  const nodeMajor = Number(process.versions.node.split('.')[0]);
+  if (!Number.isFinite(nodeMajor) || nodeMajor < 22) {
+    throw new Error('请使用 Node 22 及以上版本构建 Windows 自包含包');
   }
 
   const argv = process.argv.slice(2);

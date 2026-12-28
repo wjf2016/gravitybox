@@ -111,8 +111,9 @@ async function main() {
   const supportedVersions = [...SUPPORTED_APP_VERSIONS];
   const scope = resolvePackagingScope({ verification, argv: process.argv.slice(2), supportedVersions });
   process.stdout.write(`[package-mac] ${describeValidationScope(scope)}\n`);
-  if (!process.versions.node.startsWith('22.') || !isSupportedMacArch())
-    throw new Error('请使用 macOS (arm64 / x64) 的 Node 22 构建自包含包');
+  const nodeMajor = Number(process.versions.node.split('.')[0]);
+  if (!Number.isFinite(nodeMajor) || nodeMajor < 22 || !isSupportedMacArch())
+    throw new Error('请使用 macOS (arm64 / x64) 的 Node 22 及以上版本构建自包含包');
   const archSuffix = releaseArchSuffix();
   const output = join(root, '成品'),
     stage = join(root, 'build', 'dmg-stage'),

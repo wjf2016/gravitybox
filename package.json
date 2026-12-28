@@ -58,7 +58,7 @@
     "pregate": "node tools/doctor.mjs --install"
   },
   "engines": {
-    "node": ">=22.15.0 <23"
+    "node": ">=22.15.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",

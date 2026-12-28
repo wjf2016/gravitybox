@@ -60,8 +60,9 @@ if (setupHooks) {
 }
 
 const version = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
-if (!process.versions.node.startsWith('22.')) {
-  process.stderr.write('开发需要 Node 22。当前应用已自带运行环境，日常使用不受影响。\n');
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+if (!Number.isFinite(nodeMajor) || nodeMajor < 22) {
+  process.stderr.write('开发需要 Node 22 及以上版本。当前应用已自带运行环境，日常使用不受影响。\n');
   process.exit(1);
 }
 
